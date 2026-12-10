@@ -23,10 +23,9 @@ jobs:
       - name: Axiom audit (standard axioms only)
         working-directory: proofs/lean
         run: |
-          out=$(lake env lean RkProofs/Audit.lean 2>&1); echo "$out"
-          if grep -Eq 'sorryAx|error' <<<"$out"; then exit 1; fi
-          if grep -o 'axioms: \[[^]]*\]' <<<"$out" | tr -d '[]' | tr ',' '\n' | sed 's/axioms://; s/ //g' \
-             | grep -v '^$' | grep -vxE 'propext|Classical.choice|Quot.sound' | grep -q .; then exit 1; fi
+          set -eo pipefail
+          lake env lean RkProofs/Audit.lean 2>&1 | tee "$RUNNER_TEMP/lean-audit.log"
+          python3 ../../scripts/check-lean-audit-output.py RkProofs/Audit.lean "$RUNNER_TEMP/lean-audit.log"
       - name: Lean-Rust link gate (drift + proofs + mutants)
         run: ./scripts/verify-lean-link.sh
       - name: Embedded vDSO time conversion and changed-divisor control
