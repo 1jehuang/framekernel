@@ -242,8 +242,8 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(50)]
     fn prove_snapshot_seal_open_rejects_short() {
-        use crate::snapshot_seal::{SealError, TAG, open};
-        let key: [u8; 32] = [7; 32];
+        use crate::snapshot_seal::{SealError, SealKey, TAG, open};
+        let key = SealKey::from_bytes([7; 32]);
         let short: [u8; 8 + TAG] = kani::any();
         let n: usize = kani::any();
         kani::assume(n < 8 + TAG);

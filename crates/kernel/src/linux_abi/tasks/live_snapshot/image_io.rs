@@ -20,33 +20,21 @@ use super::*;
 use crate::snapshot_image::{
     PROT_NONE, PROT_RO, PROT_RW, PROT_RX, PageBody, ProcImage, SnapImage, VmaPainter,
 };
-use crate::snapshot_seal::{self, SealError};
+use crate::snapshot_seal::{self, SealError, SealKey};
 use hal::privilege;
 use hal::syscall::FxState;
 
 /// Domain-separated derivation root, never the raw firmware key. Without a
 /// provisioned host key, portable images verify only within this boot.
-static SEAL: SpinLock<Option<[u8; 32]>> = SpinLock::new(None);
+static SEAL: SpinLock<Option<SealKey>> = SpinLock::new(None);
 
-fn seal_key(principal: core::num::NonZeroU64) -> ([u8; 32], u64) {
+fn seal_key(principal: core::num::NonZeroU64) -> (SealKey, u64) {
     let mut g = SEAL.lock();
-    let root = g.get_or_insert_with(|| {
-        if let Some(mut host) = hal::boot::host_key::take() {
-            let k = snapshot_seal::hmac_sha256(&host, &[b"rk-snap-launch-v1"]);
-            host.fill(0);
-            core::hint::black_box(&host);
-            return k;
-        }
-        let mut k = [0u8; 32];
-        for c in k.chunks_mut(8) {
-            c.copy_from_slice(&hal::rng::hardware_entropy_u64().to_le_bytes());
-        }
-        k
+    let root = g.get_or_insert_with(|| match hal::boot::host_key::take() {
+        Some(mut host) => SealKey::from_host(&mut host),
+        None => SealKey::from_entropy(hal::rng::hardware_entropy_u64),
     });
-    (
-        snapshot_seal::tenant_key(root, principal.get()),
-        principal.get(),
-    )
+    (root.tenant(principal.get()), principal.get())
 }
 
 fn current_principal() -> Result<core::num::NonZeroU64, i64> {
@@ -1585,11 +1573,10 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     let body = img
         .encode_bounded(MAX_IMAGE, 8 + snapshot_seal::TAG)
         .ok_or(-ENOMEM)?;
-    let (mut seal_k, tenant) = seal_key(principal);
+    let (seal_k, tenant) = seal_key(principal);
     let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);
-    // Wipe the stack copy of the sealing key.
-    seal_k.fill(0);
-    core::hint::black_box(&seal_k);
+    // `SealKey::drop` wipes the derived key.
+    drop(seal_k);
     sealed.ok_or(-ENOMEM)
 }
 
@@ -1744,11 +1731,10 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     if sealed.len() > MAX_IMAGE {
         return Err(-EINVAL);
     }
-    let (mut seal_k, tenant) = seal_key(principal);
+    let (seal_k, tenant) = seal_key(principal);
     let opened = snapshot_seal::open(&seal_k, tenant, sealed);
-    // Wipe the stack copy of the sealing key.
-    seal_k.fill(0);
-    core::hint::black_box(&seal_k);
+    // `SealKey::drop` wipes the derived key.
+    drop(seal_k);
     let body = opened.map_err(|e| match e {
         SealError::WrongTenant => -EPERM,
         _ => -EINVAL,
@@ -2471,7 +2457,7 @@ mod tests {
             ..Default::default()
         };
         img.file_index(path, frozen_file.digest());
-        let key = [11; 32];
+        let key = SealKey::from_bytes([11; 32]);
         let sealed = snapshot_seal::seal(&key, 42, &img.encode());
         let body = snapshot_seal::open(&key, 42, &sealed).unwrap();
         let mut img = SnapImage::decode(body).unwrap();

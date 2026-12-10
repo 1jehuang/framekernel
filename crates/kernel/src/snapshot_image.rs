@@ -920,7 +920,7 @@ mod tests {
 
     #[test]
     fn workspace_requires_v4_and_is_inside_tenant_seal() {
-        use crate::snapshot_seal::{open, seal};
+        use crate::snapshot_seal::{SealKey, open, seal};
         let mut img = sample();
         let legacy_len = img.encode().len();
         img.workspace = Some(vec![1, 2, 3]);
@@ -930,7 +930,7 @@ mod tests {
         for n in legacy_len..wire.len() {
             assert!(SnapImage::decode(&wire[..n]).is_err());
         }
-        let key = [9; 32];
+        let key = SealKey::from_bytes([9; 32]);
         let mut sealed = seal(&key, 3, &wire);
         sealed[wire.len() - 1] ^= 1;
         assert!(open(&key, 3, &sealed).is_err());
