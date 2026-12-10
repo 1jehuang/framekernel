@@ -1707,6 +1707,19 @@ impl ProcessContext {
         }
     }
 
+    /// pipe/socketpair: both descriptors or neither (`FdTable::alloc_pair`).
+    fn alloc_fd_pair(&mut self, a: FdEntry, b: FdEntry) -> Result<(usize, usize), i64> {
+        match self.fds.alloc_pair(a, b) {
+            Ok((x, y)) => {
+                self.set_cloexec(x, false);
+                self.set_cloexec(y, false);
+                Ok((x, y))
+            }
+            Err(true) => Err(-EMFILE),
+            Err(false) => Err(-ENFILE),
+        }
+    }
+
     fn alloc_fd(&mut self, entry: FdEntry) -> Result<usize, i64> {
         match self.fds.alloc(entry) {
             Ok(i) => {
@@ -1737,14 +1750,11 @@ impl ProcessContext {
             write_nonblocking: false,
             _kobj: kobj,
         }));
-        let rfd = self.alloc_fd(FdEntry::PipeRead(PipeReader(Arc::clone(&pipe), token)))?;
-        match self.alloc_fd(FdEntry::PipeWrite(pipe)) {
-            Ok(wfd) => Ok((rfd, wfd)),
-            Err(e) => {
-                self.fds.take(rfd);
-                Err(e)
-            }
-        }
+        let (rfd, wfd) = self.alloc_fd_pair(
+            FdEntry::PipeRead(PipeReader(Arc::clone(&pipe), token)),
+            FdEntry::PipeWrite(pipe),
+        )?;
+        Ok((rfd, wfd))
     }
 
     /// Open a file in this process's CoW VFS.
@@ -4983,19 +4993,17 @@ impl ProcessContext {
                 let Some(entry) = self.fd_entry(fd).cloned() else {
                     return -EBADF;
                 };
-                for i in min_fd..self.fds.len() {
-                    if self.fd_entry(i).is_none() {
-                        if self.fds.install(i, entry.clone()).is_err() {
-                            return -ENFILE;
-                        }
+                match self.fds.alloc_from(min_fd, entry.clone()) {
+                    Ok(i) => {
                         if let FdEntry::PipeWrite(pipe) = &entry {
                             pipe.lock().writers += 1;
                         }
                         self.set_cloexec(i, cmd == F_DUPFD_CLOEXEC);
-                        return i as i64;
+                        i as i64
                     }
+                    Err((_, true)) => -EMFILE,
+                    Err((_, false)) => -ENFILE,
                 }
-                -EMFILE
             }
             1 => i64::from(self.fd_cloexec.get(fd).copied().unwrap_or(false)), // F_GETFD
             2 => {
@@ -6636,30 +6644,26 @@ impl ProcessContext {
         let (la, lb) = Link::pair(Arc::downgrade(&b), Arc::downgrade(&a));
         la.lock().kobj = Some(ka);
         lb.lock().kobj = Some(kb);
-        let first = self.alloc_fd(FdEntry::Local(LocalSocket {
-            portable_private: true,
-            pair_identity: Some(Arc::new(())),
-            inbox: a.clone(),
-            link: la,
-            stream,
-            nonblocking: nb(),
-            unix: None,
-        }))?;
-        let second = match self.alloc_fd(FdEntry::Local(LocalSocket {
-            portable_private: true,
-            pair_identity: Some(Arc::new(())),
-            inbox: b,
-            link: lb,
-            stream,
-            nonblocking: nb(),
-            unix: None,
-        })) {
-            Ok(fd) => fd,
-            Err(e) => {
-                self.fds.take(first);
-                return Err(e);
-            }
-        };
+        let (first, second) = self.alloc_fd_pair(
+            FdEntry::Local(LocalSocket {
+                portable_private: true,
+                pair_identity: Some(Arc::new(())),
+                inbox: a.clone(),
+                link: la,
+                stream,
+                nonblocking: nb(),
+                unix: None,
+            }),
+            FdEntry::Local(LocalSocket {
+                portable_private: true,
+                pair_identity: Some(Arc::new(())),
+                inbox: b,
+                link: lb,
+                stream,
+                nonblocking: nb(),
+                unix: None,
+            }),
+        )?;
         self.set_cloexec(first, cloexec);
         self.set_cloexec(second, cloexec);
         Ok((first, second))

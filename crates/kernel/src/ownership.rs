@@ -116,6 +116,31 @@ impl<T> FdTable<T> {
         }
     }
 
+    /// Two descriptors at once (pipe, socketpair), all or nothing: if the
+    /// second slot is refused the first is taken back (and its charge
+    /// refunded) before returning, so a failed pair leaves the table and
+    /// ledger unchanged (`prove_fdpath_pair`). `Err(full)` as in `alloc`.
+    pub fn alloc_pair(&mut self, a: T, b: T) -> Result<(usize, usize), bool> {
+        let fa = self.alloc(a).map_err(|(_, full)| full)?;
+        match self.alloc(b) {
+            Ok(fb) => Ok((fa, fb)),
+            Err((_, full)) => {
+                self.take(fa);
+                Err(full)
+            }
+        }
+    }
+
+    /// `F_DUPFD`: `e` goes into the lowest free slot `>= min`.
+    /// `Err(true)`: none free (`EMFILE`); `Err(false)`: ledger full
+    /// (`ENFILE`). An error changes nothing (`prove_fdpath_dupfd`).
+    pub fn alloc_from(&mut self, min: usize, e: T) -> Result<usize, (T, bool)> {
+        let Some(fd) = (min..self.slots.len()).find(|&i| self.slots[i].is_none()) else {
+            return Err((e, true));
+        };
+        self.install(fd, e).map(|_| fd).map_err(|e| (e, false))
+    }
+
     /// Empty slot `fd`, releasing its charge.
     pub fn take(&mut self, fd: usize) -> Option<T> {
         let e = self.slots.get_mut(fd)?.take()?;
@@ -476,5 +501,266 @@ mod kani_fdtable {
                 assert_eq!(kept, 0);
             }
         }
+    }
+}
+
+/// Per-path fd quota: every fd-creating syscall path, including its error
+/// unwinds, moves the tenant ledger by exactly the descriptors it leaves
+/// open, from ANY invariant-satisfying table and ANY ledger limit. The
+/// path → harness map is `FD_PATHS` (checked against the source by
+/// `fd_paths_are_registered`).
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_fd_paths {
+    use super::*;
+
+    const N: usize = 4;
+
+    fn occupied(t: &FdTable<u8>) -> u64 {
+        t.iter().filter(|s| s.is_some()).count() as u64
+    }
+
+    /// Arbitrary table charged to `l`, ledger at an arbitrary base under an
+    /// arbitrary (possibly already exceeded) limit.
+    fn setup(l: &'static ObjLedger) -> FdTable<u8> {
+        let base: u64 = kani::any();
+        kani::assume(base <= 8);
+        l.add_forced(base);
+        let max: u64 = kani::any();
+        kani::assume(max <= 16);
+        l.set_max(max);
+        let mut v = Vec::with_capacity(N);
+        for _ in 0..N {
+            v.push(if kani::any() { Some(kani::any()) } else { None });
+        }
+        let mut t = FdTable::from_slots_forced(v, l);
+        t.free_lo = t.iter().position(Option::is_none).unwrap_or(N);
+        t
+    }
+
+    fn check(t: &FdTable<u8>, l: &ObjLedger, before: u64, occ0: u64) {
+        assert_eq!(t.charged(), occupied(t));
+        assert_eq!(l.used() + occ0, before + occupied(t));
+    }
+
+    /// open/openat/O_PATH/eventfd/signalfd/epoll/socket/accept/procself:
+    /// one `alloc`; a later failure (e.g. copy_out) closes it again.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_fdpath_single() {
+        static L: ObjLedger = ObjLedger::new(0);
+        let mut t = setup(&L);
+        let (before, occ0) = (L.used(), occupied(&t));
+        match t.alloc(kani::any()) {
+            Ok(fd) => {
+                assert_eq!(L.used(), before + 1);
+                assert!(t[fd].is_some());
+                if kani::any() {
+                    t.take(fd);
+                    assert_eq!(L.used(), before);
+                }
+            }
+            Err(_) => assert_eq!((L.used(), occupied(&t)), (before, occ0)),
+        }
+        check(&t, &L, before, occ0);
+    }
+
+    /// pipe/pipe2/socketpair: both or neither, then the copy_out unwind.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_fdpath_pair() {
+        static L: ObjLedger = ObjLedger::new(0);
+        let mut t = setup(&L);
+        let (before, occ0) = (L.used(), occupied(&t));
+        match t.alloc_pair(kani::any(), kani::any()) {
+            Ok((a, b)) => {
+                assert!(a != b && t[a].is_some() && t[b].is_some());
+                assert_eq!(L.used(), before + 2);
+                if kani::any() {
+                    t.take(a);
+                    t.take(b);
+                    assert_eq!(L.used(), before);
+                }
+            }
+            Err(full) => {
+                assert_eq!((L.used(), occupied(&t)), (before, occ0));
+                // EMFILE only when fewer than 2 slots are free; ENFILE only
+                // when the ledger cannot take both.
+                if full {
+                    assert!(occ0 + 2 > N as u64);
+                } else {
+                    assert!(before + 2 > L.max());
+                }
+            }
+        }
+        check(&t, &L, before, occ0);
+    }
+
+    /// fcntl F_DUPFD / F_DUPFD_CLOEXEC.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_fdpath_dupfd() {
+        static L: ObjLedger = ObjLedger::new(0);
+        let mut t = setup(&L);
+        let (before, occ0) = (L.used(), occupied(&t));
+        let min: usize = kani::any();
+        kani::assume(min < N);
+        match t.alloc_from(min, kani::any()) {
+            Ok(fd) => {
+                assert!(fd >= min);
+                assert!((min..fd).all(|i| t[i].is_some()));
+                assert_eq!(L.used(), before + 1);
+            }
+            Err((_, full)) => {
+                assert_eq!((L.used(), occupied(&t)), (before, occ0));
+                assert_eq!(full, (min..N).all(|i| t[i].is_some()));
+            }
+        }
+        check(&t, &L, before, occ0);
+    }
+
+    /// dup2/dup3: close `newfd` if open, then `install`; a refused install
+    /// leaves `newfd` closed (Linux) and its charge refunded.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_fdpath_dup2() {
+        static L: ObjLedger = ObjLedger::new(0);
+        let mut t = setup(&L);
+        let (before, occ0) = (L.used(), occupied(&t));
+        let newfd: usize = kani::any();
+        kani::assume(newfd < N);
+        let was = t[newfd].is_some() as u64;
+        t.take(newfd);
+        assert_eq!(L.used(), before - was);
+        match t.install(newfd, kani::any()) {
+            Ok(old) => {
+                assert!(old.is_none());
+                assert_eq!(L.used(), before - was + 1);
+            }
+            Err(_) => assert!(t[newfd].is_none() && L.used() == before - was),
+        }
+        check(&t, &L, before, occ0);
+    }
+
+    /// recvmsg SCM_RIGHTS: up to `fit` allocs, each failure truncates; a
+    /// failed control-buffer copy closes every one installed.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_fdpath_scm_rights() {
+        static L: ObjLedger = ObjLedger::new(0);
+        let mut t = setup(&L);
+        let (before, occ0) = (L.used(), occupied(&t));
+        let k: usize = kani::any();
+        kani::assume(k <= 3);
+        let mut got: Vec<usize> = Vec::new();
+        for _ in 0..k {
+            if let Ok(fd) = t.alloc(kani::any()) {
+                got.push(fd);
+            }
+        }
+        assert_eq!(L.used(), before + got.len() as u64);
+        if kani::any() {
+            for fd in got {
+                t.take(fd);
+            }
+            assert_eq!(L.used(), before);
+        }
+        check(&t, &L, before, occ0);
+    }
+}
+
+/// Every fd-creating call site in `linux_abi` (path, file, count) and the
+/// Kani harness covering its charge and error unwind. A new site fails
+/// `fd_paths_are_registered` until it is routed through a proved
+/// `FdTable` entry point and listed here.
+#[cfg(test)]
+const FD_PATHS: &[(&str, &str, usize, &str)] = &[
+    (
+        "alloc_fd(",
+        "linux_abi.rs",
+        10,
+        "prove_fdpath_single / prove_fdpath_scm_rights",
+    ),
+    (
+        "alloc_fd(",
+        "linux_abi/unix_sys.rs",
+        2,
+        "prove_fdpath_single",
+    ),
+    (
+        "alloc_fd(",
+        "linux_abi/mount_sys.rs",
+        2,
+        "prove_fdpath_single",
+    ),
+    (
+        "alloc_fd(",
+        "linux_abi/inet_sys.rs",
+        2,
+        "prove_fdpath_single",
+    ),
+    (
+        "alloc_fd(",
+        "linux_abi/procself.rs",
+        2,
+        "prove_fdpath_single",
+    ),
+    ("fds.alloc_pair(", "linux_abi.rs", 1, "prove_fdpath_pair"),
+    ("fds.alloc_from(", "linux_abi.rs", 1, "prove_fdpath_dupfd"),
+    ("fds.install(", "linux_abi.rs", 1, "prove_fdpath_dup2"),
+    ("fds.alloc(", "linux_abi.rs", 1, "prove_fdpath_single"),
+];
+
+#[cfg(test)]
+mod fd_path_registry {
+    extern crate std;
+    use super::FD_PATHS;
+    use std::string::String;
+    use std::vec::Vec;
+
+    #[test]
+    fn fd_paths_are_registered() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = std::vec![root.join("linux_abi"), root.join("linux_abi.rs")];
+        let mut found: Vec<(String, String, usize)> = Vec::new();
+        while let Some(p) = stack.pop() {
+            if p.is_dir() {
+                stack.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            let rel = p
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let src = std::fs::read_to_string(&p).unwrap();
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .map(|l| String::from(l) + "\n")
+                .collect();
+            for pat in [
+                "alloc_fd(",
+                "fds.alloc_pair(",
+                "fds.alloc_from(",
+                "fds.install(",
+                "fds.alloc(",
+            ] {
+                let n = code.matches(pat).count();
+                if n > 0 {
+                    found.push((String::from(pat), rel.clone(), n));
+                }
+            }
+        }
+        found.sort();
+        let mut want: Vec<(String, String, usize)> = FD_PATHS
+            .iter()
+            .map(|(p, f, n, _)| (String::from(*p), String::from(*f), *n))
+            .collect();
+        want.sort();
+        assert_eq!(
+            found, want,
+            "unregistered fd-creating path: prove it and list it in FD_PATHS"
+        );
     }
 }
