@@ -52,6 +52,7 @@ GATES=(
   "verify-ap-trampoline|light|python3 scripts/verify-ap-trampoline.py --mutants|asm-unsafe"
   "verify-clone-resync|light|python3 scripts/verify-clone-resync.py --selftest|snapshot"
   "verify-snapshot-randomness|light|python3 scripts/verify-snapshot-randomness.py --selftest|snapshot"
+  "verify-egress-sites|light|python3 scripts/verify-egress-sites.py --selftest|isolation"
   "verify-hal-shells|light|python3 scripts/verify-hal-shells.py|asm-unsafe"
   "check-no-double-zero|light|python3 scripts/check-no-double-zero.py|frame-alloc"
   "check-frame-mints|light|bash scripts/check-frame-mints.sh|frame-alloc"

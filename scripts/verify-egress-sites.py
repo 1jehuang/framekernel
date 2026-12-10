@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Tenant egress call-site completeness: every tenant send/connect path that
+can put a frame on the external NIC consults the Verus-proved egress decision.
+
+The decision is proved in Verus (crates/kernel/verus/tenant_route.rs:
+`admit` selects the NIC only for an External route with an exact grant) and
+crates/kernel/tests/egress_gate.rs pins `Stack::route` as its only consumer.
+This lint closes the call sites around it:
+
+1. Syscall surface: socket(2) creates only AF_INET SOCK_STREAM/SOCK_DGRAM
+   (no SOCK_RAW, AF_PACKET, AF_NETLINK, AF_INET6), so DNS is plain UDP and
+   there is no raw/packet path. Tenant glue (inet_sys.rs) reaches the stack
+   only through the vetted Stack methods below; connect/send are the only
+   ones that can originate traffic.
+2. A socket lives on the external interface only if `Sock.ext` is true, and
+   every write of `.ext` is vetted: Sock::new and bind set false, connect sets
+   it from `self.route(..)`, udp_open from its `ext` argument, accept copies
+   the listener's (listen refuses an external socket, bind refuses the host
+   address). Every `udp_open(s, Some(x))` passes a route result.
+3. No code adds/mutates in the external socket set by literal (`smut(true)`,
+   `new_tcp(_, true)`, `new_udp(true)`); TCP connect touches `e.set` only in
+   the `(true, Some(e))` arm after the route decision.
+4. send: datagrams route (dst or connected peer) before udp_open/send_slice;
+   an external stream re-routes its peer before queueing bytes.
+5. Raw NIC types (ExtNic, hal::ena, crate::net frame builder) are not
+   reachable from linux_abi except the kernel-boot `attach_external`.
+
+`--selftest` mutates the sources and requires each mutant to be caught.
+"""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SRC = ROOT / "crates/kernel/src"
+
+STACK_CALLS = {"connect", "send", "bind", "listen", "accept", "recv", "close", "shutdown",
+               "readiness", "poll", "ext_active", "local_addr", "peer_addr", "take_error",
+               "set_nodelay"}
+EXT_WRITES = {
+    ("new", "ext: false,"),
+    ("bind", "s.ext = false;"),
+    ("udp_open", "s.ext = e;"),
+    ("connect", "s.ext = ext;"),
+    ("accept", "c.ext = s.ext;"),
+}
+
+
+def fn_body(src, name):
+    m = re.search(r"\bfn\s+" + re.escape(name) + r"\b[^{]*\{", src)
+    if not m:
+        return ""
+    i, d = m.end(), 1
+    while d and i < len(src):
+        d += {"{": 1, "}": -1}.get(src[i], 0)
+        i += 1
+    return src[m.start():i]
+
+
+def strip_tests(t):
+    out, i = [], 0
+    for m in re.finditer(r"#\[cfg\((test|kani)\)\]\s*mod\s+\w+\s*\{", t):
+        if m.start() < i:
+            continue
+        out.append(t[i:m.start()])
+        j, d = m.end(), 1
+        while d and j < len(t):
+            d += {"{": 1, "}": -1}.get(t[j], 0)
+            j += 1
+        i = j
+    out.append(t[i:])
+    return re.sub(r"//[^\n]*", "", "".join(out))
+
+
+def fns(src):
+    """(name, body) for every fn, outermost first."""
+    for m in re.finditer(r"\bfn\s+(\w+)\b", src):
+        yield m.group(1), fn_body(src[m.start():], m.group(1))
+
+
+def check(files):
+    errs = []
+    inet = strip_tests(files.get("inet.rs", ""))
+    sysf = strip_tests(files.get("linux_abi/inet_sys.rs", ""))
+    # 1. syscall surface.
+    so = fn_body(sysf, "sys_socket")
+    if not re.search(r"if domain != 2 \{\s*return -97;", so):
+        errs.append("sys_socket accepts a non-AF_INET domain")
+    km = re.search(r"let kind = match \(ty & 0xf, proto\) \{(.*?)\};", so, re.S)
+    arms = [a.strip() for a in km.group(1).split("\n") if a.strip()] if km else []
+    if arms != ["(1, 0 | 6) => Kind::Stream,", "(2, 0 | 17) => Kind::Dgram,",
+                "(1 | 2, _) => return EPROTONOSUPPORT,", "_ => return -94,"]:
+        errs.append("sys_socket accepts a type other than SOCK_STREAM/SOCK_DGRAM (raw?)")
+    for m in set(re.findall(r"\bst\.(\w+)\(", sysf)):
+        if m not in STACK_CALLS:
+            errs.append(f"inet_sys: unvetted Stack entry point st.{m}()")
+    # 2. Sock.ext writes.
+    seen = set()
+    for name, body in fns(inet):
+        for w in re.findall(r"(?<![\w.])\w+\.ext\s*=[^=][^;]*;|^\s*ext:\s*[^,]+,", body, re.M):
+            w = w.strip()
+            if w.startswith(("self.", "private.")) or (name, w) == ("with_policy", "ext: None,"):
+                continue  # Stack.ext (NIC transport): checked below
+            if (name, w) not in EXT_WRITES:
+                errs.append(f"inet.rs fn {name}: unvetted Sock.ext write: {w}")
+            seen.add((name, w))
+    for name, w in EXT_WRITES:
+        if w not in fn_body(inet, name):
+            errs.append(f"inet.rs fn {name}: missing pinned ext write {w}")
+    # self.ext (NIC Option) writes are only the loan/attach.
+    for name, body in fns(inet):
+        for w in re.findall(r"(?:self\.(?:\d\.)?|private\.)ext\s*=[^=]", body):
+            if name not in ("with_loopback", "drop", "attach_ext"):
+                errs.append(f"inet.rs fn {name}: NIC transport moved: {w}")
+    con = fn_body(inet, "connect")
+    r, a = con.find("let (dst, ext) = self.route(s.kind, ep)?;\n        if s.local"), con.find("s.ext = ext;")
+    if not (0 <= r < a):
+        errs.append("connect: Sock.ext not set from the stream route decision")
+    for name, body in fns(inet):
+        for arg in re.findall(r"udp_open\(s, (Some\([^)]*\)|None)\)", body):
+            if arg == "None":
+                if name != "bind" or "s.ext = false;" not in body:
+                    errs.append(f"{name}: udp_open(None) on a socket not pinned local")
+            elif arg != "Some(ext)" or not re.search(r"let \(dst, ext\) = self\.route\(", body):
+                errs.append(f"{name}: udp_open({arg}) not from a route decision")
+    lis = fn_body(inet, "listen")
+    if not re.search(r"if s\.ext \{\s*return Err\(EACCES\);", lis):
+        errs.append("listen: external socket can become a NIC listener")
+    if not re.search(r"self\.ext_addr\(\) == Some\(ip\) \{\s*return Err\(EACCES\);", fn_body(inet, "bind")):
+        errs.append("bind: tenant may claim the host address")
+    # 3. no literal external-set access.
+    for pat in (r"smut\(true\)", r"new_tcp\([^)]*,\s*true\)", r"new_udp\(true\)"):
+        if re.search(pat, inet):
+            errs.append(f"inet.rs: literal external socket-set access {pat}")
+    t = con.find("(true, Some(e)) => e.set.get_mut::<tcp::Socket>(h).connect(")
+    if t < 0 or t < r or inet.count("e.set.get_mut") != 1:
+        errs.append("connect: external set touched outside the routed (true, Some(e)) arm")
+    # 4. send ordering.
+    snd = fn_body(inet, "send")
+    rd = snd.find("self.route(s.kind, dst.or(s.peer).ok_or(EDESTADDRREQ)?)?")
+    uo = snd.find("self.udp_open(s, Some(ext))?")
+    ss = snd.find("u.send_slice(data, dst)")
+    if not (0 <= rd < uo < ss):
+        errs.append("send: datagram leaves before its route decision")
+    rs = re.search(r"if s\.ext \{\s*if let Some\(peer\) = [^{]*\{\s*self\.route\(Kind::Stream, peer\)\?;", snd)
+    tq = snd.find("t.send_slice(data)")
+    if not rs or not (0 <= rs.start() < tq):
+        errs.append("send: external stream bytes queued without re-routing the peer")
+    # 5. raw NIC types out of tenant reach.
+    for rel, txt in files.items():
+        if not rel.startswith("linux_abi"):
+            continue
+        body = strip_tests(txt)
+        ok = fn_body(body, "attach_external") if rel == "linux_abi/inet_sys.rs" else ""
+        rest = body.replace(ok, "") if ok else body
+        for pat in ("ExtNic", "hal::ena", "hal::e1000", "crate::net::", "EnaNic", "E1000Nic", "FrameNic"):
+            if pat in rest:
+                errs.append(f"{rel}: tenant code reaches raw NIC path {pat}")
+    return errs
+
+
+def load():
+    return {str(p.relative_to(SRC)): p.read_text() for p in SRC.rglob("*.rs")}
+
+
+MUTANTS = [
+    ("linux_abi/inet_sys.rs", "            _ => return -94, // ESOCKTNOSUPPORT",
+     "            (3, _) => Kind::Dgram,\n            _ => return -94, // ESOCKTNOSUPPORT"),
+    ("linux_abi/inet_sys.rs", "        if domain != 2 {", "        if domain != 2 && domain != 17 {"),
+    ("inet.rs", "        let (dst, ext) = self.route(s.kind, ep)?;\n        if s.local",
+     "        let (dst, ext) = (ep, true);\n        if s.local"),
+    ("inet.rs", "        s.ext = false;\n        s.port_held = true;", "        s.ext = true;\n        s.port_held = true;"),
+    ("inet.rs", "        if s.ext {\n            return Err(EACCES);", "        if false {\n            return Err(EACCES);"),
+    ("inet.rs", "                let h = self.udp_open(s, Some(ext))?;", "                let h = self.udp_open(s, Some(true))?;"),
+    ("inet.rs", "                if s.ext {\n                    if let Some(peer)", "                if false {\n                    if let Some(peer)"),
+    ("inet.rs", "        let h = self.new_tcp(s.nodelay, s.ext);\n        let r =", "        let h = self.new_tcp(s.nodelay, true);\n        let r ="),
+    ("inet.rs", "        c.ext = s.ext;", "        c.ext = true;"),
+    ("inet.rs", "        if !ip.is_unspecified() && self.ext_addr() == Some(ip) {\n            return Err(EACCES);",
+     "        if false {\n            return Err(EACCES);"),
+    ("linux_abi/inet_sys.rs", "        with_stack(&f.ns, |st| st.connect(&mut s, ep))\n            .map(|()| 0)",
+     "        with_stack(&f.ns, |st| st.raw_send(&mut s, ep))\n            .map(|()| 0)"),
+    ("linux_abi/inet_sys.rs", "    pub(super) fn sys_socket(", "    fn leak(n: crate::inet::ExtNic) {}\n    pub(super) fn sys_socket("),
+]
+
+
+def main():
+    files = load()
+    errs = check(files)
+    if errs:
+        print("verify-egress-sites: FAIL")
+        for e in errs:
+            print("  " + e)
+        sys.exit(1)
+    if "--selftest" in sys.argv:
+        for i, (rel, old, new) in enumerate(MUTANTS):
+            assert files[rel].count(old) == 1, (i, rel, old)
+            m = dict(files)
+            m[rel] = files[rel].replace(old, new)
+            if not check(m):
+                print(f"verify-egress-sites: mutant {i} SURVIVED")
+                sys.exit(1)
+        print(f"verify-egress-sites: {len(MUTANTS)} mutants killed")
+    print("verify-egress-sites: ok (every tenant send/connect reaching the NIC passes Stack::route/admit)")
+
+
+main()
