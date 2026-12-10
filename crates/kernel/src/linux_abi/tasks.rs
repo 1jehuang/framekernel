@@ -1398,11 +1398,31 @@ pub(super) fn user_to_sched(t: Timeout) -> Timeout {
 }
 
 /// Move siblings whose timed futex wait expired to the run list (-ETIMEDOUT).
+///
+/// A cross-process `FUTEX_WAKE` on another CPU may already have chosen and
+/// counted one of these threads (removed it from the shared table and
+/// posted an unpark to this process's mail). Under one `SCHED` hold, apply
+/// that mail first, then time out and deregister the rest, so a counted
+/// wake is never turned into `-ETIMEDOUT` and no later wake can pick a
+/// thread that already timed out (Linux `unqueue_me`).
 pub(super) fn expire_parked(proc: &mut ProcessContext, now: u64) {
+    if !proc
+        .futex_parked
+        .iter()
+        .any(|e| e.1.is_some_and(|d| now >= d))
+    {
+        return;
+    }
+    expire_parked_locked(&mut SCHED.lock(), proc, now);
+}
+
+fn expire_parked_locked(s: &mut Sched, proc: &mut ProcessContext, now: u64) {
+    take_remote_signals(s, proc);
     let mut i = 0;
     while i < proc.futex_parked.len() {
         if proc.futex_parked[i].1.is_some_and(|d| now >= d) {
             let (_, _, mut t) = proc.futex_parked.remove(i);
+            s.life.futexes.cancel(proc.pid, t.tid);
             t.regs.rax = timedwait::timeout_result(SYS_FUTEX) as u64;
             proc.runnable.push_back(t);
         } else {
@@ -2545,6 +2565,44 @@ mod reseed_tests {
         a.finish_root_drain(1);
         assert_eq!(wake_in_root(&mut b, 0x5004, 1, 1), 1);
         assert!(b.life.futexes.take_woken(10, 11));
+    }
+
+    #[test]
+    fn counted_remote_futex_wake_survives_timeout() {
+        static HINT: AtomicU64 = AtomicU64::new(0);
+        let th = |tid| SavedThread {
+            tid,
+            wait_deadline: None,
+            sig_blocked: 0,
+            sig_pending: 0,
+            regs: hal::syscall::UserRegs::default(),
+            child_tidptr: 0,
+            flags: 0,
+        };
+        for woke in [true, false] {
+            let mut a = empty_sched();
+            a.mail = crate::sigmail::SigMail::scheduler(&HINT);
+            assert!(a.life.adopt(1, 7, 0x1000));
+            a.running[1] = Some((10, 1, false, (0, 10)));
+            let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+            a.life.futexes.arm_parked(10, 11, 0x5004, 0x5000);
+            p.futex_parked.push((0x5000, Some(5), th(11)));
+            if woke {
+                // Remote CPU chose and counted thread 11 before it expired.
+                assert_eq!(wake_in_root(&mut a, 0x5004, 1, 1), 1);
+            }
+            expire_parked_locked(&mut a, &mut p, 10);
+            assert!(p.futex_parked.is_empty());
+            let rax = p.runnable.back().unwrap().regs.rax;
+            if woke {
+                assert_eq!(rax, 0, "counted wake must not become ETIMEDOUT");
+            } else {
+                assert_eq!(rax, timedwait::timeout_result(SYS_FUTEX) as u64);
+                // Timed-out waiter is deregistered: a later wake counts nobody.
+                assert_eq!(wake_in_root(&mut a, 0x5004, 1, 1), 0);
+            }
+            assert!(!crate::sigmail::may_have_mail(&HINT));
+        }
     }
 
     #[test]
