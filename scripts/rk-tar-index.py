@@ -53,7 +53,7 @@ def index_source(path, src):
             continue
         if m.isdir():
             ents.append((1, m.mode & 0o7777, p, 0, 0, b"\0" * 32))
-        elif m.isreg():
+        elif m.type in (tarfile.REGTYPE, tarfile.AREGTYPE):  # guest tarfs regular file
             src.seek(m.offset_data)
             h = hashlib.sha256()
             left = m.size

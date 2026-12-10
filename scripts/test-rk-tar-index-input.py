@@ -81,6 +81,21 @@ class IndexInput(unittest.TestCase):
                 length = struct.unpack_from('<H', index, 24 + 4)[0]
                 self.assertEqual(index[80:80+length], b'/bin/worker')
 
+    def test_only_guest_regular_types_are_indexed(self):
+        index = runpy.run_path(str(Path(__file__).with_name('rk-tar-index.py')))['main']
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'root.tar'
+            with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as archive:
+                for name, kind in [('contig', tarfile.CONTTYPE), ('worker', tarfile.REGTYPE)]:
+                    member = tarfile.TarInfo(name)
+                    member.type = kind
+                    archive.addfile(member)
+            index(path)
+            with tarfile.open(path, 'r:') as archive:
+                data = archive.extractfile('.rk-index').read()
+            self.assertEqual(struct.unpack_from('<I', data, 8)[0], 1)
+            self.assertEqual(data[80:87], b'/worker')
+
     def test_offsets_address_raw_media(self):
         payload = b'worker-data' * 123
         for mode in ('w', 'w:gz'):

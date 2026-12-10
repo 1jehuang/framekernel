@@ -71,6 +71,15 @@ class ReceiverBytes(unittest.TestCase):
                         check(self.run_dir)
             self.stage(boot, [self.payload])
 
+    def test_contiguous_member_is_not_guest_regular_file(self):
+        with tarfile.open(self.run_dir / 'rootfs4.tar', 'w') as archive:
+            member = tarfile.TarInfo('xboot/in.img')
+            member.type = tarfile.CONTTYPE
+            member.size = len(self.payload)
+            archive.addfile(member, io.BytesIO(self.payload))
+        with self.assertRaisesRegex(ValueError, 'boot 4: ambiguous receiver image'):
+            check(self.run_dir)
+
     def test_nonregular_receiver_member(self):
         for kind in (tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE):
             for order in ('only', 'before', 'after'):

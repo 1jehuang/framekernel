@@ -14,4 +14,4 @@ rc=${PIPESTATUS[0]}
 set -e
 [[ $rc -eq 0 ]] || { echo "FAIL: kernel suite rc=$rc" >&2; exit 1; }
 python3 "$ROOT/scripts/check-smt-receipt.py" "$LOG"
-echo "PASS: SMT core scheduling (sibling exclusion + 2 tenants concurrent)"
+echo "PASS: SMT core scheduling (sibling exclusion + distinct core owners, remote Ring 3)"

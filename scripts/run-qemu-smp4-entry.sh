@@ -24,6 +24,5 @@ grep -Fq 'P0.5 NMI IPI: taken on own IST2 by 3/3 APs (kernel context)' "$LOG" ||
 grep -Fq 'TLB shootdown ok: acked by 3 APs' "$LOG" || { echo "FAIL: shootdown" >&2; exit 1; }
 grep -Fq 'P0.5 percpu: ids consistent=true resched IPI acked by 3/3 APs, ap_entry_allowed=false' "$LOG" ||
   { echo "FAIL: per-CPU identity / resched IPI" >&2; exit 1; }
-grep -Fq 'P0.5 AP Ring 3: gate open, 3/3 APs armed, user ELF exited 42 on 3/3 APs (9 syscalls, 0 on wrong CPU)' "$LOG" ||
-  { echo "FAIL: Ring 3 + SYSCALL on every AP's own per-CPU entry" >&2; exit 1; }
+python3 "$ROOT/scripts/check-smp4-ring3.py" "$LOG"
 echo "PASS: -smp 4, per-CPU ids + resched IPI on 3/3 APs, gate closed at boot (0 refused), then Ring 3 ELF + syscalls on 3/3 APs' own entry state, suite rc=0"

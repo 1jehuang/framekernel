@@ -30,6 +30,13 @@ for bad in 'reclaimed=3' 'reclaimed=0' 'reclaimed=4extra'; do
   if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo "accepted $bad" >&2; exit 1; fi
 done
 export RUSTC_QEMU_SERIAL_LOG="$tmp/explicit.serial"
+for bad in 'status=01 masked_halts=0' 'status=0' 'status=0 masked_halts=0extra'; do
+  sed "s/status=0 masked_halts=0/$bad/" "$tmp/markers" > "$RUSTC_QEMU_SERIAL_LOG"
+  if "$tmp/scripts/run-qemu-rustc-smp4.sh"; then echo "accepted wake $bad" >&2; exit 1; fi
+done
+cp "$tmp/markers" "$RUSTC_QEMU_SERIAL_LOG"
+sed -n '/idle kick:/s/status=0/status=1/p' "$tmp/markers" >> "$RUSTC_QEMU_SERIAL_LOG"
+if "$tmp/scripts/run-qemu-rustc-smp4.sh"; then echo 'accepted conflicting wake receipts' >&2; exit 1; fi
 for value in 1 5 2extra; do
   sed "s/overlap=2/overlap=$value/" "$tmp/markers" > "$RUSTC_QEMU_SERIAL_LOG"
   if "$tmp/scripts/run-qemu-rustc-smp4.sh"; then echo "accepted overlap=$value" >&2; exit 1; fi

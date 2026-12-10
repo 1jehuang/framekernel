@@ -9,7 +9,7 @@ CONCURRENT = PREFIX + r" concurrent: tenant (\d+) held CPU 0's core while tenant
 
 
 def check(text):
-    receipts = [s for s in text.splitlines() if s.startswith('[rust-kernel] P1.4 core-sched')]
+    receipts = [s.removesuffix('\r') for s in text.split('\n') if s.startswith('[rust-kernel] P1.4 core-sched')]
     if len(receipts) != 2:
         raise ValueError('expected exactly two guest probe receipts')
     first, second = re.fullmatch(SIBLING, receipts[0]), re.fullmatch(CONCURRENT, receipts[1])

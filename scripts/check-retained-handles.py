@@ -16,7 +16,7 @@ for line in text.splitlines():
     if line.startswith('[retained]'):
         if finished:
             sys.exit('sample after retained handle completion')
-        match = re.fullmatch(r'\[retained\] live=(\d+) frames=(\d+) witness=(\d+) tables=(\d+) cas=(\d+) heap_bytes=(\d+)', line)
+        match = re.fullmatch(r'\[retained\] live=(\d+) frames=(\d+) witness=(\d+) tables=(\d+) cas=(\d+) heap_bytes=(\d+)', line, re.ASCII)
         if not match:
             sys.exit(f'malformed sample: {line}')
         rows.append(tuple(map(int, match.groups())))

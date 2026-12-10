@@ -72,7 +72,7 @@ class Receipts(unittest.TestCase):
                 summarize(before + 'PEER-BEGIN phase=pressure' + damaged)
 
     def test_reject(self):
-        for old, new in [('id=2 ok', 'id=1 ok'), ('edge=1', 'edge=0'),
+        for old, new in [('worker=3001', 'worker=3０01'), ('id=2 ok', 'id=1 ok'), ('edge=1', 'edge=0'),
                          ('PEER-PASS', ''), ('ok=1', 'ok=0'),
                          ('PEER-BEGIN phase=pressure', 'PEER-BEGIN phase=isolated')]:
             with self.subTest(old=old), self.assertRaises(ValueError):

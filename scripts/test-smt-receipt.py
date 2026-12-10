@@ -20,6 +20,11 @@ class Receipt(unittest.TestCase):
                     else:
                         check(receipt)
 
+    def test_control_bytes_do_not_frame_serial_records(self):
+        for separator in ('\r', '\v', '\f', '\x1c'):
+            with self.subTest(separator=separator), self.assertRaises(ValueError):
+                check(A + separator + B)
+
     def test_relationships(self):
         text = '\r\n'.join([A, B])
         check(text)

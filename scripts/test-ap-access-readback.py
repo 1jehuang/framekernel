@@ -15,6 +15,10 @@ class ApReadback(unittest.TestCase):
             verdict = marker + (on if bits & 2 else off)
             serial = b'boot diagnostic\r\n' + b'\r\n'.join(rows + [verdict])
             self.assertTrue(passed(serial, bits))
+            # A serial collision must not hide an extra CPU or probe result.
+            for damaged in (rows[0], marker + (off if bits & 2 else on)):
+                with self.subTest(bits=bits, damaged=damaged):
+                    self.assertFalse(passed(serial + b'\nconsole: ' + damaged, bits))
             for pos in range(len(rows)):
                 early = rows[:pos] + [verdict] + rows[pos:]
                 self.assertFalse(passed(b'\n'.join(early), bits))

@@ -37,10 +37,10 @@ import sys
 lines = Path(sys.argv[1]).read_bytes().splitlines()
 prefix = b'[rust-kernel] P0 usercopy regression:'
 want = prefix + b' RO/supervisor rejection + RW copy + cross-page EFAULT passed; smap=' + sys.argv[2].encode()
-if [line for line in lines if line.startswith(prefix)] != [want]:
+if [line for line in lines if prefix in line] != [want]:
     sys.exit('FAIL: missing, conflicting or incorrect runtime SMAP result')
 fix = b'[rust-kernel] P0 usercopy fault fixup:'
-if [line for line in lines if line.startswith(fix)] != [fix + b' protected/absent/partial-copy EFAULT passed']:
+if [line for line in lines if fix in line] != [fix + b' protected/absent/partial-copy EFAULT passed']:
     sys.exit('FAIL: expected one completed usercopy fault-fixup test')
 PY
   sha256sum target/esp/EFI/BOOT/BOOTX64.EFI | cut -d' ' -f1 > "$logs/$mode.sha256"

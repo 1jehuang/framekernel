@@ -41,6 +41,9 @@ class LeanAuditOutputTests(unittest.TestCase):
     def test_unexpected_theorem(self):
         self.check_output(BAR, BAZ, "'Foo.other' does not depend on any axioms")
 
+    def test_duplicate_axiom(self):
+        self.check_output("'Foo.bar' depends on axioms: [propext, propext]", BAZ)
+
     def test_disallowed_axiom(self):
         self.check_output("'Foo.bar' depends on axioms: [propext, sorryAx]", BAZ)
 
