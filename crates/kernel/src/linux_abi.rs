@@ -6155,6 +6155,22 @@ impl ProcessContext {
         Ok((n, start + n, out_end))
     }
 
+    // Stable open-description order for regular-file transfers in either
+    // direction. A duplicated description contributes exactly one lock.
+    fn transfer_cursors(&self, input: Option<usize>, output: Option<usize>)
+        -> (Option<FileOff>, Option<FileOff>)
+    {
+        let cursor = |fd| match self.fd_entry(fd) {
+            Some(FdEntry::File { offset, .. }) => Some(offset.clone()),
+            _ => None,
+        };
+        match (input.and_then(cursor), output.and_then(cursor)) {
+            (Some(a), Some(b)) if Arc::ptr_eq(&a.0, &b.0) => (Some(a), None),
+            (Some(a), Some(b)) if Arc::as_ptr(&a.0) > Arc::as_ptr(&b.0) => (Some(b), Some(a)),
+            pair => pair,
+        }
+    }
+
     /// `sendfile(out_fd, in_fd, *offset, count)`.
     fn sys_sendfile(&mut self, out_fd: usize, in_fd: usize, off_ptr: u64, count: u64) -> i64 {
         let in_off = match self.read_loff(off_ptr) {
@@ -6162,6 +6178,14 @@ impl ProcessContext {
             Err(e) => return e,
         };
         let out_is_file = matches!(self.fds.get(out_fd), Some(Some(FdEntry::File { .. })));
+        // Never hold a position spinlock while writing to a pipe or socket.
+        let (first, second) = if out_is_file {
+            self.transfer_cursors(in_off.is_none().then_some(in_fd), Some(out_fd))
+        } else {
+            (None, None)
+        };
+        let _first = first.as_ref().map(|c| c.0.write_lock.lock());
+        let _second = second.as_ref().map(|c| c.0.write_lock.lock());
         match self.splice_file(in_fd, in_off, out_fd, None, count) {
             Ok((n, in_end, out_end)) => {
                 if off_ptr != 0 {
@@ -6208,22 +6232,11 @@ impl ProcessContext {
         if self.append_destination(out_fd) {
             return -EBADF;
         }
-        // Hold each implicit open description across selection, copy and update.
-        // Opposite-direction transfers must take the same order, even when
-        // their fd numbers differ. Cloned Arcs keep both identities stable.
-        let cursor = |fd| match self.fd_entry(fd) {
-            Some(FdEntry::File { offset, .. }) => Some(offset.clone()),
-            _ => None,
-        };
-        let input = in_off.is_none().then(|| cursor(in_fd)).flatten();
-        let output = out_off.is_none().then(|| cursor(out_fd)).flatten();
-        let (first, second) = match (input.as_ref(), output.as_ref()) {
-            (Some(a), Some(b)) if Arc::ptr_eq(&a.0, &b.0) => (Some(a), None),
-            (Some(a), Some(b)) if Arc::as_ptr(&a.0) > Arc::as_ptr(&b.0) => (Some(b), Some(a)),
-            pair => pair,
-        };
-        let _first = first.map(|c| c.0.write_lock.lock());
-        let _second = second.map(|c| c.0.write_lock.lock());
+        let (first, second) = self.transfer_cursors(
+            in_off.is_none().then_some(in_fd), out_off.is_none().then_some(out_fd),
+        );
+        let _first = first.as_ref().map(|c| c.0.write_lock.lock());
+        let _second = second.as_ref().map(|c| c.0.write_lock.lock());
         let paths = (self.fd_path(in_fd), self.fd_path(out_fd));
         if let (Some(a), Some(b)) = &paths {
             if a == b {
