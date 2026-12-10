@@ -28,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ABI = "crates/kernel/src/linux_abi.rs"
 TASKS = "crates/kernel/src/linux_abi/tasks.rs"
+OWN = "crates/kernel/src/ownership.rs"
 
 # Linux x86_64 syscalls taking a pid/tgid/tid argument.
 PID_NRS = {
@@ -83,7 +84,7 @@ def arm(abi, const, errs):
     return rest[: rest.index("\n")]
 
 
-def check(abi, tasks):
+def check(abi, tasks, own):
     errs = []
     consts = {int(v): k for k, v in re.findall(r"^const (SYS_\w+): u64 = (\d+);", abi, re.M)}
     for nr, name in sorted(PID_NRS.items()):
@@ -122,7 +123,16 @@ def check(abi, tasks):
     if len(re.findall(r"tasks::kill_other\(", abi)) < 2:
         errs.append("kill/rt_sigqueueinfo to another pid must route through tasks::kill_other")
     sig = fn_body(abi, "signal_target", errs)
-    if sig.count("proc.pid") < 2 or "return None" not in sig:
+    # The self-routing core lives in ownership.rs (Kani:
+    # prove_self_signal_only_reaches_own_threads); signal_target must hand it
+    # the caller's own ids and thread set, and the core must reject others.
+    if not re.search(r"crate::ownership::self_signal_target\(\s*args\.nr,\s*\(args\.a1, args\.a2, args\.a3\),\s*"
+                     r"\(proc\.pid, proc\.vpid, proc\.active_tid\),\s*\|t\| proc\.thread_blocked\(t\)\.is_some\(\),\s*\)", sig):
+        errs.append("signal_target: must delegate to ownership::self_signal_target with the caller's ids")
+    core = fn_body(own, "self_signal_target", errs)
+    if ("if !(target == 0 || target as i64 == pid || target as i64 == vpid) {\n                return None;" not in core
+            or "if tgid != pid && tgid != vpid {\n                return None;" not in core
+            or "if !own_thread(tid.unwrap_or(active_tid)) {\n        return None;" not in core):
         errs.append("signal_target: must only accept targets equal to the caller")
     qs = fn_body(abi, "queue_self_signal", errs)
     if "thread_blocked(t).is_none()" not in qs:
@@ -169,27 +179,30 @@ MUTANTS = [
     (ABI, "if args.a1 == 0 || args.a1 == self.vpid as u64 {", "if true {", "getpgid answers for any pid"),
     (ABI, "if pid != 0 && pid != self.pid as u64 && pid != self.vpid as u64 {", "if false {", "prlimit64 on another pid"),
     (ABI, "if pid != 0 && pid as i64 != self.pid && pid as i64 != self.vpid {", "if false {", "capget reads another pid's caps"),
+    (OWN, "if tgid != pid && tgid != vpid {", "if false {", "tgkill to a foreign tgid"),
+    (OWN, "if !own_thread(tid.unwrap_or(active_tid)) {", "if false {", "tkill to a foreign tid"),
+    (ABI, "(proc.pid, proc.vpid, proc.active_tid),", "(proc.pid, args.a1 as i64, proc.active_tid),", "self-signal ids taken from the request"),
     (ABI, "const SYS_CAPGET: u64 = 125;", "const SYS_CAPGET: u64 = 125;\nconst SYS_PIDFD_OPEN: u64 = 434;", "unclassified pid syscall"),
 ]
 
 
 def main():
-    abi, tasks = (ROOT / ABI).read_text(), (ROOT / TASKS).read_text()
-    errs = check(abi, tasks)
+    abi, tasks, own = (ROOT / ABI).read_text(), (ROOT / TASKS).read_text(), (ROOT / OWN).read_text()
+    errs = check(abi, tasks, own)
     for e in errs:
         print(f"[pid-reach] FAIL {e}")
     if errs:
         return 1
     print(f"[pid-reach] OK: {len(PID_NRS)} pid-taking syscalls classified")
     if "--mutants" in sys.argv:
-        src = {ABI: abi, TASKS: tasks}
+        src = {ABI: abi, TASKS: tasks, OWN: own}
         for f, old, new, why in MUTANTS:
             if src[f].count(old) != 1:
                 print(f"[pid-reach] mutant anchor missing: {why}")
                 return 1
             m = dict(src)
             m[f] = m[f].replace(old, new)
-            if not check(m[ABI], m[TASKS]):
+            if not check(m[ABI], m[TASKS], m[OWN]):
                 print(f"[pid-reach] SURVIVED mutant: {why}")
                 return 1
             print(f"[pid-reach] killed mutant: {why}")
