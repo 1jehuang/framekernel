@@ -287,18 +287,26 @@ pub enum RootSlot {
     Reject,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Contract of [`root_slot`] (named so `cow_ledger_model` steps take
+/// exactly the production decision).
+pub open spec fn root_slot_post(i: usize, e: u64, r: RootSlot) -> bool {
+    match r {
+        RootSlot::Skip => e & P == 0 || (e & U == 0 && 1 <= i < KERNEL_HALF),
+        RootSlot::Kernel(n) => n == e && e & P != 0 && n & U == 0
+            && (i == 0 || i >= KERNEL_HALF),
+        RootSlot::Link => i < USER_SLOTS && e & (P | U | HUGE) == (P | U),
+        RootSlot::Huge => i < USER_SLOTS && e & (P | U | HUGE) == (P | U | HUGE),
+        RootSlot::Reject => i >= USER_SLOTS && e & (P | U) == (P | U),
+    }
+}
+}
+
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        match r {
-            RootSlot::Skip => e & P == 0 || (e & U == 0 && 1 <= i < KERNEL_HALF),
-            RootSlot::Kernel(n) => n == e && e & P != 0 && n & U == 0
-                && (i == 0 || i >= KERNEL_HALF),
-            RootSlot::Link => i < USER_SLOTS && e & (P | U | HUGE) == (P | U),
-            RootSlot::Huge => i < USER_SLOTS && e & (P | U | HUGE) == (P | U | HUGE),
-            RootSlot::Reject => i >= USER_SLOTS && e & (P | U) == (P | U),
-        },
+    ensures root_slot_post(i, e, r),
 ))]
 pub const fn root_slot(i: usize, e: u64) -> RootSlot {
     if e & (P | U) == P | U {
@@ -327,6 +335,61 @@ pub const fn root_slot(i: usize, e: u64) -> RootSlot {
         return RootSlot::Kernel(e);
     }
     RootSlot::Skip
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Contract of [`fork_copy_leaf`] (named for `cow_ledger_model`).
+pub open spec fn copy_leaf_post(e: u64, child: u64, r: u64) -> bool {
+    &&& r & ADDR == child
+    &&& r & SHARED == 0
+    &&& r & COW_SOFT == 0
+    &&& r & (P | PROT_NONE | U) == e & (P | PROT_NONE | U)
+    &&& r & W != 0 ==> e & (W | COW_W) != 0
+}
+}
+
+/// The child's private copy of the live private-or-shared leaf `e`, mapping
+/// the fresh frame `child` (`populate_slot` when it neither CoW-aliases nor
+/// aliases): never `FLAG_SHARED` or CoW-marked, same presence, and writable
+/// only if `e` had (logical) write permission.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires child & ADDR == child,
+    ensures copy_leaf_post(e, child, r),
+))]
+pub const fn fork_copy_leaf(e: u64, child: u64) -> u64 {
+    // A CoW leaf (from an earlier fork) copied eagerly is the child's own
+    // frame: drop the CoW bits and restore its logical W. Never carry CoW
+    // soft bits (stale generation, or bit 52 overloaded by other leaf
+    // kinds) onto a private copy.
+    let entry = if e & COW != 0 {
+        cow_break_entry(e, child) & if e & COW_W != 0 { !0 } else { !W }
+    } else {
+        child | (e & !(ADDR | COW_SOFT))
+    };
+    let r = entry & !SHARED;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_k();
+        let b = break_spec(e, child);
+        assert(child & 0x000f_ffff_ffff_f000u64 == child
+            && b == (e & !(0x000f_ffff_ffff_f000u64 | 0x07f0_0000_0000_0800u64))
+                | (child & 0x000f_ffff_ffff_f000u64) | 2u64
+            && (entry == (if e & 0x800u64 != 0 {
+                    b & (if e & 0x10_0000_0000_0000u64 != 0 { !0u64 } else { !2u64 })
+                } else {
+                    child | (e & !(0x000f_ffff_ffff_f000u64 | 0x07f0_0000_0000_0800u64))
+                }))
+            && r == entry & !0x200u64
+            ==> r & 0x000f_ffff_ffff_f000u64 == child && r & 0x200u64 == 0
+                && r & 0x07f0_0000_0000_0800u64 == 0
+                && r & (1u64 | 0x400u64 | 4u64) == e & (1u64 | 0x400u64 | 4u64)
+                && (r & 2u64 != 0 ==> e & (2u64 | 0x10_0000_0000_0000u64) != 0))
+            by (bit_vector);
+    }
+    r
 }
 
 /// What address-space teardown (`destroy`) does with entry `e` at slot `i`

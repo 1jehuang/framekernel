@@ -34,9 +34,18 @@
 //! dead table with a nonzero row or an orphan live subtree (both excluded
 //! by `inv`).
 //!
-//! Not yet proved here (open): that the building steps (`share_tree` link,
-//! `populate_slot` alias/copy, root allocation, `cow_fault`) preserve
-//! [`inv`]; `fork_plan` still trusts that half.
+//! Building steps (each from `inv` to `inv`, over the production decisions'
+//! named contracts): root/table allocation [`lemma_add_table`], kernel slot
+//! copy [`lemma_kernel_slot`] (`root_slot_post`), `share_tree` link
+//! [`lemma_share_slot`] (`root_slot_post`, `share_post`, `shared_link`),
+//! `populate_slot` CoW alias [`lemma_cow_alias`] (`cow_candidate`,
+//! `mark_spec`), cache alias [`lemma_alias_shared`], private leaf copy
+//! [`lemma_copy_leaf`] (`copy_leaf_post`), deep table copy
+//! [`lemma_copy_table`] (`private_link`), and `cow_fault`'s in-place upgrade
+//! [`lemma_break_in_place`] (which also proves the frame was the sole
+//! mapping) and copy [`lemma_break_copy`] (`break_post`, acked put or leak).
+//! Error paths free the partial child root through [`lemma_destroy`].
+//! Still open: `unshare_link`'s copy (`push_down`) and `drop_covered`.
 //!
 //! Trusted (not proved here): that `paging::fork_tree` performs exactly
 //! these steps, in this order, per entry (its loops are the walker's; the
@@ -739,6 +748,662 @@ pub proof fn lemma_destroy(s: St, t: u64, dec: spec_fn(nat, int, u64) -> Teardow
     }
     assert(inv(s0, ex.insert(t)));
     lemma_destroy_from(s0, t, 4, 0, dec, ex);
+}
+
+// ------------------------------------------------------- building steps
+
+/// A fresh table `c` at level `lv` (`alloc_zero`: all entries zero), a
+/// root (`share_tree`/`clone_tree`'s `dst`) or not yet linked.
+pub open spec fn add_table(s: St, c: u64, lv: nat, root: bool) -> St {
+    St {
+        order: s.order.push(c),
+        live: s.live.insert(c),
+        roots: if root { s.roots.insert(c) } else { s.roots },
+        tab: |x: u64| if x == c { Seq::new(512, |k: int| 0u64) } else { (s.tab)(x) },
+        lvl: |x: u64| if x == c { lv } else { (s.lvl)(x) },
+        ..s
+    }
+}
+
+/// The frame `f` is fresh from the allocator: no entry names it, no count,
+/// never leaked (a leaked frame is never freed, so never reallocated).
+pub open spec fn fresh(s: St, f: u64) -> bool {
+    refs(s, f) == 0 && (s.cnt)(f) == 0 && (s.leak)(f) == 0 && !s.live.contains(f) && !s.order.contains(f)
+}
+
+proof fn lemma_mark_bits(e: u64)
+    ensures
+        mark_spec(e) & ADDR == e & ADDR,
+        mark_spec(e) & (P | PROT_NONE | SHARED) == e & (P | PROT_NONE | SHARED),
+{
+    lemma_k();
+    let g = ((e & GEN_MASK) + GEN_ONE) as u64 & GEN_MASK;
+    assert((e & 0x07e0_0000_0000_0000u64) <= 0x07e0_0000_0000_0000u64) by (bit_vector);
+    assert(g & !0x07e0_0000_0000_0000u64 == 0u64) by (bit_vector)
+        requires g == (((e & 0x07e0_0000_0000_0000u64) + 0x20_0000_0000_0000u64) as u64) & 0x07e0_0000_0000_0000u64;
+    let w: u64 = if e & (W | COW_W) != 0 { COW_W } else { 0 };
+    let m = mark_spec(e);
+    assert(m == (e & !(2u64 | 0x07f0_0000_0000_0800u64)) | 0x800u64 | w | g);
+    assert((w == 0x10_0000_0000_0000u64 || w == 0u64) && g & !0x07e0_0000_0000_0000u64 == 0u64
+        && m == (e & !(2u64 | 0x07f0_0000_0000_0800u64)) | 0x800u64 | w | g
+        ==> m & 0x000f_ffff_ffff_f000u64 == e & 0x000f_ffff_ffff_f000u64
+            && m & (1u64 | 0x400u64 | 0x200u64) == e & (1u64 | 0x400u64 | 0x200u64)) by (bit_vector);
+}
+
+proof fn lemma_break_bits(e: u64, f: u64)
+    ensures
+        break_spec(e, f) & ADDR == f & ADDR,
+        break_spec(e, f) & (P | PROT_NONE | SHARED) == e & (P | PROT_NONE | SHARED),
+        break_spec(e, f) & COW == 0,
+{
+    lemma_k();
+    let b = break_spec(e, f);
+    assert(b == (e & !(0x000f_ffff_ffff_f000u64 | 0x07f0_0000_0000_0800u64)) | (f & 0x000f_ffff_ffff_f000u64) | 2u64
+        ==> b & 0x000f_ffff_ffff_f000u64 == f & 0x000f_ffff_ffff_f000u64
+            && b & (1u64 | 0x400u64 | 0x200u64) == e & (1u64 | 0x400u64 | 0x200u64)
+            && b & 0x800u64 == 0) by (bit_vector);
+}
+
+/// A counted level-1 entry is exactly a live leaf without `FLAG_SHARED`.
+proof fn lemma_leaf_counted(i: int, e: u64, v: u64)
+    requires v & (P | PROT_NONE | SHARED) == e & (P | PROT_NONE | SHARED),
+    ensures counted(1, i, v) == counted(1, i, e),
+{
+    lemma_k();
+    assert(v & (1u64 | 0x400u64 | 0x200u64) == e & (1u64 | 0x400u64 | 0x200u64)
+        ==> (v & (1u64 | 0x400u64) != 0) == (e & (1u64 | 0x400u64) != 0)
+            && (v & 0x200u64 == 0) == (e & 0x200u64 == 0)) by (bit_vector);
+}
+
+proof fn lemma_shared_spec(v: u64)
+    ensures shared_link_spec(v) == crate::pt_share::shared_spec(v),
+{
+    lemma_k();
+    crate::pt_share::lemma_k();
+    assert((v & 2u64 == 0 && v & (1u64 | 0x80u64 | 0x800u64) == (1u64 | 0x800u64))
+        == (v & (1u64 | 2u64 | 0x80u64 | 0x800u64) == (1u64 | 0x800u64))) by (bit_vector);
+}
+
+/// Any write into a live table keeps the table structure.
+proof fn lemma_write_struct(s: St, t: u64, j: int, v: u64)
+    requires inv_struct(s), s.live.contains(t), 0 <= j < 512,
+    ensures inv_struct(write(s, t, j, v)),
+{
+    let s1 = write(s, t, j, v);
+    assert forall|y: u64, x: u64| s1.order.contains(y) && !s1.live.contains(y) implies #[trigger] tref(s1, y, x) == 0 by {
+        lemma_write_refs(s, t, j, v, x);
+    }
+}
+
+/// Two distinct counted entries naming `x`: the ledger holds both.
+pub proof fn lemma_two(s: St, t0: u64, j0: int, t2: u64, j2: int, x: u64)
+    requires
+        inv_struct(s), s.live.contains(t0), s.live.contains(t2),
+        0 <= j0 < nslots((s.lvl)(t0)), 0 <= j2 < nslots((s.lvl)(t2)), t0 != t2 || j0 != j2,
+        rc((s.lvl)(t0), j0, (s.tab)(t0)[j0], x) == 1, rc((s.lvl)(t2), j2, (s.tab)(t2)[j2], x) == 1,
+    ensures refs(s, x) >= 2,
+{
+    let s1 = write(s, t0, j0, 0);
+    lemma_write_refs(s, t0, j0, 0, x);
+    lemma_zero_uncounted((s.lvl)(t0), j0);
+    assert(at((s.lvl)(t0), j0, 0u64, x) == 0);
+    assert(at((s.lvl)(t0), j0, (s.tab)(t0)[j0], x) == 1);
+    lemma_write_struct(s, t0, j0, 0);
+    assert((s1.tab)(t2)[j2] == (s.tab)(t2)[j2]);
+    assert((s1.lvl)(t2) == (s.lvl)(t2));
+    assert(s1.order.contains(t2));
+    lemma_in_refs(s1, t2, j2, x);
+}
+
+pub proof fn lemma_ex_mono(s: St, ex: Set<u64>, f: u64)
+    requires inv(s, ex),
+    ensures inv(s, ex.insert(f)),
+{
+}
+
+/// Rewriting an entry into one naming the same references (CoW mark, the
+/// parent side of a link share, an in-place CoW upgrade, `adopt_link`).
+pub proof fn lemma_write_same(s: St, t: u64, j: int, v: u64, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(t), 0 <= j < 512,
+        forall|x: u64| #[trigger] at((s.lvl)(t), j, v, x) == at((s.lvl)(t), j, (s.tab)(t)[j], x),
+        (s.lvl)(t) == 1 && v & SHARED != 0 ==> v & COW == 0,
+        (s.lvl)(t) > 1 && j < nslots((s.lvl)(t)) && counted((s.lvl)(t), j, v) && !shared_link_spec(v)
+            ==> refs(s, v & ADDR) == 1,
+    ensures inv(write(s, t, j, v), ex),
+{
+    let s1 = write(s, t, j, v);
+    let lv = (s.lvl)(t);
+    let old = (s.tab)(t)[j];
+    lemma_write_struct(s, t, j, v);
+    assert forall|x: u64| #[trigger] refs(s1, x) == refs(s, x) by { lemma_write_refs(s, t, j, v, x); }
+    assert forall|f: u64| #[trigger] cnt_rel(refs(s1, f) + (s1.leak)(f), (s1.cnt)(f)) by {
+        assert(cnt_rel(refs(s, f) + (s.leak)(f), (s.cnt)(f)));
+    }
+    assert forall|f: u64| #[trigger] s1.live.contains(f) implies (s1.leak)(f) == 0 by { assert(s.live.contains(f)); }
+    assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < nslots((s1.lvl)(t2)) implies #[trigger] link_ok(s1, t2, i2) by {
+        if t2 == t && i2 == j {
+            if counted(lv, j, v) {
+                let a = v & ADDR;
+                assert(at(lv, j, v, a) == 1);
+                assert(rc(lv, j, old, a) == 1);
+                assert(link_ok(s, t, j));
+                assert(refs(s1, a) == refs(s, a));
+            }
+        } else {
+            assert(link_ok(s, t2, i2));
+            let e2 = (s.tab)(t2)[i2];
+            assert((s1.tab)(t2)[i2] == e2);
+            assert(refs(s1, e2 & ADDR) == refs(s, e2 & ADDR));
+        }
+    }
+    assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < 512 implies #[trigger] leaf_ok(s1, t2, i2) by {
+        if !(t2 == t && i2 == j) {
+            assert(leaf_ok(s, t2, i2));
+            assert((s1.tab)(t2)[i2] == (s.tab)(t2)[i2]);
+        }
+    }
+    assert forall|y: u64| #[trigger] s1.live.contains(y) && refs(s1, y) == 0 implies s1.roots.contains(y) || ex.contains(y) by {
+        assert(s.live.contains(y) && refs(s, y) == 0);
+    }
+}
+
+/// One more counted entry naming the already referenced frame `a`, with
+/// one more `cowref` count (`cowref::share`, `share_step`'s `Some`). A
+/// table must then be linked in shared form everywhere.
+pub proof fn lemma_add_ref(s: St, t: u64, j: int, v: u64, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(t), 0 <= j < nslots((s.lvl)(t)),
+        !counted((s.lvl)(t), j, (s.tab)(t)[j]), counted((s.lvl)(t), j, v),
+        refs(s, v & ADDR) >= 1, (s.cnt)(v & ADDR) < MAX_EXTRA,
+        (s.lvl)(t) == 1 ==> !s.live.contains(v & ADDR),
+        (s.lvl)(t) > 1 ==> shared_link_spec(v) && s.live.contains(v & ADDR)
+            && (s.lvl)(v & ADDR) == (s.lvl)(t) - 1,
+        forall|t2: u64, i2: int| s.live.contains(t2) && 0 <= i2 < nslots((s.lvl)(t2)) && (s.lvl)(t2) > 1
+            && counted((s.lvl)(t2), i2, #[trigger] (s.tab)(t2)[i2]) && (s.tab)(t2)[i2] & ADDR == v & ADDR
+            ==> shared_link_spec((s.tab)(t2)[i2]),
+    ensures inv(setc(write(s, t, j, v), v & ADDR, ((s.cnt)(v & ADDR) + 1) as u32), ex),
+{
+    let lv = (s.lvl)(t);
+    let a = v & ADDR;
+    let c = (s.cnt)(a);
+    let s1 = write(s, t, j, v);
+    let s2 = setc(s1, a, (c + 1) as u32);
+    lemma_write_struct(s, t, j, v);
+    assert forall|x: u64| #[trigger] refs(s1, x) == refs(s, x) + rc(lv, j, v, x) by {
+        lemma_write_refs(s, t, j, v, x);
+    }
+    lemma_cnt_only(s1, s2);
+    assert forall|f: u64| #[trigger] cnt_rel(refs(s2, f) + (s2.leak)(f), (s2.cnt)(f)) by {
+        assert(cnt_rel(refs(s, f) + (s.leak)(f), (s.cnt)(f)));
+        assert(refs(s2, f) == refs(s1, f));
+    }
+    assert forall|f: u64| #[trigger] s2.live.contains(f) implies (s2.leak)(f) == 0 by { assert(s.live.contains(f)); }
+    assert forall|t2: u64, i2: int| s2.live.contains(t2) && 0 <= i2 < nslots((s2.lvl)(t2)) implies #[trigger] link_ok(s2, t2, i2) by {
+        assert(link_ok(s2, t2, i2) == link_ok(s1, t2, i2));
+        let e2 = (s1.tab)(t2)[i2];
+        if t2 == t && i2 == j {
+            assert(refs(s1, a) == refs(s, a) + 1);
+        } else {
+            assert(link_ok(s, t2, i2));
+            assert(e2 == (s.tab)(t2)[i2]);
+            assert(refs(s1, e2 & ADDR) >= refs(s, e2 & ADDR));
+            if e2 & ADDR != a {
+                assert(refs(s1, e2 & ADDR) == refs(s, e2 & ADDR));
+            }
+        }
+    }
+    assert forall|t2: u64, i2: int| s2.live.contains(t2) && 0 <= i2 < 512 implies #[trigger] leaf_ok(s2, t2, i2) by {
+        assert(leaf_ok(s2, t2, i2) == leaf_ok(s1, t2, i2));
+        if !(t2 == t && i2 == j) {
+            assert(leaf_ok(s, t2, i2));
+            assert((s1.tab)(t2)[i2] == (s.tab)(t2)[i2]);
+        }
+    }
+    assert forall|y: u64| #[trigger] s2.live.contains(y) && refs(s2, y) == 0 implies s2.roots.contains(y) || ex.contains(y) by {
+        assert(refs(s2, y) == refs(s1, y));
+        assert(s.live.contains(y) && refs(s, y) == 0);
+    }
+}
+
+/// The first counted entry naming the fresh frame or table `v & ADDR`.
+pub proof fn lemma_add_fresh(s: St, t: u64, j: int, v: u64, ex: Set<u64>)
+    requires
+        inv(s, ex.insert(v & ADDR)), s.live.contains(t), 0 <= j < nslots((s.lvl)(t)),
+        !counted((s.lvl)(t), j, (s.tab)(t)[j]), counted((s.lvl)(t), j, v),
+        refs(s, v & ADDR) == 0, (s.cnt)(v & ADDR) == 0, (s.leak)(v & ADDR) == 0,
+        (s.lvl)(t) == 1 ==> !s.live.contains(v & ADDR),
+        (s.lvl)(t) > 1 ==> !shared_link_spec(v) && s.live.contains(v & ADDR)
+            && (s.lvl)(v & ADDR) == (s.lvl)(t) - 1,
+    ensures inv(write(s, t, j, v), ex),
+{
+    let lv = (s.lvl)(t);
+    let a = v & ADDR;
+    let s1 = write(s, t, j, v);
+    let ex1 = ex.insert(a);
+    lemma_write_struct(s, t, j, v);
+    assert forall|x: u64| #[trigger] refs(s1, x) == refs(s, x) + rc(lv, j, v, x) by {
+        lemma_write_refs(s, t, j, v, x);
+    }
+    assert forall|f: u64| #[trigger] cnt_rel(refs(s1, f) + (s1.leak)(f), (s1.cnt)(f)) by {
+        assert(cnt_rel(refs(s, f) + (s.leak)(f), (s.cnt)(f)));
+    }
+    assert forall|f: u64| #[trigger] s1.live.contains(f) implies (s1.leak)(f) == 0 by { assert(s.live.contains(f)); }
+    assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < nslots((s1.lvl)(t2)) implies #[trigger] link_ok(s1, t2, i2) by {
+        let e2 = (s1.tab)(t2)[i2];
+        if t2 == t && i2 == j {
+            assert(refs(s1, a) == 1);
+        } else {
+            assert(link_ok(s, t2, i2));
+            assert(e2 == (s.tab)(t2)[i2]);
+            if counted((s.lvl)(t2), i2, e2) {
+                if e2 & ADDR == a {
+                    lemma_in_refs(s, t2, i2, a);
+                }
+                assert(refs(s1, e2 & ADDR) == refs(s, e2 & ADDR));
+            }
+        }
+    }
+    assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < 512 implies #[trigger] leaf_ok(s1, t2, i2) by {
+        if !(t2 == t && i2 == j) {
+            assert(leaf_ok(s, t2, i2));
+            assert((s1.tab)(t2)[i2] == (s.tab)(t2)[i2]);
+        }
+    }
+    assert forall|y: u64| #[trigger] s1.live.contains(y) && refs(s1, y) == 0 implies s1.roots.contains(y) || ex.contains(y) by {
+        assert(s.live.contains(y) && refs(s, y) == 0);
+        assert(y != a);
+    }
+}
+
+proof fn lemma_sum_prefix(s: St, s1: St, k: nat, x: u64)
+    requires
+        k <= s.order.len(), k <= s1.order.len(),
+        forall|m: int| 0 <= m < k ==> #[trigger] s1.order[m] == s.order[m] && tref(s1, s.order[m], x) == tref(s, s.order[m], x),
+    ensures sum(s1, k, x) == sum(s, k, x),
+    decreases k,
+{
+    if k > 0 {
+        assert(s1.order[k - 1] == s.order[k - 1]);
+        lemma_sum_prefix(s, s1, (k - 1) as nat, x);
+    }
+}
+
+/// `alloc_zero`: a fresh zeroed table joins the tree, unreferenced (a
+/// root, or about to be linked: `ex`). The ledger does not change.
+pub proof fn lemma_add_table(s: St, c: u64, lv: nat, root: bool, ex: Set<u64>)
+    requires inv(s, ex), 1 <= lv <= 4, fresh(s, c),
+    ensures
+        inv(add_table(s, c, lv, root), if root { ex } else { ex.insert(c) }),
+        forall|x: u64| #[trigger] refs(add_table(s, c, lv, root), x) == refs(s, x),
+{
+    let s1 = add_table(s, c, lv, root);
+    let ex1 = if root { ex } else { ex.insert(c) };
+    let n = s.order.len();
+    let z = Seq::new(512, |k: int| 0u64);
+    assert((s1.tab)(c) == z);
+    assert forall|x: u64| #[trigger] tref(s1, c, x) == 0 by {
+        assert forall|k: int| 0 <= k < nslots(lv) implies !counted(lv, k, #[trigger] z[k]) by {
+            lemma_zero_uncounted(lv, k);
+        }
+        lemma_row_zero(z, lv, nslots(lv), x);
+    }
+    assert forall|y: u64, x: u64| y != c implies #[trigger] tref(s1, y, x) == tref(s, y, x) by {}
+    assert forall|x: u64| #[trigger] refs(s1, x) == refs(s, x) by {
+        assert forall|m: int| 0 <= m < n implies #[trigger] s1.order[m] == s.order[m] && tref(s1, s.order[m], x) == tref(s, s.order[m], x) by {
+            assert(s.order.contains(s.order[m]));
+        }
+        lemma_sum_prefix(s, s1, n, x);
+        assert(s1.order[n as int] == c);
+    }
+    assert(s1.order.no_duplicates()) by {
+        assert forall|p: int, q: int| 0 <= p < s1.order.len() && 0 <= q < s1.order.len() && p != q
+            implies s1.order[p] != s1.order[q] by {
+            if p < n && q < n {
+            } else if p < n {
+                assert(s.order.contains(s.order[p]));
+            } else if q < n {
+                assert(s.order.contains(s.order[q]));
+            }
+        }
+    }
+    assert forall|y: u64, x: u64| s1.order.contains(y) && !s1.live.contains(y) implies #[trigger] tref(s1, y, x) == 0 by {
+        if y != c {
+            let m = choose|m: int| 0 <= m < s1.order.len() && s1.order[m] == y;
+            assert(m < n);
+            assert(s.order.contains(y));
+        }
+    }
+    assert forall|t: u64| #[trigger] s1.order.contains(t) implies (s1.tab)(t).len() == 512 && 1 <= (s1.lvl)(t) <= 4 by {
+        if t != c {
+            let m = choose|m: int| 0 <= m < s1.order.len() && s1.order[m] == t;
+            assert(m < n);
+            assert(s.order.contains(t));
+        }
+    }
+    assert forall|t: u64| #[trigger] s1.live.contains(t) implies s1.order.contains(t) by {
+        if t != c {
+            assert(s.order.contains(t));
+            let m = choose|m: int| 0 <= m < s.order.len() && s.order[m] == t;
+            assert(s1.order[m] == t);
+        } else {
+            assert(s1.order[n as int] == c);
+        }
+    }
+    assert forall|f: u64| #[trigger] cnt_rel(refs(s1, f) + (s1.leak)(f), (s1.cnt)(f)) by {
+        assert(cnt_rel(refs(s, f) + (s.leak)(f), (s.cnt)(f)));
+    }
+    assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < nslots((s1.lvl)(t2)) implies #[trigger] link_ok(s1, t2, i2) by {
+        if t2 == c {
+            lemma_zero_uncounted(lv, i2);
+        } else {
+            assert(link_ok(s, t2, i2));
+            let e2 = (s.tab)(t2)[i2];
+            if counted((s.lvl)(t2), i2, e2) && e2 & ADDR == c {
+                lemma_in_refs(s, t2, i2, c);
+            }
+        }
+    }
+    assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < 512 implies #[trigger] leaf_ok(s1, t2, i2) by {
+        if t2 == c {
+            assert(0u64 & SHARED == 0) by { lemma_k(); assert(0u64 & 0x200u64 == 0) by (bit_vector); }
+        } else {
+            assert(leaf_ok(s, t2, i2));
+        }
+    }
+    assert forall|y: u64| #[trigger] s1.live.contains(y) && refs(s1, y) == 0 implies s1.roots.contains(y) || ex1.contains(y) by {
+        if y != c { assert(s.live.contains(y)); }
+    }
+}
+
+// ----------------------------------------- the production building steps
+
+/// `clone_tree`/`share_tree`: copy root slot `i` of the parent (entry `e`)
+/// into the fresh child root `dst` when `root_slot` says `Kernel(k)`.
+pub proof fn lemma_kernel_slot(s: St, dst: u64, i: usize, e: u64, r: RootSlot, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(dst), (s.lvl)(dst) == 4, i < 512, (s.tab)(dst)[i as int] == 0,
+        root_slot_post(i, e, r),
+    ensures
+        match r { RootSlot::Kernel(k) => inv(write(s, dst, i as int, k), ex), _ => true },
+{
+    if let RootSlot::Kernel(k) = r {
+        lemma_zero_uncounted(4, i as int);
+        assert(!counted(4, i as int, k));
+        lemma_write_same(s, dst, i as int, k, ex);
+    }
+}
+
+/// `share_tree`, user slot `i`, `root_slot` = `Link`, `cow_share` took a
+/// reference (`share_step` = `Some`), the CAS installed `n =
+/// pt_share::shared_link(e)` in the parent and the child got `n`.
+pub open spec fn share_link_step(s: St, src: u64, dst: u64, i: int, n: u64) -> St {
+    setc(write(write(s, src, i, n), dst, i, n), n & ADDR, ((s.cnt)(n & ADDR) + 1) as u32)
+}
+
+pub proof fn lemma_share_slot(s: St, src: u64, dst: u64, i: usize, r: RootSlot, sh: Option<u32>, n: u64, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(src), s.live.contains(dst), src != dst,
+        (s.lvl)(src) == 4, (s.lvl)(dst) == 4, i < 512, (s.tab)(dst)[i as int] == 0,
+        root_slot_post(i, (s.tab)(src)[i as int], r), r is Link,
+        share_post((s.cnt)((s.tab)(src)[i as int] & ADDR), sh), sh is Some,
+        n == ((s.tab)(src)[i as int] & !crate::pt_share::W) | crate::pt_share::TBL_SHARED,
+    ensures inv(share_link_step(s, src, dst, i as int, n), ex),
+{
+    let j = i as int;
+    let e = (s.tab)(src)[j];
+    let a = e & ADDR;
+    lemma_k();
+    crate::pt_share::lemma_k();
+    assert(n == (e & !2u64) | 0x800u64 && e & (1u64 | 4u64 | 0x80u64) == (1u64 | 4u64)
+        ==> n & 0x000f_ffff_ffff_f000u64 == e & 0x000f_ffff_ffff_f000u64
+            && n & 1u64 != 0 && n & 4u64 != 0 && n & 0x80u64 == 0 && e & 1u64 != 0 && e & 4u64 != 0
+            && e & 0x80u64 == 0 && n & 2u64 == 0 && n & (1u64 | 0x80u64 | 0x800u64) == (1u64 | 0x800u64))
+        by (bit_vector);
+    assert(counted(4, j, e) && counted(4, j, n) && n & ADDR == a && shared_link_spec(n));
+    assert forall|x: u64| #[trigger] at(4, j, n, x) == at(4, j, e, x) by {}
+    lemma_write_same(s, src, j, n, ex);
+    let s1 = write(s, src, j, n);
+    assert(link_ok(s, src, j));
+    lemma_in_refs(s1, src, j, a);
+    lemma_zero_uncounted(4, j);
+    assert((s1.tab)(dst)[j] == 0);
+    assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < nslots((s1.lvl)(t2)) && (s1.lvl)(t2) > 1
+        && counted((s1.lvl)(t2), i2, #[trigger] (s1.tab)(t2)[i2]) && (s1.tab)(t2)[i2] & ADDR == n & ADDR
+        implies shared_link_spec((s1.tab)(t2)[i2]) by {
+        if !(t2 == src && i2 == j) {
+            assert(link_ok(s1, t2, i2));
+            if !shared_link_spec((s1.tab)(t2)[i2]) {
+                lemma_two(s1, src, j, t2, i2, a);
+            }
+        }
+    }
+    lemma_add_ref(s1, dst, j, n, ex);
+}
+
+/// `populate_slot` at level 1, live fork: `cow_candidate(e)`, `cow_share`
+/// took a reference, `cow_mark` CAS rewrote the parent leaf to
+/// `cow_mark_entry(e)` and the child got the same entry.
+pub open spec fn cow_alias_step(s: St, src: u64, dst: u64, i: int, m: u64) -> St {
+    setc(write(write(s, src, i, m), dst, i, m), m & ADDR, ((s.cnt)(m & ADDR) + 1) as u32)
+}
+
+pub proof fn lemma_cow_alias(s: St, src: u64, dst: u64, i: int, sh: Option<u32>, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(src), s.live.contains(dst), src != dst,
+        (s.lvl)(src) == 1, (s.lvl)(dst) == 1, 0 <= i < 512, (s.tab)(dst)[i] == 0,
+        // `cow_candidate((s.tab)(src)[i])` returned true (its `ensures`).
+        (s.tab)(src)[i] & (P | U | SHARED | HUGE | G) == (P | U),
+        share_post((s.cnt)((s.tab)(src)[i] & ADDR), sh), sh is Some,
+    ensures inv(cow_alias_step(s, src, dst, i, mark_spec((s.tab)(src)[i])), ex),
+{
+    let e = (s.tab)(src)[i];
+    let m = mark_spec(e);
+    let a = e & ADDR;
+    lemma_mark_bits(e);
+    lemma_leaf_counted(i, e, m);
+    lemma_k();
+    assert(e & (1u64 | 4u64 | 0x200u64 | 0x80u64 | 0x100u64) == (1u64 | 4u64)
+        ==> e & (1u64 | 0x400u64) != 0 && e & 0x200u64 == 0) by (bit_vector);
+    assert(counted(1, i, e) && counted(1, i, m));
+    assert forall|x: u64| #[trigger] at(1, i, m, x) == at(1, i, e, x) by {}
+    assert(m & SHARED == 0);
+    lemma_write_same(s, src, i, m, ex);
+    let s1 = write(s, src, i, m);
+    assert(link_ok(s, src, i));
+    lemma_in_refs(s1, src, i, a);
+    lemma_zero_uncounted(1, i);
+    assert((s1.tab)(dst)[i] == 0);
+    assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < nslots((s1.lvl)(t2)) && (s1.lvl)(t2) > 1
+        && counted((s1.lvl)(t2), i2, #[trigger] (s1.tab)(t2)[i2]) && (s1.tab)(t2)[i2] & ADDR == m & ADDR
+        implies shared_link_spec((s1.tab)(t2)[i2]) by {
+        assert(link_ok(s1, t2, i2));
+    }
+    lemma_add_ref(s1, dst, i, m, ex);
+}
+
+/// A lost `cow_mark` CAS: the reference `cow_share` took is dropped again
+/// (`free`, a `cowref` put), leaving the count as it was.
+pub proof fn lemma_share_retry(c: u32)
+    requires c < MAX_EXTRA,
+    ensures put_model((c + 1) as u32) == Some(c),
+{
+}
+
+/// `populate_slot` at level 1, `is_alias_leaf(e)`, `share` succeeded: the
+/// child gets `e` itself (a `shared_refs` reference, not `cowref`).
+pub proof fn lemma_alias_shared(s: St, src: u64, dst: u64, i: int, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(src), s.live.contains(dst),
+        (s.lvl)(src) == 1, (s.lvl)(dst) == 1, 0 <= i < 512, (s.tab)(dst)[i] == 0,
+        (s.tab)(src)[i] & SHARED != 0,
+    ensures inv(write(s, dst, i, (s.tab)(src)[i]), ex),
+{
+    let e = (s.tab)(src)[i];
+    lemma_zero_uncounted(1, i);
+    assert(!counted(1, i, e));
+    assert(leaf_ok(s, src, i));
+    lemma_write_same(s, dst, i, e, ex);
+}
+
+/// `populate_slot` at level 1, a private copy: the child gets
+/// `v = fork_copy_leaf(e, f)` for the fresh frame `f` (`alloc_leaf`).
+pub proof fn lemma_copy_leaf(s: St, dst: u64, i: int, e: u64, f: u64, v: u64, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(dst), (s.lvl)(dst) == 1, 0 <= i < 512, (s.tab)(dst)[i] == 0,
+        e & (P | PROT_NONE) != 0, f & ADDR == f, fresh(s, f), copy_leaf_post(e, f, v),
+    ensures inv(write(s, dst, i, v), ex),
+{
+    lemma_k();
+    assert(v & (1u64 | 0x400u64 | 4u64) == e & (1u64 | 0x400u64 | 4u64) && e & (1u64 | 0x400u64) != 0
+        ==> v & (1u64 | 0x400u64) != 0) by (bit_vector);
+    assert(counted(1, i, v));
+    lemma_zero_uncounted(1, i);
+    lemma_ex_mono(s, ex, f);
+    lemma_add_fresh(s, dst, i, v, ex);
+}
+
+/// `populate_slot` at level 2..4, a deep copy: a fresh table `c` (`alloc_zero`)
+/// linked by `v = pt_share::private_link(e, c)` (then filled by `populate`,
+/// slot by slot, with these same steps).
+pub proof fn lemma_copy_table(s: St, dst: u64, i: int, e: u64, c: u64, v: u64, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(dst), 2 <= (s.lvl)(dst) <= 4, 0 <= i < nslots((s.lvl)(dst)),
+        (s.tab)(dst)[i] == 0,
+        // `populate_slot` reached the copy: live, user, not huge.
+        e & P != 0, e & U != 0, e & HUGE == 0,
+        c & ADDR == c, fresh(s, c),
+        // `private_link`'s `ensures`.
+        v & ADDR == c, v & crate::pt_share::P == e & crate::pt_share::P,
+        v & crate::pt_share::U == e & crate::pt_share::U,
+        v & crate::pt_share::HUGE == e & crate::pt_share::HUGE, !crate::pt_share::shared_spec(v),
+    ensures inv(write(add_table(s, c, ((s.lvl)(dst) - 1) as nat, false), dst, i, v), ex),
+{
+    let lv = (s.lvl)(dst);
+    lemma_k();
+    crate::pt_share::lemma_k();
+    lemma_shared_spec(v);
+    lemma_add_table(s, c, (lv - 1) as nat, false, ex);
+    let s1 = add_table(s, c, (lv - 1) as nat, false);
+    assert(dst != c);
+    assert((s1.tab)(dst)[i] == 0);
+    lemma_zero_uncounted(lv, i);
+    assert(counted(lv, i, v));
+    lemma_add_fresh(s1, dst, i, v, ex);
+}
+
+/// `cow_fault`, `cow_break_step` = `InPlace(n)` with `shared` read as
+/// production does (`FLAG_COW` and `cowref::is_shared`): the leaf was the
+/// frame's only mapping, and the upgrade keeps the ledger.
+pub proof fn lemma_break_in_place(s: St, t: u64, i: int, shared: bool, r: CowStep, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(t), (s.lvl)(t) == 1, 0 <= i < 512,
+        shared == ((s.tab)(t)[i] & COW != 0 && (s.cnt)((s.tab)(t)[i] & ADDR) > 0),
+        break_post((s.tab)(t)[i], shared, r), r is InPlace,
+    ensures
+        refs(s, (s.tab)(t)[i] & ADDR) == 1, (s.leak)((s.tab)(t)[i] & ADDR) == 0,
+        match r { CowStep::InPlace(n) => inv(write(s, t, i, n), ex), _ => true },
+{
+    let e = (s.tab)(t)[i];
+    let a = e & ADDR;
+    lemma_k();
+    assert(e & (1u64 | 4u64 | 0x800u64 | 0x10_0000_0000_0000u64) == (1u64 | 4u64 | 0x800u64 | 0x10_0000_0000_0000u64)
+        ==> e & 0x800u64 != 0 && e & (1u64 | 0x400u64) != 0) by (bit_vector);
+    assert(leaf_ok(s, t, i));
+    assert(counted(1, i, e));
+    lemma_in_refs(s, t, i, a);
+    assert(cnt_rel(refs(s, a) + (s.leak)(a), (s.cnt)(a)));
+    if let CowStep::InPlace(n) = r {
+        lemma_break_bits(e, a);
+        assert(a & ADDR == a) by { assert(e & 0x000f_ffff_ffff_f000u64 & 0x000f_ffff_ffff_f000u64 == e & 0x000f_ffff_ffff_f000u64) by (bit_vector); }
+        lemma_leaf_counted(i, e, n);
+        assert forall|x: u64| #[trigger] at(1, i, n, x) == at(1, i, e, x) by {}
+        lemma_write_same(s, t, i, n, ex);
+    }
+}
+
+/// `cow_fault`, `cow_break_step` = `Copy`: the leaf now maps the fresh
+/// copy `f` (`cow_break_entry(e, f)`), then `cow_break_commit` drops the
+/// old frame's reference once the shootdown is acknowledged (`acked`:
+/// `dealloc_frame`, a `cowref` put) or leaks it (`COW_LEAKED_FRAMES`).
+pub open spec fn break_copy_step(s: St, t: u64, i: int, n: u64, acked: bool) -> St {
+    let old = (s.tab)(t)[i] & ADDR;
+    let s1 = write(s, t, i, n);
+    if acked { put(s1, old) } else { St { leak: |x: u64| if x == old { (s1.leak)(x) + 1 } else { (s1.leak)(x) }, ..s1 } }
+}
+
+pub proof fn lemma_break_copy(s: St, t: u64, i: int, shared: bool, r: CowStep, f: u64, acked: bool, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(t), (s.lvl)(t) == 1, 0 <= i < 512,
+        break_post((s.tab)(t)[i], shared, r), r is Copy,
+        f & ADDR == f, fresh(s, f),
+    ensures inv(break_copy_step(s, t, i, break_spec((s.tab)(t)[i], f), acked), ex),
+{
+    let e = (s.tab)(t)[i];
+    let a = e & ADDR;
+    let n = break_spec(e, f);
+    lemma_k();
+    assert(e & (1u64 | 4u64 | 0x800u64 | 0x10_0000_0000_0000u64) == (1u64 | 4u64 | 0x800u64 | 0x10_0000_0000_0000u64)
+        ==> e & 0x800u64 != 0 && e & (1u64 | 0x400u64) != 0) by (bit_vector);
+    assert(leaf_ok(s, t, i));
+    assert(counted(1, i, e));
+    lemma_break_bits(e, f);
+    lemma_leaf_counted(i, e, n);
+    assert(n & ADDR == f);
+    assert(link_ok(s, t, i));
+    assert(!s.live.contains(a));
+    lemma_in_refs(s, t, i, a);
+    assert(a != f);
+    let s1 = write(s, t, i, n);
+    let r2 = break_copy_step(s, t, i, n, acked);
+    lemma_write_struct(s, t, i, n);
+    assert forall|x: u64| #[trigger] refs(s1, x) + rc(1, i, e, x) == refs(s, x) + rc(1, i, n, x) by {
+        lemma_write_refs(s, t, i, n, x);
+    }
+    assert(refs(s1, a) + 1 == refs(s, a));
+    assert(refs(s1, f) == 1);
+    assert forall|x: u64| x != a && x != f implies #[trigger] refs(s1, x) == refs(s, x) by {
+        assert(refs(s1, x) + rc(1, i, e, x) == refs(s, x) + rc(1, i, n, x));
+    }
+    assert(r2.order == s1.order && r2.tab == s1.tab && r2.lvl == s1.lvl && r2.live == s1.live && r2.roots == s1.roots);
+    assert forall|x: u64| #[trigger] refs(r2, x) == refs(s1, x) by { lemma_refs_eq(s1, r2, x); }
+    assert(inv_struct(r2)) by {
+        assert forall|y: u64, x: u64| r2.order.contains(y) && !r2.live.contains(y) implies #[trigger] tref(r2, y, x) == 0 by {
+            assert(tref(r2, y, x) == tref(s1, y, x));
+        }
+    }
+    assert forall|x: u64| #[trigger] cnt_rel(refs(r2, x) + (r2.leak)(x), (r2.cnt)(x)) by {
+        assert(cnt_rel(refs(s, x) + (s.leak)(x), (s.cnt)(x)));
+        if x == a {
+            if acked {
+                assert(r2 == put(s1, a));
+            }
+        }
+    }
+    assert forall|x: u64| #[trigger] r2.live.contains(x) implies (r2.leak)(x) == 0 by { assert(s.live.contains(x)); }
+    assert forall|t2: u64, i2: int| r2.live.contains(t2) && 0 <= i2 < nslots((r2.lvl)(t2)) implies #[trigger] link_ok(r2, t2, i2) by {
+        let e2 = (s1.tab)(t2)[i2];
+        if !(t2 == t && i2 == i) {
+            assert(link_ok(s, t2, i2));
+            assert(e2 == (s.tab)(t2)[i2]);
+            if counted((s.lvl)(t2), i2, e2) && (s.lvl)(t2) > 1 {
+                assert(s.live.contains(e2 & ADDR));
+                if e2 & ADDR == f { lemma_in_refs(s, t2, i2, f); }
+                assert(refs(r2, e2 & ADDR) == refs(s, e2 & ADDR));
+            }
+        }
+    }
+    assert forall|t2: u64, i2: int| r2.live.contains(t2) && 0 <= i2 < 512 implies #[trigger] leaf_ok(r2, t2, i2) by {
+        if !(t2 == t && i2 == i) {
+            assert(leaf_ok(s, t2, i2));
+            assert((s1.tab)(t2)[i2] == (s.tab)(t2)[i2]);
+        }
+    }
+    assert forall|y: u64| #[trigger] r2.live.contains(y) && refs(r2, y) == 0 implies r2.roots.contains(y) || ex.contains(y) by {
+        assert(s.live.contains(y));
+        assert(y != a && y != f);
+        assert(refs(s, y) == 0);
+    }
 }
 
 } // verus!

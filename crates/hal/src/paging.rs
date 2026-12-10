@@ -3278,29 +3278,18 @@ mod fork_tree {
             } else {
                 m.alloc_zero()?
             };
-            // A shared leaf that could not be aliased becomes a private copy.
-            // A CoW leaf (from an earlier fork) copied eagerly is the child's
-            // own frame: drop the CoW bits and restore its logical W.
-            let entry = if level == 1 && e & FLAG_COW != 0 {
-                cow_break_entry(e, child)
-                    & if e & FLAG_COW_W != 0 {
-                        !0
-                    } else {
-                        !FLAG_WRITABLE
-                    }
+            // A shared leaf that could not be aliased becomes a private copy
+            // (Verus `fork_plan::fork_copy_leaf`: never shared or CoW-marked,
+            // logical W restored). A deep-copied table is private: a lazily
+            // shared link becomes an ordinary writable link to the fresh
+            // table (Verus `pt_share::private_link`). Both steps are the
+            // `cow_ledger_model` populate steps.
+            let entry = if level == 1 {
+                super::fork_plan::fork_copy_leaf(e, child)
             } else {
-                // Never carry CoW soft bits (stale generation, or bit 52
-                // overloaded by other leaf kinds) onto a private copy.
-                if level == 1 {
-                    child | (e & !(ADDRESS | COW_SOFT))
-                } else {
-                    // A deep copy is private: a lazily shared link becomes
-                    // an ordinary writable link to the fresh table.
-                    crate::pt_share::private_link(e, child)
-                }
+                crate::pt_share::private_link(e, child)
             };
-            let keep = if level == 1 { !FLAG_SHARED } else { !0 };
-            m.set(dst, i, entry & keep);
+            m.set(dst, i, entry);
             if level == 1 {
                 m.copy_leaf(e & ADDRESS, child);
             } else {
