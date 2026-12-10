@@ -169,6 +169,20 @@ const ROWS: usize = TENANTS;
 #[cfg(kani)]
 const ROWS: usize = 4;
 
+/// `fetch_update` with a strong CAS: it retries only on a real concurrent
+/// change, so a single-threaded Kani harness never loops (the weak CAS
+/// inside `fetch_update` may fail spuriously, an unbounded loop for Kani).
+fn cas_update(c: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> Result<u64, u64> {
+    let mut cur = c.load(Ordering::Acquire);
+    loop {
+        let new = f(cur).ok_or(cur)?;
+        match c.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(old) => return Ok(old),
+            Err(now) => cur = now,
+        }
+    }
+}
+
 pub struct TenantLedger {
     cells: [[AtomicU64; KINDS]; ROWS],
 }
@@ -200,8 +214,7 @@ impl TenantLedger {
     }
 
     fn update(&self, c: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> bool {
-        c.fetch_update(Ordering::AcqRel, Ordering::Acquire, f)
-            .is_ok()
+        cas_update(c, f).is_ok()
     }
 
     /// Charge `n` of `k` to tenant `t`. Fails closed (`false`) for an
@@ -246,11 +259,7 @@ impl TenantLedger {
         let mut out = [0; KINDS];
         for (i, k) in [Kind::Mounts, Kind::DmaGrants].into_iter().enumerate() {
             if let Some(c) = self.cell(t, k) {
-                let old = c
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| {
-                        Some(destroy_step(w))
-                    })
-                    .unwrap_or(0);
+                let old = cas_update(c, |w| Some(destroy_step(w))).unwrap_or(0);
                 out[i] = unpack(old).0;
             }
         }
