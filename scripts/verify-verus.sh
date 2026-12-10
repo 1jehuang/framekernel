@@ -204,7 +204,7 @@ MUTANTS=(
   "crates/hal/verus/syscall_msr.rs|crates/hal/src/syscall_msr.rs|let f = fmask & FMASK_REQUIRED == FMASK_REQUIRED;|let f = fmask & 0x4700 == 0x4700;|FMASK that leaves AC set on SYSCALL entry accepted (SMAP bypass)"
   "crates/hal/verus/syscall_msr.rs|crates/hal/src/syscall_msr.rs|f && lo <= lstar && lstar < hi|f && lo <= lstar && lstar <= hi|LSTAR one past .kentry accepted (entry unmapped under the user CR3)"
   "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|        None => IdleTimer::Off,|        None => IdleTimer::Keep,|idle CPU with no timers keeps a periodic tick (K-d)"
-  "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|            let q = x / 1_000_000;|            let q = (x + 999_999) / 1_000_000;|idle one-shot rounds up and fires after the deadline"
+  "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|            let frac = lo * cpm / 1_000_000;|            let frac = (lo * cpm + 999_999) / 1_000_000;|idle one-shot rounds up and fires after the deadline"
   "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|                IdleTimer::OneShot(1)|                IdleTimer::OneShot(0)|zero one-shot count never fires (sleeper hangs)"
   "crates/kernel/verus/vfs_index_step.rs|crates/kernel/src/vfs_index_step.rs|    if level < LEVELS - 1 {|    if level < LEVELS {|merged-index descent goes past the last trie level (unbounded lookup cost)"
   "crates/kernel/verus/vfs_index_step.rs|crates/kernel/src/vfs_index_step.rs|    ((hash >> (level * BITS) as u64) \& 31) as u32|    ((hash >> (level * BITS) as u64) \& 63) as u32|merged-index child slot outside the 32-way branch"

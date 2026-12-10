@@ -53,21 +53,54 @@ pub fn idle_timer_plan(left_ns: Option<u64>, counts_per_ms: u32) -> IdleTimer {
     match left_ns {
         None => IdleTimer::Off,
         Some(ns) => {
+            // floor(ns * cpm / 1e6) in u64 only (no 128-bit divide, which
+            // also keeps the Kani harnesses tractable): ns = hi * 1e6 + lo,
+            // so the quotient is hi * cpm + floor(lo * cpm / 1e6).
+            let cpm = counts_per_ms as u64;
+            let hi = ns / 1_000_000;
+            let lo = ns % 1_000_000;
             #[cfg(verus_keep_ghost)]
             proof! {
-                let (a, b) = (ns as int, counts_per_ms as int);
-                assert(a * b <= 0xffff_ffff_ffff_ffff * 0xffff_ffff) by (nonlinear_arith)
-                    requires 0 <= a <= 0xffff_ffff_ffff_ffff, 0 <= b <= 0xffff_ffff;
+                assert(lo * cpm <= 999_999 * 0xffff_ffff) by (nonlinear_arith)
+                    requires lo < 1_000_000, cpm <= 0xffff_ffff;
             }
-            let x = ns as u128 * counts_per_ms as u128;
-            let q = x / 1_000_000;
+            let frac = lo * cpm / 1_000_000;
             #[cfg(verus_keep_ghost)]
             proof! {
-                assert(q * 1_000_000 <= x) by (nonlinear_arith) requires q == x / 1_000_000;
+                assert(frac * 1_000_000 <= lo * cpm) by (nonlinear_arith)
+                    requires frac == lo * cpm / 1_000_000;
+                assert(frac < 0x1_0000_0000) by (nonlinear_arith)
+                    requires frac * 1_000_000 <= lo * cpm, lo < 1_000_000, cpm <= 0xffff_ffff;
+                assert((ns as int) * (cpm as int)
+                    == (hi as int) * (cpm as int) * 1_000_000 + (lo as int) * (cpm as int))
+                    by (nonlinear_arith)
+                    requires ns == hi * 1_000_000 + lo;
+            }
+            if hi >= 0x1_0000_0000 {
+                // hi * cpm >= 2^32 > u32::MAX: clamp.
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert((hi as int) * (cpm as int) * 1_000_000 >= 0xffff_ffff * 1_000_000)
+                        by (nonlinear_arith) requires hi >= 0x1_0000_0000, cpm >= 1;
+                }
+                return IdleTimer::OneShot(u32::MAX);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(hi * cpm <= 0xffff_ffff * 0xffff_ffff) by (nonlinear_arith)
+                    requires hi <= 0xffff_ffff, cpm <= 0xffff_ffff;
+            }
+            let q = hi * cpm + frac;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert((q as int) * 1_000_000 <= (ns as int) * (cpm as int)) by (nonlinear_arith)
+                    requires q == hi * cpm + frac, frac * 1_000_000 <= lo * cpm,
+                        (ns as int) * (cpm as int)
+                            == (hi as int) * (cpm as int) * 1_000_000 + (lo as int) * (cpm as int);
             }
             if q == 0 {
                 IdleTimer::OneShot(1)
-            } else if q > u32::MAX as u128 {
+            } else if q > u32::MAX as u64 {
                 IdleTimer::OneShot(u32::MAX)
             } else {
                 IdleTimer::OneShot(q as u32)
@@ -134,7 +167,9 @@ mod cost_proofs {
             let last = arm(Some(ns - elapsed));
             assert_eq!(last, [(0x320, 0x20), (0x380, 1)]);
             elapsed + u64::from(last[1].1) * 16
-        } else { elapsed };
+        } else {
+            elapsed
+        };
         assert!(end >= ns && end - ns < 16);
     }
 
@@ -152,6 +187,7 @@ mod cost_proofs {
     ///   interrupt at all.
     #[kani::proof]
     #[kani::unwind(5)]
+    #[kani::solver(kissat)]
     fn cost_bsp_idle_zero_ticks_deadline_met() {
         // Concrete calibrations (symbolic cpm makes the u128 products
         // intractable): edge 1, Nitro ~6_250, QEMU 62_500, 16 GHz bus.
@@ -197,6 +233,7 @@ mod cost_proofs {
     /// by the deadline (or is the minimum 1 count) and wastes less than one
     /// count of sleep (no extra wake), unless clamped at `u32::MAX`.
     #[kani::proof]
+    #[kani::solver(kissat)]
     fn prove_idle_one_shot_conversion_symbolic_cpm() {
         let cpm: u32 = kani::any();
         kani::assume(cpm >= 1 && cpm <= 1_000_000);
