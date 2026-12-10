@@ -17,7 +17,10 @@ cp "$W/$F" "$W/orig.rs"
 run() { (cd "$W" && cargo kani -p kernel --lib --output-format terse "${args[@]}") >"$1" 2>&1; }
 rc=0
 run /tmp/rk-fdpath-base.log && echo "BASE OK" || { echo "BASE FAIL"; tail -30 /tmp/rk-fdpath-base.log; exit 1; }
+i=0
+# FDMUT_N=k runs only the k-th mutant (1-based) so each fits one hosted job.
 mut() { # name old new
+  i=$((i+1)); [ -n "${FDMUT_N:-}" ] && [ "$FDMUT_N" != "$i" ] && return
   cp "$W/orig.rs" "$W/$F"
   python3 - "$W/$F" "$2" "$3" <<'PY' || { echo "$1 APPLY-FAILED"; rc=1; return; }
 import sys
@@ -26,11 +29,11 @@ assert a in s, a; s=s.replace(a,b,1); open(p,'w').write(s)
 PY
   if run /tmp/rk-fdpath-$1.log; then echo "$1 SURVIVED"; rc=1; else echo "$1 KILLED"; fi
 }
-[ -z "${ONLY_LATE:-}" ] && mut pair_no_unwind '                self.take(fa);
+mut pair_no_unwind '                self.take(fa);
                 Err(full)' '                Err(full)'
-[ -z "${ONLY_LATE:-}" ] && mut take_no_refund '        self.ledger.sub(sub);
+mut take_no_refund '        self.ledger.sub(sub);
         Some(e)' '        Some(e)'
-[ -z "${ONLY_LATE:-}" ] && mut install_uncharged '        if add > 0 && self.ledger.try_add(add).is_err() {' '        if add > 1 && self.ledger.try_add(add).is_err() {'
+mut install_uncharged '        if add > 0 && self.ledger.try_add(add).is_err() {' '        if add > 1 && self.ledger.try_add(add).is_err() {'
 mut install_leaks_on_err '            return Err(e);
         }
         self.charged = charged;' '            self.ledger.add_forced(1);
@@ -43,4 +46,4 @@ mut pair_full_flag '            Err((_, full)) => {
                 Err(full)' '            Err((_, _full)) => {
                 self.take(fa);
                 Err(false)'
-exit $rc  # ONLY_LATE=1 runs only the last three mutants
+exit $rc
