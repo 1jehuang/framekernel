@@ -96,6 +96,8 @@ mutants=(
   's/pub const FLUSH: Cost = c(0, 0, 0, 1, 0, 0);/pub const FLUSH: Cost = c(0, 0, 0, 0, 0, 0);/'
   's/LinuxOp::Munmap { pages } => price::UNMAP_4K.scale(pages).add(price::FLUSH),/LinuxOp::Munmap { pages } => price::UNMAP_4K.scale(pages),/'
   's/self.charge(price::MAP_4K);/self.charge(price::REMAP_4K);/'
+  's/pub const UNMAP_4K: Cost = c(4, 1, 3, 0, 0, 3);/pub const UNMAP_4K: Cost = c(4, 1, 0, 0, 0, 0);/'
+  's/pub const PROTECT_4K: Cost = c(4, 1, 3, 0, 0, 3);/pub const PROTECT_4K: Cost = c(4, 1, 3, 0, 0, 0);/'
   's/|| cap.tenant != owner //'
   's/rights: self.rights \& keep,/rights: self.rights | keep,/'
   's/        if d.tenant != tok.owner {/        if false \&\& d.tenant != tok.owner {/'

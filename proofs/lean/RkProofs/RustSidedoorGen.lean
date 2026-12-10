@@ -17,8 +17,8 @@ def scale (c : Cost Res) (n : Nat) : Cost Res := ⟨fun x => c.get x * n⟩
 
 def MAP_4K : Cost Res := rc 4 4 3 0 0 3
 def REMAP_4K : Cost Res := rc 4 1 0 0 0 0
-def UNMAP_4K : Cost Res := rc 4 1 0 0 0 0
-def PROTECT_4K : Cost Res := rc 4 1 0 0 0 0
+def UNMAP_4K : Cost Res := rc 4 1 3 0 0 3
+def PROTECT_4K : Cost Res := rc 4 1 3 0 0 3
 def FRESH_FRAME : Cost Res := rc 0 0 1 0 0 1
 def FLUSH : Cost Res := rc 0 0 0 1 0 0
 def COPY_BYTE : Cost Res := rc 0 0 0 0 1 0

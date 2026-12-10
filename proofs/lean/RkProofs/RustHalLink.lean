@@ -34,27 +34,27 @@ theorem flush_free_sound (c : MCall) (hc : c ≠ .map4k) (h0 : (charge c).get .f
     none_of tlbKinds (halMayCharge c) = true := by
   cases c <;> first | exact absurd rfl hc | (revert h0; decide) | rfl
 
-/-- A model call priced with no allocation reaches no frame/page-table allocation counter. -/
-theorem alloc_free_sound (c : MCall) (hc : c ≠ .unmap4k ∧ c ≠ .protect4k)
-    (h0 : (charge c).get .alloc = 0) :
+/-- A model call priced with no allocation reaches no frame/page-table allocation counter
+(every call, including the stale ops since their K-b3 unshare is priced). -/
+theorem alloc_free_sound (c : MCall) (h0 : (charge c).get .alloc = 0) :
     none_of [.FrameAlloc, .PtPageAlloc] (halMayCharge c) = true := by
-  cases c <;> first | exact absurd rfl hc.1 | exact absurd rfl hc.2 | (revert h0; decide) | rfl
+  cases c <;> first | (revert h0; decide) | rfl
 
-/-- A model call priced with no zeroing reaches no page-zeroing counter. -/
-theorem zero_free_sound (c : MCall) (hc : c ≠ .unmap4k ∧ c ≠ .protect4k)
-    (h0 : (charge c).get .zero = 0) :
+/-- A model call priced with no zeroing reaches no page-zeroing counter (every call). -/
+theorem zero_free_sound (c : MCall) (h0 : (charge c).get .zero = 0) :
     none_of [.PageZeroed] (halMayCharge c) = true := by
-  cases c <;> first | exact absurd rfl hc.1 | exact absurd rfl hc.2 | (revert h0; decide) | rfl
+  cases c <;> first | (revert h0; decide) | rfl
 
-/-- Gap (found by this link, regression-pinned): since O(1) fork (K-b3,
-lazily shared user page tables), clearing or downgrading a leaf may first
-unshare the page-table path (`private_path` → `make_path_private` →
-`unshare_link` → `alloc_zero`), allocating and zeroing a frame. The side-door
-prices `UNMAP_4K`/`PROTECT_4K` charge no allocation, and the op can now fail
-with ENOMEM. -/
+/-- Since O(1) fork (K-b3, lazily shared user page tables), clearing or
+downgrading a leaf may first unshare the page-table path (`private_path` →
+`make_path_private` → `unshare_link` → `alloc_zero`), allocating and zeroing
+a frame per shared level (at most 3). Found by this link; now priced:
+`UNMAP_4K`/`PROTECT_4K` charge 3 allocations and 3 zeroings. -/
 theorem stale_ops_unshare_excess :
     halMayCharge .unmap4k = [.PageZeroed, .FrameAlloc] ∧
-    halMayCharge .protect4k = [.PageZeroed, .FrameAlloc] := by decide
+    halMayCharge .protect4k = [.PageZeroed, .FrameAlloc] ∧
+    (charge .unmap4k).get .alloc = 3 ∧ (charge .unmap4k).get .zero = 3 ∧
+    (charge .protect4k).get .alloc = 3 ∧ (charge .protect4k).get .zero = 3 := by decide
 
 /-- `switchRoot` (snapshot/restore) may do only CR3 work plus local TLB
 invalidation: since the PCID switch path (`pcid::switch_cr3` / KPTI CR3

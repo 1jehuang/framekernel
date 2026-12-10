@@ -322,11 +322,11 @@ def c8i : Calib Res :=
 example : c8a.time (FRESH_FRAME + MAP_4K) = 3_840_000 := by decide
 example : c8i.time (FRESH_FRAME + MAP_4K) = 3_560_000 := by decide
 
-/-- Single-page `munmap` worst case (one PTE clear + one remote shootdown):
-under 7 µs on c8a and under 5.2 µs on c8i. -/
-theorem munmap1_c8a : c8a.time (cost HalM (linuxRun (.Munmap 1)) ()) ≤ 7_000_000 := by
+/-- Single-page `munmap` worst case (one PTE clear, up to 3 K-b3 page-table
+unshares, one remote shootdown): under 9 µs on c8a and under 7.2 µs on c8i. -/
+theorem munmap1_c8a : c8a.time (cost HalM (linuxRun (.Munmap 1)) ()) ≤ 9_000_000 := by
   rw [syscall_time]; decide
-theorem munmap1_c8i : c8i.time (cost HalM (linuxRun (.Munmap 1)) ()) ≤ 5_200_000 := by
+theorem munmap1_c8i : c8i.time (cost HalM (linuxRun (.Munmap 1)) ()) ≤ 7_200_000 := by
   rw [syscall_time]; decide
 
 /-- Absolute worst case of any admitted syscall of each kind on each profile

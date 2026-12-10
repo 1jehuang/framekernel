@@ -80,7 +80,7 @@ theorem timeR_mono (p : Prices) {a b : Cost Res} (h : a ≤ b) : timeR p a ≤ t
 
 /-- Per-page cycles of each priced path. -/
 def mmapPage (p : Prices) : Nat := 4 * p.ptRead + 4 * p.ptWrite + 4 * p.alloc + 4 * p.zero
-def unmapPage (p : Prices) : Nat := 4 * p.ptRead + p.ptWrite
+def unmapPage (p : Prices) : Nat := 4 * p.ptRead + p.ptWrite + 3 * p.alloc + 3 * p.zero
 
 /-- The cost the extracted Rust `linux_run` really charges, in cycles. -/
 def sysCycles (p : Prices) (op : LinuxOp) : Nat := time p (cost HalM (linuxRun op) ())
@@ -150,8 +150,8 @@ def c8i : Prices :=
     lock := 45, heap := 130 }
 
 /-- Instantiated bounds (cycles): a 1-page `munmap` and a 4 KiB `read`. -/
-theorem c8a_munmap1 : sysCycles c8a (.Munmap 1) = 3022 := by rw [munmap_cycles]; decide
-theorem c8i_munmap1 : sysCycles c8i (.Munmap 1) = 3622 := by rw [munmap_cycles]; decide
+theorem c8a_munmap1 : sysCycles c8a (.Munmap 1) = 4792 := by rw [munmap_cycles]; decide
+theorem c8i_munmap1 : sysCycles c8i (.Munmap 1) = 5572 := by rw [munmap_cycles]; decide
 theorem c8a_read4k : sysCycles c8a (.Rw 4096) = 4596 := by rw [rw_cycles]; decide
 theorem c8i_read4k : sysCycles c8i (.Rw 4096) = 4696 := by rw [rw_cycles]; decide
 theorem c8a_mmap_page : mmapPage c8a = 2400 := by decide

@@ -92,10 +92,13 @@ pub mod price {
     pub const MAP_4K: Cost = c(4, 4, 3, 0, 0, 3);
     /// H2 `cost_remap_populated_is_one_write`.
     pub const REMAP_4K: Cost = c(4, 1, 0, 0, 0, 0);
-    /// H3 `cost_unmap_4k_exact`.
-    pub const UNMAP_4K: Cost = c(4, 1, 0, 0, 0, 0);
-    /// H5 `cost_protect_page_one_walk`.
-    pub const PROTECT_4K: Cost = c(4, 1, 0, 0, 0, 0);
+    /// H3 `cost_unmap_4k_exact` (reads/writes: private path). Since O(1)
+    /// fork (K-b3) the walk may first unshare up to 3 lazily shared
+    /// page-table levels (`make_path_private`), each one zeroed table
+    /// frame: allocs<=3, zeroed<=3 (Lean `RustHalLink.alloc_free_sound`).
+    pub const UNMAP_4K: Cost = c(4, 1, 3, 0, 0, 3);
+    /// H5 `cost_protect_page_one_walk`, plus the same K-b3 unshare bound.
+    pub const PROTECT_4K: Cost = c(4, 1, 3, 0, 0, 3);
     /// H6 `cost_fresh_frame_zeroed_exactly_once`: one alloc, one zeroing.
     pub const FRESH_FRAME: Cost = c(0, 0, 1, 0, 0, 1);
     /// One TLB shootdown round (local flush or IPI broadcast).
