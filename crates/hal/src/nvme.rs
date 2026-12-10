@@ -418,7 +418,13 @@ mod driver {
                     core::ptr::read_volatile((self.bar0 + 0x1C) as *const u32)
                 })
             };
-            if !disabled {
+            // Retirement order (Verus-proved in `dev_retire`): `&mut self`
+            // closes submission with nothing outstanding, the reset ack is
+            // the H1 premise, and per-frame IOMMU invalidation then gates
+            // each unpin in `release_frame`.
+            use crate::dev_retire::{Ev, Retire, may_invalidate, step};
+            let r = step(step(Retire::LIVE, Ev::Stop), Ev::ResetAck { ok: disabled });
+            if !may_invalidate(r) {
                 // PhysFrame has no freeing destructor. Keep all frames and
                 // pins allocated rather than recycle a live controller queue.
                 // No later initializer may acquire another set of frames.

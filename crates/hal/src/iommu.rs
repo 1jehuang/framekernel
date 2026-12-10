@@ -1897,11 +1897,12 @@ pub fn map_dma(
     if r.is_err() {
         // A failed map may have installed the PTE before a failed flush; only
         // unpin if the device certainly cannot reach the frame.
-        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-        let revoked = !hw::maps(dev, frame.addr());
         #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-        let revoked = true;
-        if revoked {
+        let still = false;
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        let still = hw::maps(dev, frame.addr());
+        // Verus (dma_isolation::lemma_map): never unpin while translated.
+        if crate::dma_isolation::unpin_after_failed_map(still) {
             crate::mm::dma_unpin(frame.addr());
         }
     }
@@ -1920,7 +1921,8 @@ pub fn unmap_dma(dev: &PciDevice, frame: &crate::mm::PhysFrame) -> bool {
         let _ = dev;
         true
     };
-    invalidated && crate::mm::dma_unpin(frame.addr())
+    // Verus (dma_isolation::lemma_unmap): unpin only after a completed revocation.
+    crate::dma_isolation::unpin_after_unmap(invalidated) && crate::mm::dma_unpin(frame.addr())
 }
 
 /// Descriptor-span gate: a DMA buffer `[addr, addr+len)` named by a device
