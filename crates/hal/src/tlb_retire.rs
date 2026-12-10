@@ -50,9 +50,6 @@ pub(crate) const FLAG_SHARED: u64 = 1 << 9;
 /// (`pt_core::FLAG_PROT_NONE`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const FLAG_PROT_NONE: u64 = 1 << 10;
-/// A leaf holding a frame: present, or PROT_NONE (`pt_core::leaf_live`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) const LEAF_LIVE: u64 = FLAG_PRESENT | FLAG_PROT_NONE;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const LEAF_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -72,10 +69,10 @@ pub(crate) enum Reclaim {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         match r {
-            Reclaim::Leak => !acked || entry & LEAF_LIVE == 0,
-            Reclaim::Owned(a) => acked && entry & LEAF_LIVE != 0
+            Reclaim::Leak => !acked || entry & (FLAG_PRESENT | FLAG_PROT_NONE) == 0,
+            Reclaim::Owned(a) => acked && entry & (FLAG_PRESENT | FLAG_PROT_NONE) != 0
                 && entry & FLAG_SHARED == 0 && a == entry & LEAF_ADDR_MASK,
-            Reclaim::Shared(a) => acked && entry & LEAF_LIVE != 0
+            Reclaim::Shared(a) => acked && entry & (FLAG_PRESENT | FLAG_PROT_NONE) != 0
                 && entry & FLAG_SHARED != 0 && a == entry & LEAF_ADDR_MASK,
         },
 ))]
@@ -83,7 +80,7 @@ pub(crate) enum Reclaim {
 pub(crate) fn reclaim_leaf(entry: u64, acked: bool) -> Reclaim {
     // A PROT_NONE leaf still owns its frame: treating it as dead leaked
     // the frame (and its tenant charge) on munmap of a PROT_NONE page.
-    if !acked || entry & LEAF_LIVE == 0 {
+    if !acked || entry & (FLAG_PRESENT | FLAG_PROT_NONE) == 0 {
         Reclaim::Leak
     } else if entry & FLAG_SHARED != 0 {
         Reclaim::Shared(entry & LEAF_ADDR_MASK)

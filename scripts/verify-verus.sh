@@ -508,6 +508,7 @@ MUTANTS=(
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|    caller.ns == 0 |    caller.ns < 2 |tenant namespace 1 reaches every process"
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|caller.pid == parent,|parent != 0,|orphaned zombie visible to other tenants"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    if !acked |    if false |unmap reclaims a frame after an unacknowledged shootdown"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    if !acked \|\| entry \& (FLAG_PRESENT \| FLAG_PROT_NONE) == 0 {|    if !acked \|\| entry \& FLAG_PRESENT == 0 {|munmap of a PROT_NONE leaf leaks its frame"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    ok \&\& leaf_root == ack_root \&\& leaf_seq < ack_seq|    ok \&\& leaf_seq < ack_seq|flush for another root retires a stale leaf"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    ok \&\& leaf_root == ack_root \&\& leaf_seq < ack_seq|    ok \&\& leaf_root == ack_root \&\& leaf_seq <= ack_seq|equal saturated tickets permit stale frame reuse"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    ok \&\& leaf_root|    leaf_root|stale leaf retired by an unacknowledged flush"
