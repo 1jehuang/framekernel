@@ -395,10 +395,25 @@ mod driver {
         io_irq_capable: bool,
     }
 
-    /// Return a controller frame to the pool. A frame the device may reach is
-    /// freed only after its IOMMU revocation completed (`unmap_dma` releases
-    /// the pin); if invalidation failed it stays pinned rather than reusable.
-    fn release_frame(dev: &PciDevice, f: PhysFrame) {
+    /// Return a controller frame to the pool. `unmap_dma` (revoke, wait for
+    /// invalidation completion, release the pin) runs only once the Verus
+    /// `nvme_frame_reclaim` gate admits the retirement state `r`; the frame
+    /// is freed only if that gate admits the observed pin/revocation, else it
+    /// stays pinned rather than reusable.
+    fn release_frame(dev: &PciDevice, r: crate::dev_retire::Retire, f: PhysFrame) {
+        let pinned = mm::is_dma_pinned(f.addr());
+        let revoked = pinned
+            && super::plan::nvme_frame_reclaim(r, false, false)
+            && crate::iommu::unmap_dma(dev, &f);
+        if super::plan::nvme_frame_reclaim(r, pinned, revoked) {
+            mm::dealloc_frame(f);
+        }
+    }
+
+    /// Live-controller release of a frame no submitted command ever named
+    /// (failed bounce mapping, MDTS-trimmed bounce frames): the device was
+    /// never given its address, so only the IOMMU revocation gates the free.
+    fn release_unreferenced_frame(dev: &PciDevice, f: PhysFrame) {
         if !mm::is_dma_pinned(f.addr()) || crate::iommu::unmap_dma(dev, &f) {
             mm::dealloc_frame(f);
         }
@@ -418,13 +433,13 @@ mod driver {
                     core::ptr::read_volatile((self.bar0 + 0x1C) as *const u32)
                 })
             };
-            // Retirement order (Verus-proved in `dev_retire`): `&mut self`
-            // closes submission with nothing outstanding, the reset ack is
-            // the H1 premise, and per-frame IOMMU invalidation then gates
-            // each unpin in `release_frame`.
-            use crate::dev_retire::{Ev, Retire, may_invalidate, step};
-            let r = step(step(Retire::LIVE, Ev::Stop), Ev::ResetAck { ok: disabled });
-            if !may_invalidate(r) {
+            // Retirement order (Verus-proved in `dev_retire`, decided by
+            // `plan::nvme_retire_reset`/`nvme_frame_reclaim`): `&mut self`
+            // closes submission, a command the guard still holds stays
+            // accounted until the reset ack (H1) voids it, and per-frame
+            // IOMMU invalidation (H2) then gates each unpin.
+            let r = super::plan::nvme_retire_reset(self.guard.outstanding, disabled);
+            if !crate::dev_retire::may_invalidate(r) {
                 // PhysFrame has no freeing destructor. Keep all frames and
                 // pins allocated rather than recycle a live controller queue.
                 // No later initializer may acquire another set of frames.
@@ -442,13 +457,13 @@ mod driver {
                 core::mem::replace(&mut self.dma_buf, z()),
                 core::mem::replace(&mut self.prp_list, z()),
             ] {
-                release_frame(&dev, f);
+                release_frame(&dev, r, f);
             }
             if let Some(f) = self.retired_probe.take() {
-                release_frame(&dev, f);
+                release_frame(&dev, r, f);
             }
             for f in self.bulk.drain(..) {
-                release_frame(&dev, f);
+                release_frame(&dev, r, f);
             }
         }
     }
@@ -540,7 +555,7 @@ mod driver {
             while me.bulk.len() < BULK_PAGES {
                 let Some(f) = mm::alloc_frame() else { break };
                 if crate::iommu::map_dma(dev, &f, true).is_err() {
-                    release_frame(dev, f);
+                    release_unreferenced_frame(dev, f);
                     break;
                 }
                 me.bulk.push(f);
@@ -610,7 +625,7 @@ mod driver {
             if mdts != 0 && mdts < 20 {
                 let keep = me.bulk.len().min(1usize << mdts);
                 for f in me.bulk.drain(keep..).collect::<alloc::vec::Vec<_>>() {
-                    release_frame(dev, f);
+                    release_unreferenced_frame(dev, f);
                 }
             }
             Ok(me)

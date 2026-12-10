@@ -231,3 +231,82 @@ pub const fn nvme_cq_advance(head: u16, phase: bool) -> (u16, bool) {
         (head + 1, phase)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Controller retirement (IO-5): `NvmeController::drop` drives these decision
+// functions, which are built only from the Verus-proved `dev_retire` machine.
+
+use crate::dev_retire::{Ev, Phase, Retire, may_invalidate, step};
+#[cfg(verus_keep_ghost)]
+use crate::dev_retire::{device_may_dma, unpin_safe};
+
+/// Retirement state after `Drop` closed submission (`&mut self`) and ran the
+/// reset handshake. `outstanding`: the `CommandGuard` still holds a command
+/// whose completion was never consumed (timeout / ambiguous return); it is
+/// accounted, and only an acknowledged reset (H1) voids it.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        (r.phase == Phase::Reset) <==> reset_ok,
+        reset_ok ==> r.phase == Phase::Reset && r.outstanding == 0,
+        !reset_ok ==> r.phase == Phase::Stuck && r.outstanding == outstanding as u32,
+))]
+pub const fn nvme_retire_reset(outstanding: bool, reset_ok: bool) -> Retire {
+    let live = Retire {
+        phase: Phase::Live,
+        outstanding: 0,
+    };
+    let live = if outstanding {
+        step(live, Ev::Submit)
+    } else {
+        live
+    };
+    step(step(live, Ev::Stop), Ev::ResetAck { ok: reset_ok })
+}
+
+/// May one controller frame return to the allocator? `pinned`: the frame is
+/// device-reachable (IOMMU-mapped DMA pin); `revoked`: its `unmap_dma`
+/// observed invalidation completion (H2). A pinned frame is freed only via
+/// the machine's `Invalidate { ok } -> Unpin` path, never while a command is
+/// outstanding or before the reset ack.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures
+        ok ==> s.phase == Phase::Reset && !device_may_dma(s),
+        ok && pinned ==> revoked && s.outstanding == 0
+            && unpin_safe(Retire { phase: Phase::Invalidated, ..s }),
+))]
+pub const fn nvme_frame_reclaim(s: Retire, pinned: bool, revoked: bool) -> bool {
+    if !may_invalidate(s) {
+        return false;
+    }
+    if !pinned {
+        return true;
+    }
+    let n = step(step(s, Ev::Invalidate { ok: revoked }), Ev::Unpin);
+    matches!(n.phase, Phase::Unpinned)
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use super::*;
+
+    #[test]
+    fn nvme_retirement_gates() {
+        for outstanding in [false, true] {
+            let stuck = nvme_retire_reset(outstanding, false);
+            assert_eq!(stuck.phase, Phase::Stuck);
+            assert!(!nvme_frame_reclaim(stuck, false, true));
+            assert!(!nvme_frame_reclaim(stuck, true, true));
+            let r = nvme_retire_reset(outstanding, true);
+            assert_eq!((r.phase, r.outstanding), (Phase::Reset, 0));
+            assert!(nvme_frame_reclaim(r, false, false));
+            assert!(nvme_frame_reclaim(r, true, true));
+            assert!(!nvme_frame_reclaim(r, true, false), "unrevoked pin kept");
+        }
+        // A live state with an outstanding command never reclaims.
+        let live = step(Retire::LIVE, Ev::Submit);
+        assert!(!nvme_frame_reclaim(live, true, true));
+        assert!(!nvme_frame_reclaim(step(live, Ev::Stop), false, true));
+    }
+}

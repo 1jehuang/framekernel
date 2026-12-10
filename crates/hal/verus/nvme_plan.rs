@@ -4,6 +4,8 @@
 #![feature(proc_macro_hygiene)]
 #![allow(dead_code, unused_imports)]
 
+#[path = "../src/dev_retire.rs"]
+pub mod dev_retire;
 #[path = "../src/nvme_plan.rs"]
 pub mod nvme_plan;
 
