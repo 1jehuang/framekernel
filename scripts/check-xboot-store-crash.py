@@ -36,6 +36,7 @@ so a vacuous model or checker cannot pass.
 import argparse
 import io
 import itertools
+import re
 import sys
 import types
 from pathlib import Path
@@ -68,6 +69,7 @@ class FS:
         self.counter = 0
         self.steps = 0
         self.crash_at = None
+        self.log = None
 
     def step(self):
         if self.crash_at is not None and self.steps == self.crash_at:
@@ -93,6 +95,8 @@ class FS:
 
     def dir_op(self, d, op):
         self.step()
+        if getattr(self, "log", None) is not None:
+            self.log.append(('dir', d, op))
         d.pending.append(op)
         apply_op(d.entries, op)
 
@@ -288,6 +292,8 @@ def make_env(fs):
     def os_fsync(fd):
         ino = fs.fds[fd]
         fs.step()
+        if getattr(fs, "log", None) is not None:
+            fs.log.append(('fsync', ino))
         if ino.kind == 'dir':
             ino.synced_entries = dict(ino.entries)
             ino.pending = []
@@ -467,6 +473,71 @@ def clone_fs(fs):
     return new
 
 
+MODEL = HERE.parent / 'crates/kernel/src/durable_publish.rs'
+
+
+def model_steps():
+    """`publish_steps()` of the Verus crash-state model."""
+    text = MODEL.read_text()
+    body = re.search(r'fn publish_steps\(\) -> Seq<Step> \{\s*seq!\[([^\]]*)\]', text)
+    if not body:
+        raise SystemExit(f'[store-crash] FAIL cannot parse publish_steps() in {MODEL}')
+    return re.findall(r'Step::(\w+)', body.group(1))
+
+
+def publish_trace(source, prior):
+    """Durability-relevant operations of one uninterrupted production publish,
+    named as the Verus model's steps."""
+    fs = FS()
+    store, P = load_store(source, fs)
+    expected = store.publish(P(ROOT), 'ws', prior) if prior is not None else None
+    fs.log = []
+    store.publish(P(ROOT), 'ws', NEW, expected)
+    objects, heads = fs.walk(ROOT + '/objects'), fs.walk(ROOT + '/heads')
+    where, names = {}, []
+    for ev in fs.log:
+        if ev[0] == 'dir':
+            d, op = ev[1], ev[2]
+            if d is not objects and d is not heads:
+                continue
+            kind = 'Obj' if d is objects else 'Head'
+            if op[0] == 'set' and op[1].startswith('.stage-'):
+                where[id(op[2])] = kind
+                names.append('Stage' + kind)
+            elif op[0] == 'del' and op[1].startswith('.stage-'):
+                continue
+            elif kind == 'Obj' and op[0] == 'set':
+                names.append('LinkObj')
+            elif kind == 'Head' and op[0] == 'move':
+                names.append('ReplaceHead')
+            elif kind == 'Head' and op[0] == 'del':
+                names.append('UnlinkHead')
+            elif kind == 'Head' and op[0] == 'set':
+                names.append('LinkHead')
+            else:
+                names.append(f'unmodelled:{kind}:{op[0]}')
+        else:
+            ino = ev[1]
+            if ino is objects:
+                names.append('SyncObjDir')
+            elif ino is heads:
+                names.append('SyncHeadDir')
+            elif id(ino) in where:
+                names.append('Fsync' + where[id(ino)])
+    return names
+
+
+def check_model_binding(source):
+    """The Verus model (durable_publish.rs) proves the step order it lists;
+    require that order to be exactly what production executes."""
+    want, bad = model_steps(), []
+    for prior in (None, OLD):
+        got = publish_trace(source, prior)
+        if got != want:
+            bad.append(f'prior={prior!r}: production {got} != model {want}')
+    return bad
+
+
 def run(source):
     violations, stats = [], {'crash_points': 0, 'states': 0}
     check_publish(source, None, violations, stats)
@@ -495,6 +566,13 @@ def main():
     for v in violations[:20]:
         print('  VIOLATION', v)
     fail = bool(violations)
+    bind = check_model_binding(SOURCE)
+    if bind:
+        for b in bind:
+            print('[store-crash] FAIL model binding', b)
+        fail = True
+    else:
+        print(f'[store-crash] production publish order matches Verus durable_publish.rs ({len(model_steps())} steps)')
     if args.mutants:
         for name, old, new in MUTANTS:
             if SOURCE.count(old) != 1:
@@ -502,6 +580,10 @@ def main():
                 fail = True
                 continue
             mv, ms = run(SOURCE.replace(old, new))
+            mb = check_model_binding(SOURCE.replace(old, new))
+            if name != 'restore destination not synced' and not mb:
+                print(f'[store-crash] FAIL mutant {name!r}: publish order still matches the Verus model')
+                fail = True
             if mv:
                 print(f'[store-crash] killed mutant: {name} ({len(mv)} violations, e.g. {mv[0]})')
             else:
