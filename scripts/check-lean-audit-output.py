@@ -18,8 +18,10 @@ def check(source, output):
         if not m or m[1] not in pending:
             raise ValueError(f'unexpected audit output: {line}')
         pending.remove(m[1])
-        if m[2] and not {a.strip() for a in m[2].split(',')} <= ALLOWED:
-            raise ValueError(f'unapproved axiom for {m[1]}')
+        if m[2]:
+            axioms = [a.strip() for a in m[2].split(',')]
+            if len(axioms) != len(set(axioms)) or not set(axioms) <= ALLOWED:
+                raise ValueError(f'duplicate or unapproved axiom for {m[1]}')
     if pending:
         raise ValueError('missing verdict: ' + ', '.join(sorted(pending)))
     return len(expected)
