@@ -129,7 +129,9 @@ impl SigMail {
                 i += 1;
                 continue;
             }
-            self.unpark.swap_remove(i);
+            // Order-preserving: pending wakes are delivered in post (FIFO)
+            // order, like Linux's futex hash-bucket queue.
+            self.unpark.remove(i);
             // x86: LOCK XADD (full barrier), after the removal.
             self.hint.counter().fetch_sub(1, Ordering::AcqRel);
             m.unpark.push((tid, uaddr));
@@ -593,10 +595,12 @@ mod kani_proofs {
         let got = m.take(p);
         assert!(got.sigs == want_sigs);
         assert!(same_unparks(&got.unpark, &want_unpark));
+        // FIFO: delivered in exactly the order posted.
+        assert!(got.unpark == want_unpark);
         // The other pid (another tenant's process) is untouched.
         let other = m.take(q);
         assert!(other.sigs == q_sigs);
-        assert!(same_unparks(&other.unpark, &q_unpark));
+        assert!(other.unpark == q_unpark);
         assert!(m.queued() == 0);
     }
 }
@@ -627,5 +631,20 @@ mod isolation_tests {
         u.sort();
         assert_eq!(u, [(1, 0x10), (2, 0x30)]);
         assert_eq!(m.queued(), 0);
+    }
+
+    /// Pending futex wakes come out in FIFO post order (a `swap_remove`
+    /// extraction returned [1, 3, 2] here).
+    #[test]
+    fn take_delivers_unparks_fifo() {
+        let mut m = SigMail::new();
+        for tid in 1..=4 {
+            m.post_unpark(7, tid, 0x10);
+            m.post_unpark(8, tid, 0x20);
+        }
+        let got: Vec<u64> = m.take(7).unpark.iter().map(|u| u.0).collect();
+        assert_eq!(got, [1, 2, 3, 4]);
+        let got: Vec<u64> = m.take(8).unpark.iter().map(|u| u.0).collect();
+        assert_eq!(got, [1, 2, 3, 4]);
     }
 }
