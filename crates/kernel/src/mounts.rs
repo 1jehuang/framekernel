@@ -45,7 +45,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Backing directory for tmpfs instances; never reachable through a bind.
-pub const PRIVATE_ROOT: &str = "/.rk-mnt";
+pub use crate::mount_path::PRIVATE_ROOT;
 
 pub const MS_RDONLY: u64 = 1;
 pub const MS_NOSUID: u64 = 2;
@@ -146,6 +146,12 @@ pub use crate::mount_path::is_under_bytes;
 /// Normalized path, by Verus type invariant (`mount_path`).
 pub use crate::mount_path::NormPath;
 
+impl crate::mount_path::HasTarget for Mount {
+    fn target(&self) -> &NormPath {
+        &self.target
+    }
+}
+
 /// `NormPath` of `s`, or `EINVAL` if `s` is not normalized.
 fn norm(s: String) -> Result<NormPath, i64> {
     NormPath::new(s).ok_or(-EINVAL)
@@ -243,17 +249,9 @@ impl MountTable {
     }
 
     /// Index of the mount covering normalized `path`: the last-mounted one
-    /// on the longest matching target.
+    /// on the longest matching target (Verus `mount_path::covering`).
     fn covering(&self, path: &str) -> usize {
-        let mut best = 0usize;
-        let mut best_len = 0usize;
-        for (i, m) in self.mounts.iter().enumerate() {
-            if is_under(path, &m.target) && m.target.len() >= best_len {
-                best = i;
-                best_len = m.target.len();
-            }
-        }
-        best
+        crate::mount_path::covering(path.as_bytes(), &self.mounts)
     }
 
     /// Translate a normalized namespace path to its backing path.
@@ -274,33 +272,15 @@ impl MountTable {
             Some(id) => name(id).ok_or(-ENOENT)?,
             None => &m.source,
         };
-        // Verus `mount_path::resolve_plan`: re-checks path, target and the
-        // effective source (renamed names included) for ANY length, so the
-        // backing path is normalized and under `source` whatever mount
-        // `covering` picked.
-        use crate::mount_path::Join;
-        let Some((off, k)) = crate::mount_path::resolve_plan(
-            path.as_bytes(),
-            m.target.as_bytes(),
-            source.as_bytes(),
-        ) else {
+        // Verus `mount_path::resolve_backing` (any length): re-checks path,
+        // target and the effective source (renamed names included), builds
+        // the backing String as exactly `backing_spec` (normalized, under
+        // `source`), and refuses the private tmpfs store unless `m` is tmpfs.
+        let Some(backing) =
+            crate::mount_path::resolve_backing(path, &m.target, source, m.kind == Kind::Tmpfs)
+        else {
             return Err(-ENOENT);
         };
-        // `off` is a component boundary (a `/` or the end), so a char boundary.
-        let rest = &path[off..];
-        let backing = match k {
-            Join::Base => String::from(source),
-            Join::Rest => String::from(rest),
-            Join::Concat => {
-                let mut s = String::from(source);
-                s.push_str(rest);
-                s
-            }
-        };
-        // The private tmpfs store is reachable only through its own mount.
-        if m.kind != Kind::Tmpfs && is_under(&backing, PRIVATE_ROOT) {
-            return Err(-ENOENT);
-        }
         Ok(Resolved {
             backing,
             flags: m.flags,

@@ -258,6 +258,7 @@ pub fn is_normalized_bytes(p: &[u8]) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires under_spec(path@, prefix@),
     ensures r <= path.len(), path@.subrange(r as int, path.len() as int) == rest_spec(path@, prefix@),
+        r == path.len() || path@[r as int] == 0x2f,
 ))]
 pub fn strip_at(path: &[u8], prefix: &[u8]) -> usize {
     if prefix.len() == 1 && prefix[0] == b'/' {
@@ -464,6 +465,7 @@ pub proof fn lemma_walk_lookup_in_root(
         r is Some == (contained(path@) && contained(target@) && contained(source@)
             && under_spec(path@, target@)),
         r matches Some((off, k)) ==> off <= path.len()
+            && (off == path.len() || path@[off as int] == 0x2f)
             && join_of(k, source@, path@.subrange(off as int, path.len() as int))
                 == backing_spec(path@, target@, source@)
             && contained(backing_spec(path@, target@, source@))
@@ -644,4 +646,158 @@ impl PartialEq<String> for NormPath {
     fn eq(&self, o: &String) -> bool {
         &self.s == o
     }
+}
+
+// ---------------------------------------------------------------------------
+// Unbounded `covering`, String join and private-store filter of
+// `MountTable::resolve_with` (formerly Kani-bounded glue).
+//
+// - [`covering`]: over a table of ANY size, the chosen index covers `path`
+//   whenever some mount does, its target is the longest covering one, and
+//   no later mount covers with an equally long target (last-mounted wins).
+// - [`resolve_backing`]: builds the backing `String` itself; its bytes are
+//   exactly `backing_spec` (normalized, under the effective source), and a
+//   non-tmpfs mount never yields a path under the private tmpfs store.
+//
+// Trusted base (std, not Verus): `str::as_bytes`, `String::from(&str)`,
+// `String::push_str`, and tail-slicing a `str` at a byte offset that is a
+// `/` or the end (an ASCII byte, hence a char boundary).
+// ---------------------------------------------------------------------------
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// The bytes of a `str`.
+pub uninterp spec fn strb(s: &str) -> Seq<u8>;
+
+/// `mounts::PRIVATE_ROOT` (`/.rk-mnt`).
+pub open spec fn private_spec() -> Seq<u8> {
+    seq![0x2fu8, 0x2e, 0x72, 0x6b, 0x2d, 0x6d, 0x6e, 0x74]
+}
+
+} // verus!
+
+/// Backing root of private tmpfs stores (`mounts::PRIVATE_ROOT`).
+pub const PRIVATE_ROOT: &str = "/.rk-mnt";
+
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == strb(s)))]
+fn str_bytes(s: &str) -> &[u8] {
+    s.as_bytes()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires off <= strb(s).len(), off == strb(s).len() || strb(s)[off as int] == 0x2f,
+    ensures strb(r) == strb(s).subrange(off as int, strb(s).len() as int)))]
+fn str_tail(s: &str, off: usize) -> &str {
+    &s[off..]
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures sb(r) == strb(s)))]
+fn string_from(s: &str) -> String {
+    String::from(s)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures sb(r) == sb(a) + strb(b)))]
+fn string_concat(a: String, b: &str) -> String {
+    let mut a = a;
+    a.push_str(b);
+    a
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == private_spec()))]
+fn private_bytes() -> &'static [u8] {
+    PRIVATE_ROOT.as_bytes()
+}
+
+/// A mount-table entry: anything with a normalized target.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub trait HasTarget {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    /// The entry's target.
+    uninterp spec fn tgt(&self) -> NormPath;
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures *r == self.tgt()))]
+    fn target(&self) -> &NormPath;
+}
+
+/// Index of the mount covering `path`: the last-mounted one on the longest
+/// covering target (0 if none covers; `resolve_backing` then refuses).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires ms.len() > 0,
+    ensures
+        r < ms.len(),
+        (exists|j: int| 0 <= j < ms.len() && under_spec(path@, #[trigger] ms@[j].tgt().bytes()))
+            ==> under_spec(path@, ms@[r as int].tgt().bytes()),
+        forall|j: int| 0 <= j < ms.len() && under_spec(path@, #[trigger] ms@[j].tgt().bytes())
+            ==> ms@[j].tgt().bytes().len() <= ms@[r as int].tgt().bytes().len(),
+        forall|j: int| r < j < ms.len() && under_spec(path@, #[trigger] ms@[j].tgt().bytes())
+            ==> ms@[j].tgt().bytes().len() < ms@[r as int].tgt().bytes().len(),
+))]
+pub fn covering<M: HasTarget>(path: &[u8], ms: &[M]) -> usize {
+    let mut best = 0usize;
+    let mut best_len = 0usize;
+    let mut found = false;
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= ms.len(), best < ms.len(),
+            found ==> under_spec(path@, ms@[best as int].tgt().bytes())
+                && best_len == ms@[best as int].tgt().bytes().len() && best < i,
+            !found ==> best == 0 && best_len == 0,
+            forall|j: int| 0 <= j < i && under_spec(path@, #[trigger] ms@[j].tgt().bytes())
+                ==> found && ms@[j].tgt().bytes().len() <= best_len,
+            forall|j: int| best < j < i && under_spec(path@, #[trigger] ms@[j].tgt().bytes())
+                ==> ms@[j].tgt().bytes().len() < best_len,
+        decreases ms.len() - i,
+    ))]
+    while i < ms.len() {
+        let t = ms[i].target().as_bytes();
+        if is_under_bytes(path, t) && t.len() >= best_len {
+            best = i;
+            best_len = t.len();
+            found = true;
+        }
+        i += 1;
+    }
+    best
+}
+
+/// The backing path `resolve_with` returns for namespace `path` through a
+/// mount `target -> source`: `None` unless `resolve_plan` accepts and, for
+/// a non-tmpfs mount, the result is outside the private store.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r is Some == (contained(strb(path)) && contained(target.bytes()) && contained(strb(source))
+            && under_spec(strb(path), target.bytes())
+            && (tmpfs || !under_spec(backing_spec(strb(path), target.bytes(), strb(source)),
+                private_spec()))),
+        r matches Some(b) ==> sb(b) == backing_spec(strb(path), target.bytes(), strb(source))
+            && contained(sb(b)) && under_spec(sb(b), strb(source))
+            && (tmpfs || !under_spec(sb(b), private_spec())),
+))]
+pub fn resolve_backing(path: &str, target: &NormPath, source: &str, tmpfs: bool) -> Option<String> {
+    let pb = str_bytes(path);
+    let sbs = str_bytes(source);
+    let Some((off, k)) = resolve_plan(pb, target.as_bytes(), sbs) else {
+        return None;
+    };
+    let rest = str_tail(path, off);
+    let backing = match k {
+        Join::Base => string_from(source),
+        Join::Rest => string_from(rest),
+        Join::Concat => string_concat(string_from(source), rest),
+    };
+    if !tmpfs && is_under_bytes(bytes_of(&backing), private_bytes()) {
+        return None;
+    }
+    Some(backing)
 }
