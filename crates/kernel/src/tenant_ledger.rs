@@ -540,7 +540,8 @@ mod kani_tenant_ledger {
     }
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    // `with_max` initializes all TENANTS (64) rows: the bound must cover it.
+    #[kani::unwind(66)]
     fn prove_destroy_zeroes_only_that_tenant() {
         let l = TenantLedger::with_max(kani::any());
         // Arbitrary history on tenants 1..=3.
