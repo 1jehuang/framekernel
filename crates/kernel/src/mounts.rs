@@ -274,7 +274,29 @@ impl MountTable {
             Some(id) => name(id).ok_or(-ENOENT)?,
             None => &m.source,
         };
-        let backing = join_under(source, strip(path, &m.target));
+        // Verus `mount_path::resolve_plan`: re-checks path, target and the
+        // effective source (renamed names included) for ANY length, so the
+        // backing path is normalized and under `source` whatever mount
+        // `covering` picked.
+        use crate::mount_path::Join;
+        let Some((off, k)) = crate::mount_path::resolve_plan(
+            path.as_bytes(),
+            m.target.as_bytes(),
+            source.as_bytes(),
+        ) else {
+            return Err(-ENOENT);
+        };
+        // `off` is a component boundary (a `/` or the end), so a char boundary.
+        let rest = &path[off..];
+        let backing = match k {
+            Join::Base => String::from(source),
+            Join::Rest => String::from(rest),
+            Join::Concat => {
+                let mut s = String::from(source);
+                s.push_str(rest);
+                s
+            }
+        };
         // The private tmpfs store is reachable only through its own mount.
         if m.kind != Kind::Tmpfs && is_under(&backing, PRIVATE_ROOT) {
             return Err(-ENOENT);

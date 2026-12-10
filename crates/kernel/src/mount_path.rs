@@ -23,7 +23,10 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::pathwalk::{canon, contained, dot_at};
+use crate::pathwalk::{
+    Ans, Pre, WCfg, WRes, WSt, canon, comp, contained, dot_at, init_err, lemma_comp_props,
+    lemma_push, lemma_step_contained, pre, run, trans,
+};
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -312,6 +315,184 @@ pub fn join_kind(base: &[u8], rest: &[u8]) -> Join {
     #[cfg(verus_keep_ghost)]
     proof! { if is_root(base@) { assert(base.len() == 1 && base[0] == 0x2f); } }
     Join::Concat
+}
+
+// ---------------------------------------------------------------------------
+// Unbounded containment of `MountTable::resolve_with`, composed with the walk.
+//
+// `resolve_plan` is the whole decision `resolve_with` makes once a mount is
+// selected: it re-checks (for ANY length) that the namespace path, the mount
+// target and the effective source (a live `NormPath` or a renamed directory's
+// current name) are normalized and that the path is under the target, and
+// returns where the rest starts and how to join it. Its ensures give a
+// normalized backing path under the source, so containment no longer
+// depends on `covering` picking a covering mount nor on the rename map.
+//
+// `lemma_walk_lookup_in_root` is the induction over a walk: from a
+// contained cwd, every lookup `pathwalk::walk` issues (after any number of
+// `.`, `..`, absolute or relative symlinks) is a contained namespace path,
+// and resolving it through ANY mount covering it whose source lies under
+// the tenant root `root` gives a contained backing path under `root`. The
+// final walk result goes through the same `lemma_resolve_in_root`.
+// ---------------------------------------------------------------------------
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Backing path of namespace path `p` through a mount `t -> s`.
+pub open spec fn backing_spec(p: Seq<u8>, t: Seq<u8>, s: Seq<u8>) -> Seq<u8> {
+    join_spec(s, rest_spec(p, t))
+}
+
+/// Component-prefix order is transitive on contained paths.
+pub proof fn lemma_under_trans(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
+    requires contained(a), contained(b), contained(c), under_spec(a, b), under_spec(b, c),
+    ensures under_spec(a, c),
+{
+    if !is_root(c) {
+        if is_root(b) {
+            assert(c.len() >= 2) by { if c.len() == 1 { assert(c[0] == 0x2f); } }
+            assert(false);
+        }
+        assert(a.subrange(0, b.len() as int) =~= b);
+        assert(b.subrange(0, c.len() as int) =~= c);
+        assert forall|k: int| 0 <= k < c.len() implies a[k] == c[k] by {
+            assert(a.subrange(0, b.len() as int)[k] == a[k]);
+            assert(b.subrange(0, c.len() as int)[k] == b[k]);
+        }
+        assert(a.subrange(0, c.len() as int) =~= c);
+        if a.len() > c.len() {
+            if b.len() == c.len() {
+                assert(a[b.len() as int] == 0x2f);
+            } else {
+                assert(a.subrange(0, b.len() as int)[c.len() as int] == a[c.len() as int]);
+                assert(b[c.len() as int] == 0x2f);
+            }
+        }
+    } else {
+        assert(a.len() > 0 && a[0] == 0x2f);
+    }
+}
+
+/// One resolution step stays inside the tenant root.
+pub proof fn lemma_resolve_in_root(p: Seq<u8>, t: Seq<u8>, s: Seq<u8>, root: Seq<u8>)
+    requires
+        contained(p), contained(t), contained(s), contained(root),
+        under_spec(p, t), under_spec(s, root),
+    ensures
+        contained(backing_spec(p, t, s)),
+        under_spec(backing_spec(p, t, s), s),
+        under_spec(backing_spec(p, t, s), root),
+{
+    lemma_resolve_contained(p, t, s);
+    lemma_under_trans(backing_spec(p, t, s), s, root);
+}
+
+/// Every lookup the walk issues from a canonical prefix is contained.
+pub proof fn lemma_query_contained(a: WSt, cfg: WCfg, p: Seq<u8>)
+    requires canon(a.cur), pre(a, cfg) == Pre::Ask(p),
+    ensures contained(p),
+{
+    lemma_comp_props(a);
+    let c = comp(a);
+    assert(!(c.len() == 1 && c[0] == 0x2e)) by { if c.len() == 1 && c[0] == 0x2e { assert(c =~= seq![0x2eu8]); } }
+    assert(!(c.len() == 2 && c[0] == 0x2e && c[1] == 0x2e)) by {
+        if c.len() == 2 && c[0] == 0x2e && c[1] == 0x2e { assert(c =~= seq![0x2eu8, 0x2eu8]); }
+    }
+    lemma_push(a.cur, c);
+    assert(p == a.cur.push(0x2f) + c);
+    assert(p.len() > 0);
+}
+
+/// Induction over a walk run: every state's prefix is canonical.
+pub proof fn lemma_run_canon(
+    cwd: Seq<u8>, raw: Seq<u8>, cfg: WCfg, tr: Seq<WSt>, qs: Seq<Option<(Seq<u8>, Ans)>>, rv: WRes, i: int,
+)
+    requires
+        run(cwd, raw, cfg, tr, qs, rv), init_err(cwd, raw, cfg) is None, contained(cwd),
+        0 <= i < tr.len(),
+    ensures canon(tr[i].cur),
+    decreases i,
+{
+    if i == 0 {
+        if raw[0] != 0x2f && !(cwd =~= seq![0x2fu8]) {
+            assert(!(cwd.len() == 1 && cwd[0] == 0x2f)) by {
+                if cwd.len() == 1 && cwd[0] == 0x2f { assert(cwd =~= seq![0x2fu8]); }
+            }
+        }
+    } else {
+        lemma_run_canon(cwd, raw, cfg, tr, qs, rv, i - 1);
+        let j = i - 1;
+        assert(trans(tr[j], cfg, qs[j], tr[j + 1]));
+        assert(j + 1 == i);
+        lemma_step_contained(tr[i - 1], cfg, qs[i - 1], tr[i]);
+    }
+}
+
+/// Unbounded walk + mount containment: for ANY run of the walk machine
+/// (any path length, any number of `..` and symlink expansions, any lookup
+/// answers), the namespace path of EVERY lookup it issues is contained, and
+/// resolving it through any mount `t -> s` that covers it, with `s` under
+/// the tenant root, yields a contained backing path under that root.
+pub proof fn lemma_walk_lookup_in_root(
+    cwd: Seq<u8>, raw: Seq<u8>, cfg: WCfg, tr: Seq<WSt>, qs: Seq<Option<(Seq<u8>, Ans)>>, rv: WRes,
+    i: int, p: Seq<u8>, t: Seq<u8>, s: Seq<u8>, root: Seq<u8>,
+)
+    requires
+        run(cwd, raw, cfg, tr, qs, rv), init_err(cwd, raw, cfg) is None, contained(cwd),
+        0 <= i < tr.len(), pre(tr[i], cfg) == Pre::Ask(p),
+        contained(t), contained(s), contained(root), under_spec(s, root), under_spec(p, t),
+    ensures
+        contained(p),
+        contained(backing_spec(p, t, s)),
+        under_spec(backing_spec(p, t, s), root),
+{
+    lemma_run_canon(cwd, raw, cfg, tr, qs, rv, i);
+    lemma_query_contained(tr[i], cfg, p);
+    lemma_resolve_in_root(p, t, s, root);
+}
+
+} // verus!
+
+/// The decision `MountTable::resolve_with` makes for the selected mount:
+/// `None` unless `path`, `target` and `source` are normalized and `path` is
+/// under `target`; otherwise `(off, k)` such that the backing path is
+/// `join(k, source, path[off..])`, which is normalized and under `source`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r is Some == (contained(path@) && contained(target@) && contained(source@)
+            && under_spec(path@, target@)),
+        r matches Some((off, k)) ==> off <= path.len()
+            && join_of(k, source@, path@.subrange(off as int, path.len() as int))
+                == backing_spec(path@, target@, source@)
+            && contained(backing_spec(path@, target@, source@))
+            && under_spec(backing_spec(path@, target@, source@), source@),
+))]
+pub fn resolve_plan(path: &[u8], target: &[u8], source: &[u8]) -> Option<(usize, Join)> {
+    if !is_normalized_bytes(path)
+        || !is_normalized_bytes(target)
+        || !is_normalized_bytes(source)
+        || !is_under_bytes(path, target)
+    {
+        return None;
+    }
+    let off = strip_at(path, target);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_resolve_contained(path@, target@, source@);
+        assert(path@.subrange(off as int, path.len() as int).len() == path.len() - off);
+    }
+    let k = if off == path.len() {
+        Join::Base
+    } else if source.len() == 1 && source[0] == b'/' {
+        Join::Rest
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! { if is_root(source@) { assert(source.len() == 1 && source[0] == 0x2f); } }
+        Join::Concat
+    };
+    Some((off, k))
 }
 
 // ---------------------------------------------------------------------------
