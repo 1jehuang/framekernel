@@ -656,11 +656,7 @@ impl CowVfs {
         }
         // Only orphan reservations still have zero here. Alias inode hashes
         // are always odd. Do not consume global identities for rejected images.
-        for ino in inos.by_path.values_mut() {
-            if *ino == 0 {
-                *ino = issue_ino();
-            }
-        }
+        inos.by_path.reissue(0, issue_ino);
         s.base = Some(base.clone());
         s.portable_base = Some(base);
         s.reset_diff_baseline();

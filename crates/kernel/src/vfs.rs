@@ -268,7 +268,7 @@ type Inos = Arc<InoTable>;
 struct InoTable {
     /// Numbers that differ from [`path_ino`] (renamed, linked, or names
     /// whose hash moved away).
-    by_path: BTreeMap<String, u64>,
+    by_path: ByPath,
     /// Capability IDs are never derived from a pathname. These sparse indices
     /// contain only live directories that have been selected for a rooted fd.
     dir_id: BTreeMap<String, u64>,
@@ -279,6 +279,87 @@ struct InoTable {
     /// Hard-link groups (only inodes ever `link`ed): every name of the
     /// inode. Their entries always hold the same payload Arc and mode.
     names: BTreeMap<u64, alloc::collections::BTreeSet<String>>,
+}
+
+/// `path -> ino` overrides plus the reverse `ino -> paths` index, kept in
+/// step by every edit, so "which names carry inode `ino`" (rollback
+/// re-homing an open fd) is O(log n + hits), never a scan of the table
+/// (K-b3: rollback work must not grow with the workspace).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ByPath {
+    fwd: BTreeMap<String, u64>,
+    rev: BTreeMap<u64, alloc::collections::BTreeSet<String>>,
+}
+
+impl ByPath {
+    fn unlink_rev(&mut self, p: &str, ino: u64) {
+        if let Some(s) = self.rev.get_mut(&ino) {
+            s.remove(p);
+            if s.is_empty() {
+                self.rev.remove(&ino);
+            }
+        }
+    }
+    pub(crate) fn insert(&mut self, p: String, ino: u64) -> Option<u64> {
+        let old = self.fwd.insert(p.clone(), ino);
+        if let Some(o) = old {
+            self.unlink_rev(&p, o);
+        }
+        self.rev.entry(ino).or_default().insert(p);
+        old
+    }
+    pub(crate) fn get(&self, p: &str) -> Option<&u64> {
+        self.fwd.get(p)
+    }
+    pub(crate) fn contains_key(&self, p: &str) -> bool {
+        self.fwd.contains_key(p)
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.fwd.len()
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fwd.is_empty()
+    }
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.fwd.keys()
+    }
+    pub(crate) fn iter(&self) -> alloc::collections::btree_map::Iter<'_, String, u64> {
+        self.fwd.iter()
+    }
+    /// Names whose number is `ino`: O(log n + hits).
+    pub(crate) fn paths_of(&self, ino: u64) -> impl Iterator<Item = &String> {
+        self.rev.get(&ino).into_iter().flatten()
+    }
+    /// Replace every number `from` with `f()` (portable load issuing
+    /// reserved orphan numbers).
+    pub(crate) fn reissue(&mut self, from: u64, mut f: impl FnMut() -> u64) {
+        let Some(paths) = self.rev.remove(&from) else {
+            return;
+        };
+        for p in paths {
+            let n = f();
+            self.fwd.insert(p.clone(), n);
+            self.rev.entry(n).or_default().insert(p);
+        }
+    }
+    #[cfg(test)]
+    fn consistent(&self) -> bool {
+        self.fwd
+            .iter()
+            .all(|(p, i)| self.rev.get(i).is_some_and(|s| s.contains(p)))
+            && self
+                .rev
+                .iter()
+                .all(|(i, s)| !s.is_empty() && s.iter().all(|p| self.fwd.get(p) == Some(i)))
+    }
+}
+
+impl<'a> IntoIterator for &'a ByPath {
+    type Item = (&'a String, &'a u64);
+    type IntoIter = alloc::collections::btree_map::Iter<'a, String, u64>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.fwd.iter()
+    }
 }
 
 /// Default inode number of a normalized path (FNV-1a, odd, nonzero). Names
@@ -1520,6 +1601,17 @@ impl VfsState {
 
     /// Roll back this sandbox to an earlier `VfsSnapshot` in O(1).
     pub fn rollback(&mut self, snap: &VfsSnapshot) {
+        let _ = self.rollback_counted(snap);
+    }
+
+    /// [`rollback`](Self::rollback) returning a ghost work counter: the
+    /// table entries it visits. K-b3 cost contract (tested, mutant-killed in
+    /// `rollback_work_independent_of_workspace`):
+    /// `work <= |snap orphans| + sum over open fds of (2 + |names(ino)| +
+    /// |by_path^-1(ino)|)`, i.e. O(open fds + snapshot orphans), with no
+    /// term in workspace bytes, files, layers or renamed-path count.
+    fn rollback_counted(&mut self, snap: &VfsSnapshot) -> usize {
+        let mut work = 0usize;
         self.sweep();
         // Every open inode's payload as it is now: an fd whose inode the
         // rollback takes away keeps it (as an unlinked file would).
@@ -1550,6 +1642,7 @@ impl VfsState {
         self.delta_bytes = snap.delta_bytes;
         // The snapshot's orphans are its own keys: O(orphans), never a scan.
         for k in snap.open.orphans.keys() {
+            work += 1;
             self.delta_bytes -= self.charges.remove(k).unwrap_or(0);
         }
         self.diff_baseline = Some(snap.without_open());
@@ -1575,15 +1668,20 @@ impl VfsState {
                         Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..))
                     )
             };
+            let mut visit = |v: &Self, n: &str| {
+                work += 1;
+                is_it(v, n)
+            };
             let found = [name.as_str(), born.as_str()]
                 .into_iter()
-                .find(|n| is_it(self, n))
+                .find(|n| visit(self, n))
                 .map(String::from)
                 .or_else(|| {
                     let t = &self.inos;
                     let linked = t.names.get(&ino).into_iter().flatten();
-                    let renamed = t.by_path.iter().filter(|(_, i)| **i == ino).map(|(n, _)| n);
-                    linked.chain(renamed).find(|n| is_it(self, n)).cloned()
+                    // Reverse index: O(log n + hits), not a table scan (K-b3).
+                    let renamed = t.by_path.paths_of(ino);
+                    linked.chain(renamed).find(|n| visit(self, n)).cloned()
                 });
             if let Some(n) = found {
                 Arc::make_mut(&mut self.open)
@@ -1616,6 +1714,7 @@ impl VfsState {
             self.charges.insert(key, len);
             self.delta_bytes += len;
         }
+        work
     }
 
     /// `st_ino` of the normalized path `norm`.
@@ -3917,6 +4016,59 @@ mod tests {
         drop((_t2, _t3, _t4));
         v.reap();
         assert_eq!(v.usage().bytes, 3 + 2);
+    }
+
+    /// K-b3 ghost-counter contract of `rollback_counted`: the work is the
+    /// same whether the workspace has 8 or 4000 renamed files (all in the
+    /// inode table) and 1 MiB or 64 MiB of data, and within the stated
+    /// bound. The fd needs the renamed-name fallback (name and birth name
+    /// both absent from the snapshot), the path that used to scan the
+    /// whole inode table.
+    #[test]
+    fn rollback_work_independent_of_workspace() {
+        fn run(n: usize, bytes: usize) -> usize {
+            let mut v = VfsState::new(usize::MAX);
+            let blob = alloc::vec![1u8; bytes / n];
+            v.mkdir("/", "/w").unwrap();
+            for i in 0..n {
+                v.write_file("/", &format!("/w/f{i}"), &blob).unwrap();
+                v.rename("/", &format!("/w/f{i}"), &format!("/w/r{i}"), false)
+                    .unwrap();
+            }
+            v.write_file("/", "/w/a", b"x").unwrap();
+            let (h, _t) = v.open_handle("/w/a").unwrap();
+            v.rename("/", "/w/a", "/w/b", false).unwrap();
+            let snap = v.snapshot();
+            v.rename("/", "/w/b", "/w/c", false).unwrap();
+            assert!(v.inos.by_path.consistent());
+            let work = v.rollback_counted(&snap);
+            assert_eq!(v.resolve_handle(&h).unwrap(), "/w/b");
+            assert!(v.inos.by_path.len() > n);
+            // Bound: 0 snapshot orphans + 1 fd * (2 + 0 links + its names).
+            let ino = v.ino("/w/b");
+            assert!(work <= 2 + v.inos.by_path.paths_of(ino).count(), "{work}");
+            work
+        }
+        assert_eq!(run(8, 1 << 20), run(4000, 64 << 20));
+    }
+
+    #[test]
+    fn by_path_reverse_index_stays_consistent() {
+        let mut b = ByPath::default();
+        b.insert("/a".into(), 3);
+        b.insert("/b".into(), 3);
+        b.insert("/a".into(), 5);
+        assert!(b.consistent());
+        assert_eq!(b.paths_of(3).collect::<Vec<_>>(), ["/b"]);
+        b.insert("/c".into(), 0);
+        b.insert("/d".into(), 0);
+        let mut k = 100;
+        b.reissue(0, || {
+            k += 2;
+            k
+        });
+        assert!(b.consistent() && b.paths_of(0).next().is_none());
+        assert_eq!((b.get("/c"), b.get("/d")), (Some(&102), Some(&104)));
     }
 
     #[test]
