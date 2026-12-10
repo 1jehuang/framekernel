@@ -2119,6 +2119,155 @@ struct tcase {
     const char *name;
     int (*fn)(void);
 };
+
+// ---- Jcode worker surface: errno conformance (open/stat/exec/clone/futex/
+// signals) and exec/thread/signal semantics. Each errno is Linux x86_64's.
+static int t_worker_open_errno(void) {
+    char p[128], q[128], l[300];
+    mkpath(p, "wo_f");
+    unlink(p);
+    int fd = open(p, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    FAILS(open(p, O_CREAT | O_EXCL | O_WRONLY, 0600), EEXIST);
+    memset(l, 'a', sizeof l - 1);
+    l[sizeof l - 1] = 0;
+    FAILS(open(l, O_RDONLY), ENAMETOOLONG);
+    mkpath(q, "wo_loop");
+    unlink(q);
+    CHECK(symlink(q, q) == 0);
+    FAILS(open(q, O_RDONLY), ELOOP);
+    mkpath(q, "wo_ln");
+    unlink(q);
+    CHECK(symlink(p, q) == 0);
+    FAILS(open(q, O_RDONLY | O_NOFOLLOW), ELOOP);
+    FAILS(openat(12345, "x", O_RDONLY), EBADF);
+    FAILS(openat(fd, "x", O_RDONLY), ENOTDIR);
+    CHECK(openat(fd, p, O_RDONLY) >= 0);  // absolute path ignores dirfd
+    FAILS(open(p, O_RDONLY | O_DIRECTORY), ENOTDIR);
+    FAILS(open(tmpdir, O_RDWR), EISDIR);
+    close(fd);
+    return 0;
+}
+static int t_worker_stat_errno(void) {
+    char p[128], q[160], l[300];
+    struct stat st;
+    struct statx sx;
+    mkpath(p, "ws_f");
+    int fd = open(p, O_CREAT | O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    snprintf(q, sizeof q, "%s/below", p);
+    FAILS(stat(q, &st), ENOTDIR);
+    memset(l, 'b', sizeof l - 1);
+    l[sizeof l - 1] = 0;
+    FAILS(stat(l, &st), ENAMETOOLONG);
+    FAILS(fstatat(AT_FDCWD, p, &st, 0x4000000), EINVAL);
+    FAILS(fstatat(12345, "x", &st, 0), EBADF);
+    FAILS(statx(AT_FDCWD, p, 0x80000000, STATX_BASIC_STATS, &sx), EINVAL);
+    FAILS(statx(AT_FDCWD, p, AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC, STATX_BASIC_STATS, &sx), EINVAL);
+    FAILS(statx(fd, "", 0, STATX_BASIC_STATS, &sx), ENOENT);
+    CHECK(statx(fd, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx) == 0 && S_ISREG(sx.stx_mode));
+    FAILS(statx(AT_FDCWD, p, 0, STATX_BASIC_STATS, (struct statx *)8), EFAULT);
+    FAILS(statx(AT_FDCWD, (char *)8, 0, STATX_BASIC_STATS, &sx), EFAULT);
+    close(fd);
+    return 0;
+}
+// Exec semantics probe (re-executed image): caught handlers reset to SIG_DFL,
+// ignored signals stay ignored, the blocked mask is inherited, and the pid
+// is the thread group's (argv[2]) even when a non-leader thread exec'd.
+static int exec_sig_probe(const char *pid) {
+    struct sigaction sa;
+    sigset_t m;
+    if (sigaction(SIGUSR1, NULL, &sa) || sa.sa_handler != SIG_DFL) return 1;
+    if (sigaction(SIGUSR2, NULL, &sa) || sa.sa_handler != SIG_IGN) return 2;
+    if (sigprocmask(SIG_SETMASK, NULL, &m) || !sigismember(&m, SIGHUP)) return 3;
+    if (getpid() != atoi(pid) || syscall(SYS_gettid) != getpid()) return 4;
+    return 77;
+}
+static void *exec_from_thread(void *pid) {
+    char *argv[] = {"/proc/self/exe", "--exec-sig-probe", pid, NULL};
+    execve("/proc/self/exe", argv, NULL);
+    _exit(127);
+}
+static int t_worker_exec_semantics(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        char pid[16];
+        snprintf(pid, sizeof pid, "%d", getpid());
+        signal(SIGUSR1, h_usr);
+        signal(SIGUSR2, SIG_IGN);
+        sigset_t m;
+        sigemptyset(&m);
+        sigaddset(&m, SIGHUP);
+        sigprocmask(SIG_BLOCK, &m, NULL);
+        pthread_t t;
+        if (pthread_create(&t, NULL, exec_from_thread, pid)) _exit(126);
+        for (;;) pause();  // exec from the sibling must kill this thread
+    }
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 77);
+    char *argv[] = {"x", NULL};
+    FAILS(syscall(SYS_execve, "/proc/self/exe", 8L, 0L), EFAULT);
+    FAILS(syscall(SYS_execve, 8L, argv, 0L), EFAULT);
+    char p[128], q[160];
+    mkpath(p, "we_f");
+    close(open(p, O_CREAT | O_WRONLY, 0755));
+    snprintf(q, sizeof q, "%s/x", p);
+    FAILS(execve(q, argv, NULL), ENOTDIR);
+    return 0;
+}
+static int t_worker_clone_errno(void) {
+    static char stack[65536] __attribute__((aligned(16)));
+    int seen = 0;
+    FAILS(clone(clone_fn, stack + sizeof stack, CLONE_VM | CLONE_THREAD, &seen), EINVAL);  // THREAD needs SIGHAND
+    FAILS(clone(clone_fn, stack + sizeof stack, CLONE_FS | CLONE_NEWNS | SIGCHLD, &seen), EINVAL);
+    FAILS(clone(clone_fn, stack + sizeof stack, CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_NEWUSER, &seen), EINVAL);
+    return 0;
+}
+static int t_worker_futex_errno(void) {
+    int f = 1, g = 0;
+    FAILS(futex((int *)((char *)&f + 1), FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0), EINVAL);
+    FAILS(futex(&f, FUTEX_CMP_REQUEUE_PRIVATE, 1, (void *)1, &g, 2), EAGAIN);  // *uaddr != val3
+    CHECK(futex(&f, FUTEX_CMP_REQUEUE_PRIVATE, 1, (void *)1, &g, 1) == 0);
+    struct timespec t = {0, 1000000};
+    FAILS(futex(&f, FUTEX_WAIT_BITSET_PRIVATE, 1, &t, NULL, 0), EINVAL);  // empty bitset
+    FAILS(futex(&f, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, 0), EINVAL);
+    return 0;
+}
+static volatile long sig_tid;
+static void h_tid(int s) { (void)s; sig_tid = syscall(SYS_gettid); }
+static volatile int target_ready, target_done;
+static void *sig_target(void *a) {
+    (void)a;
+    __atomic_store_n(&target_ready, (int)syscall(SYS_gettid), __ATOMIC_SEQ_CST);
+    while (!sig_tid) usleep(1000);
+    target_done = 1;
+    return NULL;
+}
+static int t_worker_signal_errno(void) {
+    sigset_t m;
+    sigemptyset(&m);
+    FAILS(sigprocmask(99, &m, NULL), EINVAL);
+    FAILS(syscall(SYS_tgkill, getpid(), 999999, 0), ESRCH);
+    FAILS(syscall(SYS_tgkill, -1, getpid(), SIGUSR1), EINVAL);
+    FAILS(syscall(SYS_tgkill, getpid(), getpid(), 65), EINVAL);
+    FAILS(syscall(SYS_tkill, 0, SIGUSR1), EINVAL);
+    pid_t c = fork();
+    if (c == 0) { for (;;) pause(); }
+    siginfo_t si = {.si_code = SI_USER};
+    FAILS(syscall(SYS_rt_sigqueueinfo, c, SIGUSR1, &si), EPERM);  // may not forge SI_USER for another process
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    // tgkill targets exactly that thread.
+    signal(SIGUSR1, h_tid);
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, sig_target, NULL) == 0);
+    while (!__atomic_load_n(&target_ready, __ATOMIC_SEQ_CST)) usleep(1000);
+    long tid = target_ready;
+    CHECK(syscall(SYS_tgkill, getpid(), tid, SIGUSR1) == 0);
+    pthread_join(t, NULL);
+    CHECK(target_done && sig_tid == tid);
+    return 0;
+}
 static const struct tcase cases[] = {
     {"open01", t_open01},
     {"open02", t_open02},
@@ -2218,6 +2367,12 @@ static const struct tcase cases[] = {
     {"meminfo", t_meminfo},
     {"mountinfo", t_mountinfo},
     {"proc_tunables", t_proc_tunables},
+    {"worker_open_errno", t_worker_open_errno},
+    {"worker_stat_errno", t_worker_stat_errno},
+    {"worker_exec_semantics", t_worker_exec_semantics},
+    {"worker_clone_errno", t_worker_clone_errno},
+    {"worker_futex_errno", t_worker_futex_errno},
+    {"worker_signal_errno", t_worker_signal_errno},
 };
 
 static char xfail[16384];
@@ -2239,6 +2394,7 @@ int main(int argc, char **argv) {
         int fd = open(argv[2], O_RDONLY);
         return fd >= 0 && pread(fd, b, 7, 200) == 7 && write(1, b, 7) == 7 ? 0 : 1;
     }
+    if (argc == 3 && !strcmp(argv[1], "--exec-sig-probe")) return exec_sig_probe(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "--exec-probe"))
         return argc == 3 && !strcmp(argv[2], "a b") && getenv("LTPX") && !strcmp(getenv("LTPX"), "1") ? 77 : 1;
     for (int a = 2; a < argc; ++a) {

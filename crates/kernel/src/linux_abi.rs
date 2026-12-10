@@ -2567,6 +2567,9 @@ impl ProcessContext {
                 self.sys_linkat(args.a1 as i64, args.a2, args.a3 as i64, args.a4, args.a5)
             }
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
+            SYS_FUTEX if matches!(args.a2 & 0x7f, 3 | 4) => {
+                self.sys_futex_requeue(args.a1, args.a2, args.a3, args.a4, args.a6)
+            }
             SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
             SYS_SCHED_GETAFFINITY => self.sys_sched_getaffinity(args.a3),
             SYS_GETDENTS64 => self.sys_getdents64(args.a1 as usize, args.a2, args.a3 as usize),
@@ -4365,6 +4368,28 @@ impl ProcessContext {
         -ENOSYS
     }
 
+    /// FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4). CMP_REQUEUE fails EAGAIN
+    /// unless `*uaddr == val3`. Waiters are woken instead of moved to
+    /// `uaddr2`: futex waiters must tolerate spurious wakeups, so waking up
+    /// to `val + nr_requeue` is a valid (if eager) requeue, and the return
+    /// value (woken + requeued) counts them all.
+    fn sys_futex_requeue(&mut self, uaddr: u64, op: u64, val: u64, nr: u64, val3: u64) -> i64 {
+        if (val as i32) < 0 || (nr as i32) < 0 {
+            return -EINVAL;
+        }
+        if op & 0x7f == 4 {
+            let mut cur = [0u8; 4];
+            if let Err(e) = self.copy_in(uaddr, &mut cur) {
+                return e;
+            }
+            if u32::from_le_bytes(cur) != val3 as u32 {
+                return -EAGAIN;
+            }
+        }
+        let wake = (val as u32 as u64).saturating_add(nr as u32 as u64);
+        self.sys_futex(uaddr, (op & !0x7f) | 1, wake)
+    }
+
     fn sys_futex(&mut self, uaddr: u64, op: u64, val: u64) -> i64 {
         const FUTEX_WAIT: u64 = 0;
         const FUTEX_WAKE: u64 = 1;
@@ -5261,6 +5286,10 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
+        // Linux: an empty path names `dirfd` only with AT_EMPTY_PATH.
+        if path.is_empty() && flags & 0x1000 == 0 {
+            return -ENOENT;
+        }
         if flags & AT_SYMLINK_NOFOLLOW != 0 && !path.is_empty() && self.vfs.has_links() {
             if let Ok(p) = self.at_path(dirfd, path.clone()) {
                 if let Some(len) = self.lstat_link(&p) {
@@ -7262,6 +7291,8 @@ mod proc_path_display;
 mod layout_tests;
 #[cfg(test)]
 mod errno_tests;
+#[cfg(test)]
+mod early_errno_tests;
 mod procself;
 mod shm_anon;
 pub(crate) mod shm_file;
@@ -8113,7 +8144,8 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
 }
 
 /// Linux `copy_process` flag checks (EINVAL): CLONE_NEWNS/CLONE_NEWUSER with
-/// CLONE_FS, CLONE_THREAD without CLONE_SIGHAND, CLONE_SIGHAND without CLONE_VM.
+/// CLONE_FS, CLONE_THREAD without CLONE_SIGHAND, CLONE_NEWUSER with
+/// CLONE_THREAD, CLONE_SIGHAND without CLONE_VM.
 fn clone_flags_valid(flags: u64) -> Result<(), i64> {
     const CLONE_VM: u64 = 0x100;
     const CLONE_FS: u64 = 0x200;
@@ -8124,8 +8156,26 @@ fn clone_flags_valid(flags: u64) -> Result<(), i64> {
     let bad = (flags & (CLONE_NEWNS | CLONE_FS) == CLONE_NEWNS | CLONE_FS)
         || (flags & (CLONE_NEWUSER | CLONE_FS) == CLONE_NEWUSER | CLONE_FS)
         || (flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0)
+        || (flags & (CLONE_NEWUSER | CLONE_THREAD) == CLONE_NEWUSER | CLONE_THREAD)
         || (flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0);
     if bad { Err(-EINVAL) } else { Ok(()) }
+}
+
+/// Linux argument checks taken before any routing, so every path (self,
+/// sibling thread, other process) answers the same errno:
+/// - `tgkill`: tgid or tid <= 0, or sig > 64: EINVAL; `tkill`: tid <= 0.
+/// - `futex` WAIT/WAKE_BITSET with an empty bitset (val3 == 0): EINVAL.
+/// - `futex` REQUEUE/CMP_REQUEUE with a misaligned second word: EINVAL.
+fn early_errno(args: &SyscallArgs) -> Option<i64> {
+    match args.nr {
+        SYS_TGKILL if args.a1 as i32 <= 0 || args.a2 as i32 <= 0 || args.a3 > 64 => Some(-EINVAL),
+        SYS_TKILL if args.a1 as i32 <= 0 || args.a2 > 64 => Some(-EINVAL),
+        SYS_FUTEX if matches!(args.a2 & 0x7f, 9 | 10) && args.a6 as u32 == 0 => Some(-EINVAL),
+        SYS_FUTEX if matches!(args.a2 & 0x7f, 3 | 4) && (args.a1 | args.a5) & 3 != 0 => {
+            Some(-EINVAL)
+        }
+        _ => None,
+    }
 }
 
 fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
@@ -8140,6 +8190,9 @@ fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
         || (args.nr == SYS_FUTEX && args.a2 & 0x7f != 0 && args.a2 & 0x7f != 9)
     {
         tasks::PROGRESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(e) = early_errno(&args) {
+        return SyscallAction::Return(e);
     }
     if args.nr == SYS_CLONE {
         if let Err(e) = clone_flags_valid(args.a1) {
