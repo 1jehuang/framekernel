@@ -19,6 +19,10 @@
 #   kernel_lease     kernel/src/lease_handshake.rs THREAD-SMP reclaim
 #                    WANT/SLOT/HELD: no CPU on a root once it is freed, no
 #                    lost image, no deadlock (4 mutants caught)
+#   loom_orderings   weak-memory check of the production GenCells and lease
+#                    handshake orderings (Relaxed model side, so only the
+#                    production edges order anything); 7 ordering mutants in
+#                    scripts/loom-ordering-mutants.sh (scratch copies)
 #   shuttle_cow_timeout CoW break after an unacknowledged shootdown
 #                    (tlb::stale_possible re-flush); mutation loses writes
 #
@@ -36,4 +40,5 @@ if command -v justrust >/dev/null 2>&1; then
 else
   cargo test -p modelcheck --release -- --test-threads=1
 fi
+scripts/loom-ordering-mutants.sh
 echo "OK: modelcheck clean (MODELCHECK_ITERS=$MODELCHECK_ITERS)"

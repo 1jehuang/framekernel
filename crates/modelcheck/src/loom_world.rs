@@ -51,3 +51,8 @@ pub mod spinlock;
 
 #[path = "../../hal/src/tlb_protocol.rs"]
 pub mod tlb_protocol;
+
+/// THREAD-SMP lease handshake under Loom's C11 memory model (the Shuttle
+/// model in `kernel_lease` is sequentially consistent only).
+#[path = "../../kernel/src/lease_handshake.rs"]
+pub mod lease_handshake;
