@@ -26,6 +26,8 @@ Anything not decoded makes the run fail (`none`), so the theorems reject it.
 
 namespace SyscallStub
 
+set_option linter.unusedSimpArgs false
+
 /-- GPRs in x86 encoding order: rax rcx rdx rbx rsp rbp rsi rdi r8..r15. -/
 structure Regs where
   (r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 : BitVec 64)
@@ -55,18 +57,29 @@ structure St where
   cr3 : BitVec 64
   zf : Bool
   df : Bool
+  ifl : Bool          -- RFLAGS.IF
   mem : BitVec 64 → BitVec 64
   wr : List (BitVec 64 × BitVec 64)
 
-def St.read (s : St) (a : BitVec 64) : BitVec 64 :=
-  match s.wr.find? (·.1 = a) with
-  | some (_, v) => v
-  | none => s.mem a
+/-- Newest logged write to `a`, else the initial memory. -/
+def readLog : List (BitVec 64 × BitVec 64) → (BitVec 64 → BitVec 64) → BitVec 64 → BitVec 64
+  | [], m, a => m a
+  | (b, v) :: r, m, a => if b = a then v else readLog r m a
+
+theorem readLog_hit {b a v : BitVec 64} {r m} (h : b = a) : readLog ((b, v) :: r) m a = v := by
+  simp [readLog, h]
+theorem readLog_miss {b a v : BitVec 64} {r m} (h : b ≠ a) :
+    readLog ((b, v) :: r) m a = readLog r m a := by
+  simp [readLog, h]
+
+def St.read (s : St) (a : BitVec 64) : BitVec 64 := readLog s.wr s.mem a
 
 inductive I where
   | swapgs | storeGs (off : Nat) (src : Nat) | loadGs (dst : Nat) (off : Nat)
-  | testRsp | jz (rel : Nat) | cr3Rsp | push (r : Nat) | pop (r : Nat)
+  | test (r : Nat) | jz (rel : Nat) | cr3 (r : Nat) | push (r : Nat) | pop (r : Nat)
   | mov (dst src : Nat) | andRsp16 | cld | call | addRsp8 | sysret
+  | cli | lea (dst base disp : Nat) | load (dst base disp : Nat) | movImm32 (dst imm : Nat)
+  | repMovsq | iret
   deriving DecidableEq, Repr
 
 def disp32 (a b c d : Nat) : Nat := a + 256 * b + 65536 * c + 16777216 * d
@@ -79,9 +92,19 @@ def decode1 : List Nat → Option (I × Nat)
       some (.storeGs (disp32 a b c d) 4, 9)
   | 0x65 :: 0x48 :: 0x8B :: 0x24 :: 0x25 :: a :: b :: c :: d :: _ =>
       some (.loadGs 4 (disp32 a b c d), 9)
-  | 0x48 :: 0x85 :: 0xE4 :: _ => some (.testRsp, 3)
+  | 0x48 :: 0x85 :: m :: _ =>
+      if m / 64 = 3 ∧ m % 8 = m / 8 % 8 then some (.test (m % 8), 3) else none
   | 0x74 :: r :: _ => if r < 128 then some (.jz r, 2) else none
-  | 0x0F :: 0x22 :: 0xDC :: _ => some (.cr3Rsp, 3)
+  | 0x0F :: 0x22 :: m :: _ =>
+      if m / 64 = 3 ∧ m / 8 % 8 = 3 then some (.cr3 (m % 8), 3) else none
+  | 0x48 :: 0x8D :: m :: d :: _ =>
+      if m / 64 = 1 ∧ m % 8 ≠ 4 ∧ d < 128 then some (.lea (m / 8 % 8) (m % 8) d, 4) else none
+  | 0x48 :: 0x8B :: m :: d :: _ =>
+      if m / 64 = 1 ∧ m % 8 ≠ 4 ∧ d < 128 then some (.load (m / 8 % 8) (m % 8) d, 4) else none
+  | 0x48 :: 0xCF :: _ => some (.iret, 2)
+  | 0xF3 :: 0x48 :: 0xA5 :: _ => some (.repMovsq, 3)
+  | 0xB9 :: a :: b :: c :: d :: _ => some (.movImm32 1 (disp32 a b c d), 5)
+  | 0xFA :: _ => some (.cli, 1)
   | 0x48 :: 0x89 :: m :: _ =>
       if m / 64 = 3 then some (.mov (m % 8) (m / 8 % 8), 3) else none
   | 0x48 :: 0x83 :: 0xE4 :: 0xF0 :: _ => some (.andRsp16, 4)
@@ -98,11 +121,81 @@ def decode1 : List Nat → Option (I × Nat)
       else none
   | [] => none
 
-inductive Stop where | call | sysret
+inductive Stop where | call | sysret | iret | bad
   deriving DecidableEq
 
 def rsp (s : St) := s.regs.get 4
 def setRsp (s : St) (v : BitVec 64) : St := { s with regs := s.regs.set 4 v }
+
+/-- `rep movsq` with DF = 0: copy RCX words from [RSI] to [RDI], one word at
+a time through the write log (so overlapping spans are modelled faithfully). -/
+@[irreducible] def movsq : Nat → St → St
+  | 0, s => { s with regs := s.regs.set 1 0 }
+  | n + 1, s =>
+    let src := s.regs.get 6
+    let dst := s.regs.get 7
+    movsq n { s with wr := (dst, s.read src) :: s.wr,
+                     regs := (s.regs.set 6 (src + 8)).set 7 (dst + 8) }
+
+/-- Bulk copy log (newest first) of `n` words from `S` to `D`, reading `rd`. -/
+def bulkLog : Nat → BitVec 64 → BitVec 64 → (BitVec 64 → BitVec 64) → List (BitVec 64 × BitVec 64)
+  | 0, _, _, _ => []
+  | n + 1, S, D, rd => bulkLog n (S + 8) (D + 8) rd ++ [(D, rd S)]
+
+/-- Non-wrapping, non-overlapping `n`-word source and destination spans. -/
+def Disj (S D : BitVec 64) (n : Nat) : Prop :=
+  S.toNat + 8 * n < 2 ^ 64 ∧ D.toNat + 8 * n < 2 ^ 64 ∧
+  (S.toNat + 8 * n ≤ D.toNat ∨ D.toNat + 8 * n ≤ S.toNat)
+
+theorem bulkLog_congr : ∀ (n : Nat) (S D : BitVec 64) (r1 r2 : BitVec 64 → BitVec 64),
+    (∀ k < n, r1 (S + BitVec.ofNat 64 (8 * k)) = r2 (S + BitVec.ofNat 64 (8 * k))) →
+    bulkLog n S D r1 = bulkLog n S D r2
+  | 0, _, _, _, _, _ => rfl
+  | n + 1, S, D, r1, r2, h => by
+    simp only [bulkLog]
+    have h0 := h 0 (by omega)
+    simp only [Nat.mul_zero, BitVec.add_zero] at h0
+    rw [bulkLog_congr n (S + 8) (D + 8) r1 r2 ?_, h0]
+    intro k hk
+    have := h (k + 1) (by omega)
+    have e : S + 8 + BitVec.ofNat 64 (8 * k) = S + BitVec.ofNat 64 (8 * (k + 1)) := by
+      rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp; omega
+    rw [e]; exact this
+
+/-- `rep movsq` over disjoint spans is the bulk copy from the pre-state. -/
+def bulk (n : Nat) (s : St) : St :=
+  { s with wr := bulkLog n (s.regs.get 6) (s.regs.get 7) s.read ++ s.wr,
+           regs := ((s.regs.set 6 (s.regs.get 6 + BitVec.ofNat 64 (8 * n))).set 7
+                     (s.regs.get 7 + BitVec.ofNat 64 (8 * n))).set 1 0 }
+
+theorem movsq_bulk : ∀ (n : Nat) (s : St), Disj (s.regs.get 6) (s.regs.get 7) n → movsq n s = bulk n s
+  | 0, ⟨⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩, _, _, _, _, _, _, _, _⟩, _ => by
+    simp [movsq, bulk, bulkLog, Regs.get, Regs.set]
+  | n + 1, s, hd => by
+    obtain ⟨⟨r0, r1, r2, r3, r4, r5, S, D, r8, r9, r10, r11, r12, r13, r14, r15⟩,
+      gs, kgs, cr3, zf, df, ifl, mem, wr⟩ := s
+    simp only [Regs.get] at hd
+    obtain ⟨hs, hdn, hor⟩ := hd
+    have hS8 : (S + 8).toNat = S.toNat + 8 := by simp [BitVec.toNat_add]; omega
+    have hD8 : (D + 8).toNat = D.toNat + 8 := by simp [BitVec.toNat_add]; omega
+    rw [movsq]
+    simp only [Regs.get, Regs.set]
+    rw [movsq_bulk n _ (by simp only [Regs.get, Regs.set, Disj]; omega)]
+    simp only [bulk, bulkLog, Regs.get, Regs.set, St.mk.injEq, Regs.mk.injEq, List.append_assoc,
+      List.singleton_append, true_and, and_true]
+    refine ⟨⟨?_, ?_⟩, ?_⟩
+    · rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp; omega
+    · rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp; omega
+    · congr 1
+      apply bulkLog_congr
+      intro k hk
+      simp only [St.read, readLog]
+      split
+      · rename_i heq
+        have := congrArg BitVec.toNat heq
+        simp [BitVec.toNat_add] at this
+        omega
+      · rfl
 
 /-- Execute one decoded instruction: `.inl` = continue at relative offset,
 `.inr` = stopped. Unknown semantics never arise (decoder is total over `I`). -/
@@ -110,9 +203,9 @@ def exec (s : St) : I → St ⊕ Stop
   | .swapgs => .inl { s with gs := s.kgs, kgs := s.gs }
   | .storeGs off src => .inl { s with wr := (s.gs + BitVec.ofNat 64 off, s.regs.get src) :: s.wr }
   | .loadGs dst off => .inl { s with regs := s.regs.set dst (s.read (s.gs + BitVec.ofNat 64 off)) }
-  | .testRsp => .inl { s with zf := decide (rsp s = 0) }
+  | .test r => .inl { s with zf := decide (s.regs.get r = 0) }
   | .jz _ => .inl s
-  | .cr3Rsp => .inl { s with cr3 := rsp s }
+  | .cr3 r => .inl { s with cr3 := s.regs.get r }
   | .push r => .inl { setRsp s (rsp s - 8) with wr := (rsp s - 8, s.regs.get r) :: s.wr }
   | .pop r => .inl { s with regs := (s.regs.set 4 (rsp s + 8)).set r (s.read (rsp s)) }
   | .mov d r => .inl { s with regs := s.regs.set d (s.regs.get r) }
@@ -121,22 +214,12 @@ def exec (s : St) : I → St ⊕ Stop
   | .cld => .inl { s with df := false }
   | .call => .inr .call
   | .sysret => .inr .sysret
-
-/-- Run from byte offset `pc` with `fuel` steps; the run must stop exactly at a
-`call`/`sysretq` inside the given bytes. -/
-def run : Nat → List Nat → Nat → St → Option (Stop × St)
-  | 0, _, _, _ => none
-  | fuel + 1, code, pc, s =>
-    match decode1 (code.drop pc) with
-    | none => none
-    | some (i, len) =>
-      match exec s i with
-      | .inr k => if pc + len = code.length then some (k, s) else none
-      | .inl s' =>
-        let next := match i with
-          | .jz rel => if s.zf then pc + len + rel else pc + len
-          | _ => pc + len
-        run fuel code next s'
+  | .iret => .inr .iret
+  | .cli => .inl { s with ifl := false }
+  | .lea d b disp => .inl { s with regs := s.regs.set d (s.regs.get b + BitVec.ofNat 64 disp) }
+  | .load d b disp => .inl { s with regs := s.regs.set d (s.read (s.regs.get b + BitVec.ofNat 64 disp)) }
+  | .movImm32 d imm => .inl { s with regs := s.regs.set d (BitVec.ofNat 64 imm) }
+  | .repMovsq => if s.df then .inr .bad else .inl (movsq (s.regs.get 1).toNat s)
 
 /-- Linear sweep: every byte must decode; returns (offset, insn, length). -/
 def decodeAll : Nat → List Nat → Nat → Option (List (Nat × I × Nat))
@@ -154,7 +237,7 @@ def runP : Nat → List (Nat × I × Nat) → St → Option (Stop × St)
   | _, [], _ => none
   | fuel + 1, (pc, i, len) :: rest, s =>
     match exec s i with
-    | .inr k => if rest = [] then some (k, s) else none
+    | .inr k => if rest = [] ∧ k ≠ .bad then some (k, s) else none
     | .inl s' =>
       match i with
       | .jz rel =>
@@ -186,13 +269,13 @@ CR3 = `gs:[48]` unless 0, RBP = RDI = f, RSP = f rounded down to 16, DF = 0.
 All other registers keep their user values. -/
 def entryContract (code fields : List Nat) : Prop :=
   ∃ prog, decodeAll 200 code 0 = some prog ∧
-  ∀ (g : Regs) (ugs kgs cr3 : BitVec 64) (zf df : Bool) (mem : BitVec 64 → BitVec 64),
+  ∀ (g : Regs) (ugs kgs cr3 : BitVec 64) (zf df ifl : Bool) (mem : BitVec 64 → BitVec 64),
     let f := mem kgs - 120
     let kcr3 := mem (kgs + 48)
-    runP 200 prog ⟨g, ugs, kgs, cr3, zf, df, mem, []⟩ =
+    runP 200 prog ⟨g, ugs, kgs, cr3, zf, df, ifl, mem, []⟩ =
       some (.call,
         ⟨((g.set 4 (f &&& 0xFFFFFFFFFFFFFFF0#64)).set 5 f).set 7 f,
-         kgs, ugs, (if kcr3 = 0 then cr3 else kcr3), decide (kcr3 = 0), false, mem,
+         kgs, ugs, (if kcr3 = 0 then cr3 else kcr3), decide (kcr3 = 0), false, ifl, mem,
          frameLog f fields g ++ [(kgs + 8, g.r4)]⟩)
 
 /-- Return-path contract over the linked bytes `code` (after the call ..
@@ -203,16 +286,39 @@ but RSP from its named slot, RSP = `gs:[8]`, CR3 = `gs:[56]` unless 0, the
 GS pair swapped back, DF untouched, and no memory write. -/
 def exitContract (code fields : List Nat) : Prop :=
   ∃ prog, decodeAll 200 code 0 = some prog ∧
-  ∀ (g : Regs) (kgs ugs cr3 : BitVec 64) (zf df : Bool) (mem : BitVec 64 → BitVec 64),
+  ∀ (g : Regs) (kgs ugs cr3 : BitVec 64) (zf df ifl : Bool) (mem : BitVec 64 → BitVec 64),
     let f := g.r5
     let ucr3 := mem (kgs + 56)
-    runP 200 prog ⟨g, kgs, ugs, cr3, zf, df, mem, []⟩ =
+    runP 200 prog ⟨g, kgs, ugs, cr3, zf, df, ifl, mem, []⟩ =
       some (.sysret,
         ⟨Regs.ofFn (fun r =>
             if r = 0 then g.r0 else if r = 4 then mem (kgs + 8)
             else match slotOf fields r with
               | some k => mem (f + BitVec.ofNat 64 (8 * k))
               | none => g.get r),
-         ugs, kgs, (if ucr3 = 0 then cr3 else ucr3), decide (ucr3 = 0), df, mem, []⟩)
+         ugs, kgs, (if ucr3 = 0 then cr3 else ucr3), decide (ucr3 = 0), df, ifl, mem, []⟩)
+
+/-- `iret_resume(img, e)` contract over its linked bytes. RDI = `img` (a
+`PreemptFrame`: 15 GPR words in `fields` order, then the 5-word iret frame),
+RSI = `e` (`EntryCpu`). Premises: neither span wraps and `img` does not overlap
+`e.exit` (`e + 64 .. e + 224`). The stub ends in `iretq` with IF = 0, GS
+untouched, CR3 = `e.ucr3` (`[e+56]`) unless 0, every GPR but RSP equal to its
+`img` slot, RSP at the copied iret frame in `e.exit` whose 5 words equal
+`img`'s, and every memory write inside `e.exit`. -/
+def iretContract (code fields : List Nat) : Prop :=
+  ∃ prog, decodeAll 200 code 0 = some prog ∧
+  ∀ (g : Regs) (gs kgs cr3 : BitVec 64) (zf df ifl : Bool) (mem : BitVec 64 → BitVec 64),
+    let img := g.r7
+    let e := g.r6
+    img.toNat + 160 < 2 ^ 64 → e.toNat + 224 < 2 ^ 64 →
+    (img.toNat + 160 ≤ e.toNat + 64 ∨ e.toNat + 224 ≤ img.toNat) →
+    ∃ s, runP 200 prog ⟨g, gs, kgs, cr3, zf, df, ifl, mem, []⟩ = some (.iret, s) ∧
+      s.ifl = false ∧ s.gs = gs ∧ s.kgs = kgs ∧
+      s.cr3 = (if mem (e + 56) = 0 then cr3 else mem (e + 56)) ∧
+      rsp s = e + 184 ∧
+      (∀ k ∈ fields.zipIdx, s.regs.get k.1 = mem (img + BitVec.ofNat 64 (8 * k.2))) ∧
+      (∀ k ∈ [0, 1, 2, 3, 4], s.read (e + 184 + BitVec.ofNat 64 (8 * k)) =
+          mem (img + 120 + BitVec.ofNat 64 (8 * k))) ∧
+      (∀ w ∈ s.wr, (w.1 - (e + 64)).toNat < 160)
 
 end SyscallStub
