@@ -6169,9 +6169,11 @@ impl ProcessContext {
 
     // Stable open-description order for regular-file transfers in either
     // direction. A duplicated description contributes exactly one lock.
-    fn transfer_cursors(&self, input: Option<usize>, output: Option<usize>)
-        -> (Option<FileOff>, Option<FileOff>)
-    {
+    fn transfer_cursors(
+        &self,
+        input: Option<usize>,
+        output: Option<usize>,
+    ) -> (Option<FileOff>, Option<FileOff>) {
         let cursor = |fd| match self.fd_entry(fd) {
             Some(FdEntry::File { offset, .. }) => Some(offset.clone()),
             _ => None,
@@ -6245,7 +6247,8 @@ impl ProcessContext {
             return -EBADF;
         }
         let (first, second) = self.transfer_cursors(
-            in_off.is_none().then_some(in_fd), out_off.is_none().then_some(out_fd),
+            in_off.is_none().then_some(in_fd),
+            out_off.is_none().then_some(out_fd),
         );
         let _first = first.as_ref().map(|c| c.0.write_lock.lock());
         let _second = second.as_ref().map(|c| c.0.write_lock.lock());
@@ -7251,8 +7254,6 @@ mod pipe_transfer;
 mod pipe_wake;
 pub(crate) mod prctl;
 mod proc_path_display;
-#[cfg(test)]
-mod layout_tests;
 #[cfg(test)]
 mod layout_tests;
 mod procself;
