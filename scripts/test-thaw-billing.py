@@ -1,4 +1,7 @@
 import runpy
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -13,6 +16,17 @@ THAW-BILL-PASS
 
 
 class Ledger(unittest.TestCase):
+    def test_cli_requires_exactly_one_readable_receipt(self):
+        cmd = [sys.executable, Path(__file__).with_name('check-thaw-billing.py')]
+        with tempfile.TemporaryDirectory() as tmp:
+            good, missing = Path(tmp) / 'receipt', Path(tmp) / 'missing'
+            good.write_bytes(LOG)
+            for paths, code in [([], 2), ([missing], 1), ([good, missing], 2), ([good], 0)]:
+                result = subprocess.run(cmd + paths, capture_output=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertNotIn(b'Traceback', result.stderr)
+                self.assertEqual(result.stdout, b'')
+
     def test_guest_long_encoding(self):
         for elapsed, expected in [(b'9223372036854775807', True),
                                   (b'9223372036854775808', False),
