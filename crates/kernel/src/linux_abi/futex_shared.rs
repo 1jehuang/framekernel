@@ -93,6 +93,18 @@ impl Table {
         self.0.retain(|w| !(w.pid == pid && w.tid == tid));
     }
 
+    /// A caught signal ends a single-threaded wait. If a remote FUTEX_WAKE
+    /// already chose (and counted) this waiter, the wait must return 0 and
+    /// leave the signal to be delivered on return (Linux `futex_wait`:
+    /// `unqueue_me` failing means we were woken, so no -ERESTARTSYS), else
+    /// that wake is lost. True = woken; the entry is forgotten either way.
+    pub(super) fn cancel_for_signal(&mut self, pid: i64, tid: u64) -> bool {
+        match self.0.iter().position(|w| w.pid == pid && w.tid == tid) {
+            Some(i) => self.0.remove(i).woken,
+            None => false,
+        }
+    }
+
     /// The re-check after arming saw the word changed. A wake that already
     /// chose this waiter was counted by FUTEX_WAKE, so the wait must report
     /// it (return 0, Linux `futex_wait_setup`/`unqueue_me` semantics) rather
@@ -299,6 +311,21 @@ mod tests {
         assert_eq!(t.wake(0x5004, usize::MAX, 99, never), 2);
         assert_eq!(t.wake(0x5004, usize::MAX, 99, never), 0);
         assert_eq!(t.wake(0x6000, 0, 99, never), 0);
+    }
+
+    #[test]
+    fn signal_after_counted_wake_reports_the_wake_not_eintr() {
+        let mut t = Table::new();
+        t.arm(10, 1, 0x5000);
+        t.arm(11, 1, 0x5000);
+        // Remote FUTEX_WAKE(1) counts waiter 10, then a signal hits it.
+        assert_eq!(t.wake(0x5000, 1, 99, never), 1);
+        assert!(t.cancel_for_signal(10, 1), "counted wake must return 0");
+        assert!(!t.take_woken(10, 1), "consumed exactly once");
+        // An un-woken waiter takes EINTR and steals no later wake.
+        assert!(!t.cancel_for_signal(11, 1));
+        assert!(!t.cancel_for_signal(12, 1), "never armed");
+        assert_eq!(t.wake(0x5000, 9, 99, never), 0);
     }
 
     #[test]

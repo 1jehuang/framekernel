@@ -103,8 +103,10 @@ pub(super) fn alloc_pid() -> Result<i64, i64> {
     SCHED.lock().life.ids.alloc().ok_or(-EAGAIN)
 }
 
-pub(super) fn cancel_shared_wait(pid: i64, tid: u64) {
-    SCHED.lock().life.futexes.cancel(pid, tid);
+/// End a shared futex wait for a caught signal; true if a remote wake had
+/// already counted it (the wait then returns 0, see `cancel_for_signal`).
+pub(super) fn cancel_shared_wait(pid: i64, tid: u64) -> bool {
+    SCHED.lock().life.futexes.cancel_for_signal(pid, tid)
 }
 
 /// Per-process scheduling metadata embedded in `ProcessContext`.

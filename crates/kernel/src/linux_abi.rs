@@ -8385,8 +8385,11 @@ fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
             // A caught signal ends a blocking pipe read or futex wait (or
             // restarts it after the handler under SA_RESTART).
             if (retry_read || args.nr == SYS_FUTEX) && proc.ready_signals() != 0 {
-                if args.nr == SYS_FUTEX {
-                    tasks::cancel_shared_wait(proc.pid, proc.active_tid);
+                if args.nr == SYS_FUTEX && tasks::cancel_shared_wait(proc.pid, proc.active_tid) {
+                    // A remote wake counted us: report it; the signal is
+                    // delivered on return without losing that wake.
+                    proc.task.wait_deadline = None;
+                    return SyscallAction::Return(0);
                 }
                 // A blocking send that already queued bytes returns that count.
                 if let Some(Some(FdEntry::Socket(f))) = proc.fds.get(args.a1 as usize) {
