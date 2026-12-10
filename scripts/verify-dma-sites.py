@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Call-site completeness for the Verus DMA isolation proof (IO-2/IO-3, DMA-1).
+
+`crates/hal/src/dma_isolation.rs` proves `iso` (every frame a device can
+reach is pinned and owned by that device's domain) is preserved by
+`iommu::map_dma` / `iommu::unmap_dma`, given their decision functions
+`unpin_after_failed_map` / `unpin_after_unmap`. That covers production only
+if nothing else pins, unpins, or writes IOMMU translations. Checked here over
+every production file of `crates/hal/src` and `crates/kernel/src`
+(`*_proofs.rs`, `*_tests.rs` and `cfg(test|kani)` modules excluded):
+
+* `dma_unpin(` is called only by `map_dma` and `unmap_dma`, each time in
+  the same condition as its dma_isolation gate, and `unmap_dma` feeds the
+  gate the result of its own `hw::unmap` (not a constant);
+* `dma_pin(` is called only by `map_dma`, before `hw::map`;
+* `hw::map(` / `hw::unmap(` (the only entries into the IOMMU tables for
+  tenant/driver frames) are called only by `map_dma` / `unmap_dma`;
+* `space.map(` / `.clear(` / `.release(` / `.revoke_after(` sit only in
+  `hw::map` / `hw::unmap`, or install firmware-reserved unity/RMRR regions
+  at attach (EXEMPT, never allocator frames);
+* every table row still matches a call (no stale rows).
+
+`--mutants` re-runs the check on in-memory mutations (each must FAIL).
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+IOMMU = "crates/hal/src/iommu.rs"
+MM = "crates/hal/src/mm.rs"
+
+# sink regex -> {(file, fn): reason}
+ALLOWED = {
+    r"\bdma_unpin\(": {
+        (IOMMU, "map_dma"): "gate:unpin_after_failed_map(",
+        (IOMMU, "unmap_dma"): "gate:unpin_after_unmap(",
+        (MM, "dma_unpin"): "wrapper: FrameAllocator::dma_unpin",
+        (MM, "dma_pin_selftest"): "selftest frames are never mapped to a device",
+        (MM, "dma_user_exclusion_selftest"): "selftest frames are never mapped to a device",
+    },
+    r"\bdma_pin\(": {
+        (IOMMU, "map_dma"): "pin before hw::map",
+        (MM, "dma_pin"): "wrapper: FrameAllocator::dma_pin",
+        (MM, "dma_pin_selftest"): "selftest frames are never mapped to a device",
+        (MM, "dma_user_exclusion_selftest"): "selftest frames are never mapped to a device",
+    },
+    r"\bhw::map\(": {(IOMMU, "map_dma"): "after dma_pin"},
+    r"\bhw::unmap\(": {(IOMMU, "unmap_dma"): "result feeds unpin_after_unmap"},
+    r"\bspace\s*\.\s*map\(": {
+        (IOMMU, "map"): "hw::map (reached only from map_dma)",
+        (IOMMU, "amd_attach"): "firmware IVMD unity block, never an allocator frame",
+        (IOMMU, "vtd_build"): "firmware RMRR block, never an allocator frame",
+    },
+    r"\bspace\s*\.\s*(?:clear|release)\(": {(IOMMU, "map"): "failed-map rollback (plan::map_flush_end)"},
+    r"\bspace\s*\.\s*revoke_after\(": {(IOMMU, "unmap"): "hw::unmap (reached only from unmap_dma)"},
+}
+
+
+def fn_spans(src):
+    out = []
+    for m in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^{;]*?>)?\s*\(", src):
+        i = src.find("{", m.end())
+        semi = src.find(";", m.end())
+        if i < 0 or (0 <= semi < i):
+            continue
+        depth, j = 0, i
+        while j < len(src):
+            if src[j] == "{":
+                depth += 1
+            elif src[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        out.append((m.group(1), m.start(), j))
+    return out
+
+
+def test_spans(src):
+    out = []
+    pat = r"#\[cfg\((?:test|kani|any\(test, ?kani\))\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{"
+    for m in re.finditer(pat, src):
+        depth, j = 0, m.end() - 1
+        while j < len(src):
+            if src[j] == "{":
+                depth += 1
+            elif src[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        out.append((m.start(), j))
+    return out
+
+
+def files():
+    for d in ("crates/hal/src", "crates/kernel/src"):
+        for p in sorted((ROOT / d).rglob("*.rs")):
+            n = p.name
+            if n.endswith("_proofs.rs") or n.endswith("_tests.rs") or n == "proofs.rs":
+                continue
+            yield str(p.relative_to(ROOT))
+
+
+def strip_comments(src):
+    return re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), src)
+
+
+def check(srcs):
+    errs, seen = [], set()
+    for f, raw in srcs.items():
+        src = strip_comments(raw)
+        spans, tests = None, None
+        for pat, allowed in ALLOWED.items():
+            for m in re.finditer(pat, src):
+                if spans is None:
+                    spans, tests = fn_spans(src), test_spans(src)
+                pos = m.start()
+                if any(a < pos < b for a, b in tests):
+                    continue
+                line = src.count("\n", 0, pos) + 1
+                # `fn dma_pin(` definitions are not calls.
+                if re.search(r"\bfn\s*$", src[max(0, pos - 8):pos]):
+                    continue
+                encl = [x for x in spans if x[1] <= pos <= x[2]]
+                name = max(encl, key=lambda x: x[1])[0] if encl else None
+                key = (f, name)
+                if key not in allowed:
+                    errs.append(f"{f}:{line}: `{m.group(0)}` in `{name}` bypasses the Verus dma_isolation decisions")
+                    continue
+                seen.add((pat, key))
+                why = allowed[key]
+                if why.startswith("gate:"):
+                    ls = src.rfind("\n", 0, pos)
+                    prev = src.rfind("\n", 0, ls)
+                    window = src[prev:src.find("\n", pos)]
+                    if "dma_isolation::" + why[5:] not in window:
+                        errs.append(f"{f}:{line}: dma_unpin in `{name}` not conditioned on dma_isolation::{why[5:]}")
+    io = strip_comments(srcs[IOMMU])
+    sp = {n: (a, b) for n, a, b in fn_spans(io)}
+    if "map_dma" in sp:
+        body = io[sp["map_dma"][0]:sp["map_dma"][1]]
+        p, h = body.find("dma_pin("), body.find("hw::map(")
+        if p < 0 or h < 0 or p > h:
+            errs.append("map_dma no longer pins before hw::map")
+    if "unmap_dma" in sp:
+        body = io[sp["unmap_dma"][0]:sp["unmap_dma"][1]]
+        if not re.search(r"let invalidated = hw::unmap\(", body) or "unpin_after_unmap(invalidated)" not in body:
+            errs.append("unmap_dma no longer gates the unpin on its own revocation result")
+        if re.search(r"let invalidated = \{[^}]*\btrue\b", body) and "not(all(target_arch" not in body:
+            errs.append("unmap_dma treats revocation as complete unconditionally")
+    for pat, allowed in ALLOWED.items():
+        for key in allowed:
+            if (pat, key) not in seen:
+                errs.append(f"stale row {key} for `{pat}`: no call found")
+    return errs
+
+
+MUTANTS = [
+    ("failed map unpins while the device may still translate",
+     IOMMU, "        if crate::dma_isolation::unpin_after_failed_map(still) {\n            crate::mm::dma_unpin(frame.addr());\n        }",
+     "        crate::mm::dma_unpin(frame.addr());"),
+    ("unmap_dma unpins without the revocation gate",
+     IOMMU, "    crate::dma_isolation::unpin_after_unmap(invalidated) && crate::mm::dma_unpin(frame.addr())",
+     "    let _ = invalidated;\n    crate::mm::dma_unpin(frame.addr())"),
+    ("unmap_dma feeds the gate a constant",
+     IOMMU, "unpin_after_unmap(invalidated)", "unpin_after_unmap(true)"),
+    ("NVMe retire unpins directly, bypassing unmap_dma",
+     "crates/hal/src/nvme.rs", "            && crate::iommu::unmap_dma(dev, &f);",
+     "            && crate::mm::dma_unpin(f.addr());"),
+    ("driver writes the IOMMU tables directly",
+     IOMMU, "    pub(super) fn maps(dev: &PciDevice, frame: u64) -> bool {",
+     "    pub(super) fn sneak(st: &mut State, d: &Domain, f: u64) { let _ = st.space.map(d, f, true); }\n    pub(super) fn maps(dev: &PciDevice, frame: u64) -> bool {"),
+    ("map_dma installs the translation before pinning",
+     IOMMU, "    if !crate::mm::dma_pin(frame) {\n        return Err(\"DMA map of a frame that is not allocated (or pin table full)\");\n    }\n    #[cfg(all(target_arch = \"x86_64\", any(target_os = \"uefi\", target_os = \"none\")))]\n    let r = hw::map(dev, frame.addr(), write);",
+     "    #[cfg(all(target_arch = \"x86_64\", any(target_os = \"uefi\", target_os = \"none\")))]\n    let r = hw::map(dev, frame.addr(), write);\n    if !crate::mm::dma_pin(frame) {\n        return Err(\"DMA map of a frame that is not allocated (or pin table full)\");\n    }"),
+]
+
+
+def ghost_only(src):
+    """Verus-only spec files (`#![cfg(verus_keep_ghost)]`): never compiled."""
+    return re.search(r"^#!\[cfg\(verus_keep_ghost\)\]", src, re.M) is not None
+
+
+def main():
+    srcs = {f: (ROOT / f).read_text() for f in files()}
+    srcs = {f: s for f, s in srcs.items() if not ghost_only(s)}
+    errs = check(srcs)
+    for e in errs:
+        print(f"[dma-sites] FAIL {e}", file=sys.stderr)
+    if errs:
+        return 1
+    print("[dma-sites] every DMA pin/unpin and IOMMU table write routes through the Verus dma_isolation decisions")
+    if "--mutants" in sys.argv:
+        bad = 0
+        for what, f, old, new in MUTANTS:
+            if srcs[f].count(old) != 1:
+                print(f"[dma-sites] FAIL mutant '{what}': pattern not found exactly once in {f}", file=sys.stderr)
+                bad = 1
+                continue
+            m = dict(srcs)
+            m[f] = srcs[f].replace(old, new)
+            if check(m):
+                print(f"[dma-sites] killed mutant: {what}")
+            else:
+                print(f"[dma-sites] FAIL mutant survived: {what}", file=sys.stderr)
+                bad = 1
+        return bad
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

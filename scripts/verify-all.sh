@@ -45,6 +45,7 @@ GATES=(
   "secret-type-mutants|std|scripts/secret-type-mutants.sh|tenancy"
   "verify-pid-reach|light|python3 scripts/verify-pid-reach.py|tenancy"
   "verify-frame-release|light|python3 scripts/verify-frame-release-sites.py --mutants|memory"
+  "verify-dma-sites|light|python3 scripts/verify-dma-sites.py --mutants|isolation"
   "verify-ring3-gate|light|python3 scripts/verify-ring3-gate.py|ring3"
   "verify-ap-trampoline|light|python3 scripts/verify-ap-trampoline.py --mutants|asm-unsafe"
   "verify-clone-resync|light|python3 scripts/verify-clone-resync.py --selftest|snapshot"
