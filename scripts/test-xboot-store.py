@@ -69,6 +69,19 @@ class Publication(unittest.TestCase):
         self.assertEqual(store.read(self.root, 'peer'), b'right')
         self.assertEqual(store.verified(self.root, left), b'left')
 
+    def test_delayed_expected_head_can_publish_after_aba(self):
+        store.publish(self.root, 'peer', b'old')
+        expected = store.current(store.headpath(self.root, 'ws'))
+        middle = store.publish(self.root, 'ws', b'middle', expected)
+        with self.assertRaisesRegex(ValueError, '^workspace head changed$'):
+            store.publish(self.root, 'ws', b'delayed', expected)
+        self.assertEqual(store.publish(self.root, 'ws', b'old', middle), expected)
+
+        # The local precondition compares content digests, not generations.
+        store.publish(self.root, 'ws', b'delayed', expected)
+        self.assertEqual(store.read(self.root, 'ws'), b'delayed')
+        self.assertEqual(store.read(self.root, 'peer'), b'old')
+
     def test_would_block_is_not_snapshot_eof(self):
         objects = self.root / 'objects'
         before = set(objects.iterdir())
