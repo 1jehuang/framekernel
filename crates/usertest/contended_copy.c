@@ -28,9 +28,14 @@ static void send_exact(int fd, const void *p, size_t n) {
 }
 
 static void receive(int fd, void *p, size_t n) {
-    ssize_t count = recv(fd, p, n, MSG_WAITALL);
-    if (count < 0) err(1, "recv");
-    if ((size_t)count != n) errx(1, "peer disconnected");
+    unsigned char *out = p;
+    while (n) {
+        ssize_t count = read(fd, out, n);
+        if (count < 0) err(1, "read gate");
+        if (!count) errx(1, "peer disconnected");
+        out += count;
+        n -= (size_t)count;
+    }
 }
 
 static void transfer(int src, int dst, off_t pos) {
