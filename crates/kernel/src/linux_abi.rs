@@ -7743,19 +7743,6 @@ pub(crate) fn cpu_stat_us() -> (u64, u64) {
 
 /// The tenant cgroup's `cpu.stat`: Ring 3 and non-idle kernel time.
 /// Tasks may run on several CPUs: the per-task charge is the usage;
-/// `echo 1|2|3 > drop_caches`: drop clean cache pages nothing references
-/// (here the shared read-only page cache's dead entries; dirty data and
-/// live mappings are never touched, so it is safe for any tenant).
-pub(crate) const DROP_CACHES_PATH: &str = "/proc/sys/vm/drop_caches";
-
-/// Linux gates `drop_caches` on `CAP_SYS_ADMIN` in the initial user
-/// namespace. Here the swept cache is shared by every tenant (a sweep is a
-/// noisy neighbour and a timing probe of what others cached), so only the
-/// host tree (task namespace 0, initial userns) with `CAP_SYS_ADMIN` may.
-fn may_drop_caches(task_ns: u64, initial_userns: bool, cap_eff: u64) -> bool {
-    const CAP_SYS_ADMIN: u64 = 21;
-    task_ns == 0 && initial_userns && cap_eff & (1 << CAP_SYS_ADMIN) != 0
-}
 /// non-idle kernel time bounds its system share. The raw shares are not
 /// monotone, so they go through the proved monotone step.
 pub(crate) fn render_cpu_stat() -> String {
@@ -7779,6 +7766,19 @@ pub(crate) fn parse_pids_max(src: &[u8]) -> Option<u64> {
 /// Per-tenant ceiling on open kernel objects (`fs.file-max`).
 pub(crate) const FILE_MAX: u64 = 16384;
 pub(crate) const FILE_MAX_PATH: &str = "/proc/sys/fs/file-max";
+/// `echo 1|2|3 > drop_caches`: drop clean cache pages nothing references
+/// (here the shared read-only page cache's dead entries; dirty data and
+/// live mappings are never touched, so it is safe for any tenant).
+pub(crate) const DROP_CACHES_PATH: &str = "/proc/sys/vm/drop_caches";
+
+/// Linux gates `drop_caches` on `CAP_SYS_ADMIN` in the initial user
+/// namespace. Here the swept cache is shared by every tenant (a sweep is a
+/// noisy neighbour and a timing probe of what others cached), so only the
+/// host tree (task namespace 0, initial userns) with `CAP_SYS_ADMIN` may.
+fn may_drop_caches(task_ns: u64, initial_userns: bool, cap_eff: u64) -> bool {
+    const CAP_SYS_ADMIN: u64 = 21;
+    task_ns == 0 && initial_userns && cap_eff & (1 << CAP_SYS_ADMIN) != 0
+}
 /// The tenant's kernel-object ledger: pipes, eventfds, AF_UNIX/AF_INET
 /// sockets hold a [`crate::quota::KObj`] for their lifetime (`ENFILE`).
 /// Tenant fd quota: every occupied slot of every fd table (`ENFILE`).
@@ -10055,21 +10055,6 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
 /// per-byte loop, so `cstr_copy_calls_are_chunked` pins the call count).
 fn read_cstr_chunked(
     ptr: u64,
-    #[test]
-    fn drop_caches_is_host_only() {
-        let admin = 1u64 << 21;
-        assert!(super::may_drop_caches(0, true, admin));
-        assert!(!super::may_drop_caches(3, true, admin), "thawed tenant");
-        assert!(!super::may_drop_caches(0, false, admin), "new userns");
-        assert!(
-            !super::may_drop_caches(0, true, admin ^ u64::MAX),
-            "no CAP_SYS_ADMIN"
-        );
-        // Through the real write path: a tenant gets EPERM, the cache stays.
-        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
-        p.task.ns = 7;
-        assert_eq!(p.write_file_range(DROP_CACHES_PATH, 0, b"3"), Err(-1));
-    }
     mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), i64>,
 ) -> Result<String, i64> {
     const PATH_MAX: usize = 4096;
@@ -10093,6 +10078,21 @@ fn read_cstr_chunked(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drop_caches_is_host_only() {
+        let admin = 1u64 << 21;
+        assert!(super::may_drop_caches(0, true, admin));
+        assert!(!super::may_drop_caches(3, true, admin), "thawed tenant");
+        assert!(!super::may_drop_caches(0, false, admin), "new userns");
+        assert!(
+            !super::may_drop_caches(0, true, admin ^ u64::MAX),
+            "no CAP_SYS_ADMIN"
+        );
+        // Through the real write path: a tenant gets EPERM, the cache stays.
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
+        p.task.ns = 7;
+        assert_eq!(p.write_file_range(DROP_CACHES_PATH, 0, b"3"), Err(-1));
+    }
     #[test]
     fn mkdirat_path_fd_survives_rename_but_not_removal() {
         let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
