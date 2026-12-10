@@ -57,6 +57,10 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/seal_frame.rs|crates/kernel/src/seal_frame.rs|    Some((tag_start - OWNER, tag_start))|    Some((tag_start, tag_start))|open returns the owner field as tenant body"
+  "crates/kernel/verus/seal_frame.rs|crates/kernel/src/seal_frame.rs|    let tag_start = len - TAG;|    let tag_start = len - TAG + 1;|open hands one tag (key-dependent trailer) byte to the tenant"
+  "crates/kernel/verus/seal_frame.rs|crates/kernel/src/seal_frame.rs|        Some(n) if n <= limit => Some(n),|        Some(n) => Some(n),|seal ignores the image size limit"
+  "crates/kernel/verus/seal_frame.rs|crates/kernel/src/seal_frame.rs|    if i < body_len {|    if i <= body_len {|first owner byte labelled tenant body"
   "crates/kernel/verus/elf_check.rs|crates/kernel/src/elf_check.rs|if phentsize < 56|if phentsize < 55|ELF accepts an undersized program header"
   "crates/kernel/verus/elf_check.rs|crates/kernel/src/elf_check.rs|if (p_filesz as u64) > p_memsz {|if false {|ELF accepts a segment larger than its memory extent"
   "crates/kernel/verus/elf_check.rs|crates/kernel/src/elf_check.rs|Some(e) if e <= image_len => {}|Some(_e) => {}|ELF accepts a segment extending past the image"
@@ -97,6 +101,12 @@ MUTANTS=(
   "crates/kernel/verus/tenant_route.rs|crates/kernel/src/tenant_route.rs|Route::External => Err(-13),|Route::External => Ok(true),|ungranted external destination reaches the NIC"
   "crates/kernel/verus/tenant_route.rs|crates/kernel/src/tenant_route.rs|Route::Denied => Err(-13),|Route::Denied => Ok(true),|denied destination admitted by grant-independent path"
   "crates/kernel/verus/tenant_route.rs|crates/kernel/src/tenant_route.rs|Route::Unreachable => Err(-101),|Route::Unreachable => Err(-13),|unreachable reported as EACCES"
+  "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|    } else if owner != tenant {|    } else if false {|snapshot sealed for another tenant opens (tenant binding lost)"
+  "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|        Err(SealError::BadMac)|        Ok(())|forged snapshot tag accepted"
+  "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|    if len < TRAILER {|    if len < TAG {|open splits a trailer the image cannot hold"
+  "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|limit - len < TRAILER {|limit - len < TAG {|seal admits an image past the size limit"
+  "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|    body + le8(t) + hmac(key, le8(t) + body)|    body + le8(t) + hmac(key, body)|seal tag does not cover the owner (tenant swap undetected)"
+  "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|    body + le8(t) + hmac(key, le8(t) + body)|    body + key + hmac(key, le8(t) + body)|sealed image carries key bytes (secret reaches tenant file)"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|let stamp = after_publish(sampled);|let stamp = after_publish(request);|late responder credits a request published after its sample"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|None // exhausted|Some(0) // exhausted|shootdown reuses generation zero on exhaustion"
   "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|return Ok(RenameAct::Noop); // rename same inode|return Ok(RenameAct::Move); // rename same inode|rename changes two names of the same inode"

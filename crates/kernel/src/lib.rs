@@ -71,6 +71,8 @@ pub mod snap_scope;
 pub mod snapshot;
 pub mod snapshot_image;
 pub(crate) mod snapshot_reader;
+pub mod seal_frame;
+pub mod seal_layout;
 pub mod snapshot_seal;
 pub mod stats;
 pub mod syscall_policy;
