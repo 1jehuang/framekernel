@@ -1843,68 +1843,21 @@ impl VfsState {
         // the restored tree has a file there with the same inode number;
         // otherwise it holds an orphan of the pre-rollback payload (charged
         // unconditionally: rollback cannot fail, later writes see the quota).
-        let mut orphans = BTreeMap::new();
-        let mut charges = Vec::new();
-        for (ino, e) in held {
-            let (name, born) = {
-                let o = &self.open.opens[&ino];
-                (o.name.clone(), o.born.clone())
-            };
-            let is_it = |v: &Self, n: &str| {
-                !n.is_empty()
-                    && !n.starts_with(ORPHAN_PREFIX)
-                    && v.ino(n) == ino
-                    && matches!(
-                        v.lookup_entry(n),
-                        Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..))
-                    )
-            };
-            let t = &self.inos;
-            let linked = t
-                .by_path
-                .names()
-                .get(&ino)
-                .into_iter()
-                .flatten()
-                .map(String::as_str);
-            // Reverse index: O(log n + hits), not a table scan (K-b3).
-            let renamed = t.by_path.paths_of(ino).map(String::as_str);
-            // Probe order: current name, birth name, then the inode's own
-            // names. Work and bound are charged by the Verus-proved `Tally`.
-            let cands: Vec<&str> = [name.as_str(), born.as_str()]
-                .into_iter()
-                .chain(linked)
-                .chain(renamed)
-                .collect();
-            let v: &Self = self;
-            let mut probe = FnProbe(|i: usize| is_it(v, cands[i]));
-            let found = work
-                .rehome(cands.len(), &mut probe)
-                .map(|i| String::from(cands[i]));
-            if let Some(n) = found {
-                Arc::make_mut(&mut self.open)
-                    .opens
-                    .get_mut(&ino)
-                    .expect("held")
-                    .name = n;
-                continue;
-            }
-            let key = format!("{ORPHAN_PREFIX}{ino}");
-            let len = match &e {
-                OverlayEntry::File(d, _) => d.len(),
-                _ => 0,
-            };
-            let o = Arc::make_mut(&mut self.open)
-                .opens
-                .get_mut(&ino)
-                .expect("held");
-            if !name.starts_with(ORPHAN_PREFIX) {
-                o.last = name;
-            }
-            o.name = key.clone();
-            charges.push((key.clone(), len));
-            orphans.insert(key, e);
-        }
+        // One `begin`/`rehome`/`finish` per held fd, in order (Verus-proved
+        // `Tally::rehome_all`): no other loop charges or does rollback work.
+        let n_held = held.len();
+        let mut fds = Rehoming {
+            v: self,
+            held,
+            cur: 0,
+            cands: Vec::new(),
+            orphans: BTreeMap::new(),
+            charges: Vec::new(),
+        };
+        work.rehome_all(n_held, &mut fds);
+        let Rehoming {
+            orphans, charges, ..
+        } = fds;
         let t = Arc::make_mut(&mut self.open);
         t.orphans = orphans;
         // Open inodes with no payload (directories) keep their names.
@@ -4954,14 +4907,80 @@ use by_path::{Issue, Store};
 #[path = "ino_names.rs"]
 mod ino_names;
 use ino_names::{Groups, Links};
-use rollback_cost::{Probe, Tally};
+use rollback_cost::{Fds, Probe, Tally};
 
 /// [`Probe`] over a closure (rollback re-homing: is candidate `i` the fd's
 /// inode in the restored tree?).
-struct FnProbe<F>(F);
-impl<F: FnMut(usize) -> bool> Probe for FnProbe<F> {
+/// The held fds of one rollback ([`Fds`]): fd `k` is `held[k]`, its
+/// candidates (current name, birth name, hard links `names(ino)`, then the
+/// reverse-index row `paths_of(ino)`; Verus `ino_names`/`by_path`: no name
+/// of another inode) are loaded by `begin` and probed in that order.
+struct Rehoming<'a> {
+    v: &'a mut VfsState,
+    held: Vec<(u64, OverlayEntry)>,
+    /// Inode of the fd being re-homed and its candidates.
+    cur: u64,
+    cands: Vec<String>,
+    orphans: BTreeMap<String, OverlayEntry>,
+    charges: Vec<(String, usize)>,
+}
+
+impl Probe for Rehoming<'_> {
     fn probe(&mut self, i: usize) -> bool {
-        (self.0)(i)
+        let n = self.cands[i].as_str();
+        let v = &*self.v;
+        !n.is_empty()
+            && !n.starts_with(ORPHAN_PREFIX)
+            && v.ino(n) == self.cur
+            && matches!(
+                v.lookup_entry(n),
+                Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..))
+            )
+    }
+}
+
+impl Fds for Rehoming<'_> {
+    fn begin(&mut self, k: usize) -> usize {
+        let ino = self.held[k].0;
+        let o = &self.v.open.opens[&ino];
+        let t = &self.v.inos.by_path;
+        self.cur = ino;
+        self.cands.clear();
+        self.cands.push(o.name.clone());
+        self.cands.push(o.born.clone());
+        self.cands
+            .extend(t.names().get(&ino).into_iter().flatten().cloned());
+        // Reverse index: O(log n + hits), not a table scan (K-b3).
+        self.cands.extend(t.paths_of(ino).cloned());
+        self.cands.len()
+    }
+
+    fn finish(&mut self, k: usize, hit: Option<usize>) {
+        let ino = self.held[k].0;
+        let o = Arc::make_mut(&mut self.v.open)
+            .opens
+            .get_mut(&ino)
+            .expect("held");
+        if let Some(i) = hit {
+            o.name = core::mem::take(&mut self.cands[i]);
+            return;
+        }
+        // No restored file carries this inode: hold an orphan of the
+        // pre-rollback payload (charged unconditionally: rollback cannot
+        // fail, later writes see the quota).
+        let e = core::mem::replace(&mut self.held[k].1, OverlayEntry::Whiteout);
+        let key = format!("{ORPHAN_PREFIX}{ino}");
+        let len = match &e {
+            OverlayEntry::File(d, _) => d.len(),
+            _ => 0,
+        };
+        let name = core::mem::take(&mut o.name);
+        if !name.starts_with(ORPHAN_PREFIX) {
+            o.last = name;
+        }
+        o.name = key.clone();
+        self.charges.push((key.clone(), len));
+        self.orphans.insert(key, e);
     }
 }
 

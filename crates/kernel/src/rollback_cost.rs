@@ -26,13 +26,35 @@ pub(crate) trait Probe {
     verus! {
         uninterp spec fn calls(&self) -> nat;
         uninterp spec fn oracle(&self) -> spec_fn(nat, usize) -> bool;
+        /// Held fds whose re-homing has begun ([`Fds::begin`]), in order.
+        uninterp spec fn begun(&self) -> Seq<usize>;
+        /// Their candidate counts.
+        uninterp spec fn sizes(&self) -> Seq<nat>;
     }
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
         final(self).calls() == old(self).calls() + 1,
         final(self).oracle() == old(self).oracle(),
+        final(self).begun() == old(self).begun(),
+        final(self).sizes() == old(self).sizes(),
         r == (old(self).oracle())(old(self).calls(), i),
     ))]
     fn probe(&mut self, i: usize) -> bool;
+}
+
+/// The held fds of one rollback: fd `k`'s candidates are loaded by
+/// `begin(k)`, probed through [`Probe`], and its result applied by `finish`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) trait Fds: Probe {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+        final(self).begun() == old(self).begun().push(k),
+        final(self).sizes() == old(self).sizes().push(r as nat),
+    ))]
+    fn begin(&mut self, k: usize) -> usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).begun() == old(self).begun(),
+        final(self).sizes() == old(self).sizes(),
+    ))]
+    fn finish(&mut self, k: usize, hit: Option<usize>);
 }
 
 /// Rollback work and its bound (`work <= bound` by type invariant).
@@ -48,6 +70,24 @@ verus! {
 /// Candidate `j` of a search starting at call `c` was probed and rejected.
 pub open spec fn missed(o: spec_fn(nat, usize) -> bool, c: nat, j: nat) -> bool {
     !o((c + j) as nat, j as usize)
+}
+
+/// Sum of a sequence of candidate counts.
+pub open spec fn total(s: Seq<nat>) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 { 0 } else { total(s.drop_last()) + s.last() }
+}
+
+pub proof fn lemma_total_push(s: Seq<nat>, x: nat)
+    ensures total(s.push(x)) == total(s) + x,
+{
+    assert(s.push(x).drop_last() =~= s);
+}
+
+/// `b + t`, saturating at `usize::MAX` (the bound after charging `t`).
+pub open spec fn sat(b: nat, t: nat) -> nat {
+    if b + t <= usize::MAX { b + t } else { usize::MAX as nat }
 }
 
 impl Tally {
@@ -99,7 +139,10 @@ impl Tally {
             &&& old(self).b() + n <= usize::MAX ==> final(self).w() == old(self).w() + k
                 && final(self).b() == old(self).b() + n
         }),
+        final(self).b() == sat(old(self).b(), n as nat),
+        final(self).w() >= old(self).w(),
         final(p).oracle() == old(p).oracle(),
+        final(p).begun() == old(p).begun(), final(p).sizes() == old(p).sizes(),
         forall|j: nat| j < (match r { Some(i) => i as nat, None => n as nat })
             ==> #[trigger] missed(old(p).oracle(), old(p).calls(), j),
         r matches Some(i) ==> i < n && (old(p).oracle())((old(p).calls() + i) as nat, i),
@@ -117,6 +160,8 @@ impl Tally {
             fits ==> self.bound == old(self).b() + n && self.work == w0 + i,
             !fits ==> self.bound == usize::MAX,
             p.calls() == old(p).calls() + i, p.oracle() == old(p).oracle(),
+            p.begun() == old(p).begun(), p.sizes() == old(p).sizes(),
+            self.work >= w0,
             forall|j: nat| j < i ==> #[trigger] missed(old(p).oracle(), old(p).calls(), j),
             decreases n - i,
         ))]
@@ -131,6 +176,54 @@ impl Tally {
             i += 1;
         }
         None
+    }
+
+    /// Re-home every held fd `0..held`: each is begun exactly once, in
+    /// order, and probed through [`Tally::rehome`] once, so the bound grows
+    /// by exactly the sum of their candidate counts (saturating) and the
+    /// work (`<= bound`) by at most that.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(r).begun() == old(r).begun() + Seq::new(held as nat, |k: int| k as usize),
+        final(r).sizes().len() == old(r).sizes().len() + held,
+        final(r).sizes().subrange(0, old(r).sizes().len() as int) == old(r).sizes(),
+        final(self).b() == sat(old(self).b(),
+            total(final(r).sizes().subrange(old(r).sizes().len() as int, final(r).sizes().len() as int))),
+        final(self).w() <= final(self).b(),
+    ))]
+    pub(crate) fn rehome_all<R: Fds>(&mut self, held: usize, r: &mut R) {
+        let mut k = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+            k <= held,
+            r.begun() == old(r).begun() + Seq::new(k as nat, |j: int| j as usize),
+            r.sizes().len() == old(r).sizes().len() + k,
+            r.sizes().subrange(0, old(r).sizes().len() as int) == old(r).sizes(),
+            self.b() == sat(old(self).b(),
+                total(r.sizes().subrange(old(r).sizes().len() as int, r.sizes().len() as int))),
+            decreases held - k,
+        ))]
+        while k < held {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost s0 = r.sizes();
+                let ghost b0 = r.begun();
+            }
+            let n = r.begin(k);
+            let hit = self.rehome(n, r);
+            r.finish(k, hit);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let base = old(r).sizes().len() as int;
+                let cur0 = s0.subrange(base, s0.len() as int);
+                assert(r.sizes() =~= s0.push(n as nat));
+                assert(r.sizes().subrange(base, r.sizes().len() as int) =~= cur0.push(n as nat));
+                assert(r.sizes().subrange(0, base) =~= s0.subrange(0, base));
+                lemma_total_push(cur0, n as nat);
+                assert(r.begun() =~= old(r).begun() + Seq::new((k + 1) as nat, |j: int| j as usize));
+            }
+            k += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { use_type_invariant(&*self); }
     }
 }
 
