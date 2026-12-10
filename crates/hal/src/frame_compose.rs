@@ -21,9 +21,21 @@
 //! - therefore two allocations with no free of that frame in between never
 //!   return the same frame.
 //!
-//! Not covered here: DMA-pin deferral, CoW/shared refcounts and TLB
-//! quiescence (`frame_spec.rs` FA-3/FA-4 refuse the free before this
-//! dispatch runs, modeled as `Deferred`), lock/SMP atomicity (`mm` holds one
+//! Frame lifetime layer ([`Life`]): the gates in front of that dispatch,
+//! `dma_pin`/`dma_unpin` (pin table, deferred free), `cowref::share`/`put`
+//! (CoW sharer count) and the `dmaguard` user/DMA exclusion, composed with
+//! the dispatch over every trace (`lemma_life_run`):
+//! - every DMA-pinned or CoW-shared frame is live, so alloc never reissues
+//!   it while a device mapping or another address space still holds it;
+//! - pinned and shared are disjoint (a shared frame is user-mapped, which
+//!   `claim_dma` refuses, and a pinned frame cannot be user-mapped);
+//! - a frame leaves `live` only through the dispatch free of an unpinned,
+//!   unshared frame: by an owner free, or by the final unpin of a frame
+//!   whose owner free was deferred (`lemma_life_release`);
+//! - the final unpin of a deferred frame runs exactly that dispatch free.
+//!
+//! Not covered here: TLB quiescence (`frame_spec.rs` FA-4), lock/SMP
+//! atomicity (`mm` holds one
 //! spinlock across each call) and the link between these abstract sets and
 //! the concrete arrays, which is each pool's own exec proof.
 //! Compiled only under `cfg(verus_keep_ghost)` (Verus).
@@ -153,7 +165,7 @@ pub open spec fn enable_bitmap(s: Alloc) -> Alloc {
 pub enum Op {
     Alloc,
     Free { f: u64, stack_full: bool, extend: bool },
-    /// Free refused upstream (DMA pin deferral, shared CoW ref).
+    /// Free refused upstream (modeled concretely by [`Life`]).
     Deferred { f: u64 },
     Coalesce { f: u64 },
     EnableBitmap,
@@ -321,6 +333,236 @@ pub proof fn lemma_no_double_issue(span: Set<u64>, ops: Seq<Op>, f: u64)
 {
     lemma_run(span, ops);
     lemma_pick(run(init(span), ops));
+}
+
+/// Allocator plus the lifetime gates in front of its free dispatch.
+pub struct Life {
+    pub a: Alloc,
+    /// Outstanding device mappings per DMA-pinned frame (`dma_pins`).
+    pub pins: Map<u64, nat>,
+    /// Pinned frames whose owner already freed them (`free_deferred`).
+    pub deferred: Set<u64>,
+    /// Extra CoW mappings per shared frame (`cowref`, nonzero only).
+    pub extra: Map<u64, nat>,
+}
+
+pub open spec fn life_inv(l: Life) -> bool {
+    &&& inv(l.a)
+    &&& forall|f: u64| #[trigger] l.pins.contains_key(f) ==>
+            l.a.live.contains(f) && l.pins[f] > 0 && !l.extra.contains_key(f)
+    &&& forall|f: u64| #[trigger] l.extra.contains_key(f) ==> l.a.live.contains(f) && l.extra[f] > 0
+    &&& forall|f: u64| #[trigger] l.deferred.contains(f) ==> l.pins.contains_key(f)
+}
+
+pub open spec fn life_init(span: Set<u64>) -> Life {
+    Life { a: init(span), pins: Map::empty(), deferred: Set::empty(), extra: Map::empty() }
+}
+
+/// `try_dealloc_frame_inner`: a pinned frame is only marked deferred, a
+/// shared frame only loses one CoW mapping (`cowref::put` == `Shared`);
+/// otherwise the dispatch [`free`] runs.
+pub open spec fn gated_free(l: Life, f: u64, stack_full: bool, full: Full) -> Life {
+    if l.pins.contains_key(f) {
+        Life { deferred: l.deferred.insert(f), ..l }
+    } else if l.extra.contains_key(f) {
+        if l.extra[f] > 1 {
+            Life { extra: l.extra.insert(f, (l.extra[f] - 1) as nat), ..l }
+        } else {
+            Life { extra: l.extra.remove(f), ..l }
+        }
+    } else {
+        Life { a: free(l.a, f, stack_full, full), ..l }
+    }
+}
+
+/// `dma_pin`: refused (`ok == false` models a full table or count
+/// overflow) unless issued-live; `claim_dma` refuses a user-mapped frame.
+pub open spec fn pin(l: Life, f: u64, ok: bool) -> Life {
+    if !ok || !l.a.live.contains(f) || l.extra.contains_key(f) {
+        l
+    } else if l.pins.contains_key(f) {
+        Life { pins: l.pins.insert(f, l.pins[f] + 1), ..l }
+    } else {
+        Life { pins: l.pins.insert(f, 1), ..l }
+    }
+}
+
+/// `dma_unpin`: the last unpin frees the slot and runs a deferred free.
+pub open spec fn unpin(l: Life, f: u64, stack_full: bool, full: Full) -> Life {
+    if !l.pins.contains_key(f) {
+        l
+    } else if l.pins[f] > 1 {
+        Life { pins: l.pins.insert(f, (l.pins[f] - 1) as nat), ..l }
+    } else {
+        let cleared = Life { pins: l.pins.remove(f), deferred: l.deferred.remove(f), ..l };
+        if l.deferred.contains(f) { gated_free(cleared, f, stack_full, full) } else { cleared }
+    }
+}
+
+/// `cowref::share` at fork (`ok == false`: saturated, caller copies);
+/// `claim_user` refuses a DMA-pinned frame.
+pub open spec fn share(l: Life, f: u64, ok: bool) -> Life {
+    if !ok || !l.a.live.contains(f) || l.pins.contains_key(f) {
+        l
+    } else if l.extra.contains_key(f) {
+        Life { extra: l.extra.insert(f, l.extra[f] + 1), ..l }
+    } else {
+        Life { extra: l.extra.insert(f, 1), ..l }
+    }
+}
+
+pub enum LOp {
+    Alloc,
+    Free { f: u64, stack_full: bool, extend: bool },
+    Pin { f: u64, ok: bool },
+    Unpin { f: u64, stack_full: bool, extend: bool },
+    Share { f: u64, ok: bool },
+    Coalesce { f: u64 },
+    EnableBitmap,
+}
+
+pub open spec fn full_of(extend: bool) -> Full {
+    if extend { Full::ExtendDown } else { Full::Unreclaimed }
+}
+
+pub open spec fn life_step(l: Life, op: LOp) -> Life {
+    match op {
+        LOp::Alloc => Life { a: alloc(l.a), ..l },
+        LOp::Free { f, stack_full, extend } => gated_free(l, f, stack_full, full_of(extend)),
+        LOp::Pin { f, ok } => pin(l, f, ok),
+        LOp::Unpin { f, stack_full, extend } => unpin(l, f, stack_full, full_of(extend)),
+        LOp::Share { f, ok } => share(l, f, ok),
+        LOp::Coalesce { f } => Life { a: coalesce(l.a, f), ..l },
+        LOp::EnableBitmap => Life { a: enable_bitmap(l.a), ..l },
+    }
+}
+
+pub open spec fn life_run(l: Life, ops: Seq<LOp>) -> Life
+    decreases ops.len(),
+{
+    if ops.len() == 0 { l } else { life_step(life_run(l, ops.drop_last()), ops.last()) }
+}
+
+/// `g` may leave `live` in this step: it is neither pinned nor shared, and
+/// either this is an owner free of it or the final unpin after a deferred
+/// owner free.
+pub open spec fn may_release(l: Life, op: LOp, g: u64) -> bool {
+    &&& !l.extra.contains_key(g)
+    &&& match op {
+        LOp::Free { f, .. } => f == g && !l.pins.contains_key(g),
+        LOp::Unpin { f, .. } => f == g && l.pins.contains_key(g) && l.pins[g] == 1
+            && l.deferred.contains(g),
+        _ => false,
+    }
+}
+
+proof fn lemma_gated_free(l: Life, f: u64, stack_full: bool, full: Full)
+    requires life_inv(l), !l.deferred.contains(f) || l.pins.contains_key(f),
+    ensures
+        life_inv(gated_free(l, f, stack_full, full)),
+        gated_free(l, f, stack_full, full).a.live.subset_of(l.a.live),
+        forall|g: u64| #[trigger] l.a.live.contains(g) && !gated_free(l, f, stack_full, full).a.live.contains(g)
+            ==> g == f && !l.pins.contains_key(f) && !l.extra.contains_key(f),
+{
+    lemma_free(l.a, f, stack_full, full);
+    let t = gated_free(l, f, stack_full, full);
+    if !l.pins.contains_key(f) && l.extra.contains_key(f) && l.extra[f] <= 1 {
+        assert forall|g: u64| #[trigger] t.extra.contains_key(g) ==> t.a.live.contains(g) && t.extra[g] > 0 by {
+            if t.extra.contains_key(g) { assert(g != f); }
+        }
+    }
+    if !l.pins.contains_key(f) && !l.extra.contains_key(f) {
+        assert forall|g: u64| #[trigger] t.pins.contains_key(g) ==>
+            t.a.live.contains(g) && t.pins[g] > 0 && !t.extra.contains_key(g) by {
+            if t.pins.contains_key(g) { assert(g != f); }
+        }
+        assert forall|g: u64| #[trigger] t.extra.contains_key(g) ==> t.a.live.contains(g) && t.extra[g] > 0 by {
+            if t.extra.contains_key(g) { assert(g != f); }
+        }
+    }
+}
+
+/// A CoW put drops exactly one mapping: the frame stays shared while other
+/// mappings remain, so the next put cannot free it early.
+pub proof fn lemma_cow_put(l: Life, f: u64, stack_full: bool, full: Full)
+    requires life_inv(l), !l.pins.contains_key(f), l.extra.contains_key(f),
+    ensures
+        l.extra[f] > 1 ==> gated_free(l, f, stack_full, full).extra.contains_key(f)
+            && gated_free(l, f, stack_full, full).extra[f] == l.extra[f] - 1,
+        l.extra[f] == 1 ==> !gated_free(l, f, stack_full, full).extra.contains_key(f),
+        gated_free(l, f, stack_full, full).a == l.a,
+{
+}
+
+/// The final unpin of a deferred frame runs exactly the dispatch free.
+pub proof fn lemma_unpin_runs_deferred(l: Life, f: u64, stack_full: bool, full: Full)
+    requires life_inv(l), l.pins.contains_key(f), l.pins[f] == 1, l.deferred.contains(f),
+    ensures
+        unpin(l, f, stack_full, full).a == free(l.a, f, stack_full, full),
+        !unpin(l, f, stack_full, full).pins.contains_key(f),
+{
+}
+
+pub proof fn lemma_life_step(l: Life, op: LOp)
+    requires life_inv(l),
+    ensures
+        life_inv(life_step(l, op)),
+        forall|g: u64| #[trigger] l.a.live.contains(g) && !life_step(l, op).a.live.contains(g)
+            ==> may_release(l, op, g),
+{
+    let t = life_step(l, op);
+    match op {
+        LOp::Alloc => {
+            lemma_alloc(l.a);
+            lemma_pick(l.a);
+        }
+        LOp::Free { f, stack_full, extend } => {
+            lemma_gated_free(l, f, stack_full, full_of(extend));
+        }
+        LOp::Pin { f, ok } => {
+            assert forall|g: u64| #[trigger] l.deferred.contains(g) ==> t.pins.contains_key(g) by {}
+        }
+        LOp::Unpin { f, stack_full, extend } => {
+            if l.pins.contains_key(f) && l.pins[f] <= 1 {
+                let c = Life { pins: l.pins.remove(f), deferred: l.deferred.remove(f), ..l };
+                assert(life_inv(c)) by {
+                    assert forall|g: u64| #[trigger] c.deferred.contains(g) ==> c.pins.contains_key(g) by {
+                        if c.deferred.contains(g) { assert(g != f); }
+                    }
+                }
+                if l.deferred.contains(f) {
+                    lemma_gated_free(c, f, stack_full, full_of(extend));
+                }
+            }
+        }
+        LOp::Share { f, ok } => {}
+        LOp::Coalesce { f } => { lemma_coalesce(l.a, f); }
+        LOp::EnableBitmap => { lemma_enable_bitmap(l.a); }
+    }
+}
+
+/// Unbounded: every reachable lifetime state satisfies `life_inv`.
+pub proof fn lemma_life_run(span: Set<u64>, ops: Seq<LOp>)
+    ensures life_inv(life_run(life_init(span), ops)),
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        lemma_life_run(span, ops.drop_last());
+        lemma_life_step(life_run(life_init(span), ops.drop_last()), ops.last());
+    }
+}
+
+/// DMA-1 + CoW over any trace: a frame a device or another address space
+/// still holds is never reissued by the next alloc.
+pub proof fn lemma_no_reissue_while_held(span: Set<u64>, ops: Seq<LOp>, f: u64)
+    requires ({
+        let l = life_run(life_init(span), ops);
+        l.pins.contains_key(f) || l.extra.contains_key(f)
+    }),
+    ensures pick(life_run(life_init(span), ops).a) != Some(f),
+{
+    lemma_life_run(span, ops);
+    lemma_pick(life_run(life_init(span), ops).a);
 }
 
 } // verus!
