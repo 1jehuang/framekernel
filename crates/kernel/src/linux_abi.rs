@@ -993,6 +993,10 @@ pub struct ProcessContext {
     /// from BOOTTIME/REALTIME (Linux suspend semantics). Inherited by fork
     /// and exec. Nonzero tasks read clocks via the syscall (vDSO fallback).
     pub(crate) mono_lag: u64,
+    /// `CLOCK_BOOTTIME` offset (ns, wrapping): BOOTTIME = host - boot_lag.
+    /// 0 locally; an import sets it so BOOTTIME continues from the source's
+    /// (`clock_resync::import_boot_lag`). Inherited by fork, exec and thaw.
+    pub(crate) boot_lag: u64,
     /// Set by a user #PF that hit cgroup `memory.max`: the fault-kill hook
     /// then delivers SIGKILL (memcg OOM kill) instead of SIGSEGV.
     memcg_oom: core::sync::atomic::AtomicBool,
@@ -1168,22 +1172,32 @@ impl ProcessContext {
         if nfds > MAX_FDS as u64 {
             return -EINVAL;
         }
+        // K-p5: one copy-in and one copy-out per chunk of pollfds (Linux
+        // also writes the whole array back), not two copies per fd.
+        const CHUNK: u64 = 32;
         let mut ready = 0;
-        for index in 0..nfds {
+        let mut index = 0;
+        while index < nfds {
+            let k = (nfds - index).min(CHUNK) as usize;
             let Some(address) = fds_ptr.checked_add(index * 8) else {
                 return -EFAULT;
             };
-            let mut pollfd = [0; 8];
-            if let Err(e) = self.copy_in(address, &mut pollfd) {
+            let mut buf = [0u8; CHUNK as usize * 8];
+            let chunk = &mut buf[..k * 8];
+            if let Err(e) = self.copy_in(address, chunk) {
                 return e;
             }
-            let fd = i32::from_le_bytes(pollfd[..4].try_into().unwrap());
-            let events = u16::from_le_bytes(pollfd[4..6].try_into().unwrap());
-            let revents = self.poll_revents(fd, events);
-            if let Err(e) = self.copy_out(address + 6, &revents.to_le_bytes()) {
+            for pollfd in chunk.chunks_exact_mut(8) {
+                let fd = decode::i32_at(pollfd, 0);
+                let events = decode::u16_at(pollfd, 4);
+                let revents = self.poll_revents(fd, events);
+                pollfd[6..8].copy_from_slice(&revents.to_le_bytes());
+                ready += i64::from(revents != 0);
+            }
+            if let Err(e) = self.copy_out(address, chunk) {
                 return e;
             }
-            ready += i64::from(revents != 0);
+            index += k as u64;
         }
         ready
     }
@@ -1204,7 +1218,7 @@ impl ProcessContext {
             let mut pollfd = [0; 8];
             self.copy_in(fds_ptr.checked_add(index * 8)?, &mut pollfd)
                 .ok()?;
-            let fd = i32::from_le_bytes(pollfd[..4].try_into().unwrap());
+            let fd = decode::i32_at(&pollfd, 0);
             if fd < 0 {
                 continue;
             }
@@ -1686,6 +1700,7 @@ impl ProcessContext {
             thread_pending: 0,
             real_timer: crate::timedwait::RealTimer::default(),
             mono_lag: 0,
+            boot_lag: 0,
             memcg_oom: core::sync::atomic::AtomicBool::new(false),
             fault_sigbus: core::sync::atomic::AtomicBool::new(false),
             prctl: prctl::PrctlState::new(),
@@ -3999,10 +4014,7 @@ impl ProcessContext {
             let iovs = (0..count).map(|i| {
                 let mut raw = [0; 16];
                 self.copy_in(iov_ptr.checked_add(i as u64 * 16).ok_or(-EFAULT)?, &mut raw)?;
-                Ok((
-                    u64::from_le_bytes(raw[..8].try_into().unwrap()),
-                    u64::from_le_bytes(raw[8..].try_into().unwrap()),
-                ))
+                Ok((decode::u64_at(&raw, 0), decode::u64_at(&raw, 8)))
             });
             let bytes = gather_write_prefix(iovs, |at, dst| self.copy_in(at, dst));
             return self.publish_writev(&path, &offset, None, append, bytes);
@@ -4013,8 +4025,8 @@ impl ProcessContext {
             if let Err(e) = self.copy_in(iov_ptr + (i as u64) * 16, &mut iov) {
                 return if total > 0 { total } else { e };
             }
-            let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
-            let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
+            let base = decode::u64_at(&iov, 0);
+            let len = decode::u64_at(&iov, 8);
             if len == 0 {
                 continue;
             }
@@ -4091,7 +4103,7 @@ impl ProcessContext {
                     crate::clock::CLOCK_BOOTTIME | crate::clock::CLOCK_BOOTTIME_ALARM
                 ) =>
             {
-                crate::clock_resync::guest_boot(mono_ns(), self.mono_lag)
+                crate::clock_resync::guest_boot(mono_ns(), self.boot_lag)
             }
             crate::clock::Base::Mono => mono_ns().wrapping_sub(self.mono_lag),
             crate::clock::Base::Cpu => tasks::lease::process_cpu_ns(self.pid),
@@ -4818,8 +4830,8 @@ impl ProcessContext {
         }
         let mut total = 0i64;
         for iov in iovs.chunks_exact(16) {
-            let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
-            let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
+            let base = decode::u64_at(&iov, 0);
+            let len = decode::u64_at(&iov, 8);
             if len == 0 {
                 continue;
             }
@@ -5076,7 +5088,7 @@ impl ProcessContext {
                 if let Err(e) = self.copy_in(arg, &mut b) {
                     return e;
                 }
-                if u32::from_le_bytes(b[0..4].try_into().unwrap()) > 2 {
+                if decode::u32_at(&b, 0) > 2 {
                     return -EINVAL;
                 }
                 0
@@ -5149,8 +5161,8 @@ impl ProcessContext {
         }
         let typ = i16::from_le_bytes([b[0], b[1]]);
         let whence = i16::from_le_bytes([b[2], b[3]]);
-        let l_start = i64::from_le_bytes(b[8..16].try_into().unwrap());
-        let l_len = i64::from_le_bytes(b[16..24].try_into().unwrap());
+        let l_start = decode::i64_at(&b, 8);
+        let l_len = decode::i64_at(&b, 16);
         if !matches!(typ, F_RDLCK | F_WRLCK | F_UNLCK) {
             return -EINVAL;
         }
@@ -5921,9 +5933,9 @@ impl ProcessContext {
             if on {
                 return -1; // EPERM
             }
-            let nsp = u64::from_le_bytes(b[..8].try_into().unwrap());
-            let nf = u32::from_le_bytes(b[8..12].try_into().unwrap());
-            let nsize = u64::from_le_bytes(b[16..].try_into().unwrap());
+            let nsp = decode::u64_at(&b, 0);
+            let nf = decode::u32_at(&b, 8);
+            let nsize = decode::u64_at(&b, 16);
             let mode = nf & !SS_AUTODISARM;
             if mode != 0 && mode != SS_DISABLE && mode != SS_ONSTACK {
                 return -EINVAL;
@@ -5968,7 +5980,7 @@ impl ProcessContext {
         }
         let tgid = tgid as i64 as i32 as i64;
         let me = tgid == self.pid || tgid == self.vpid;
-        let code = i32::from_le_bytes(info[8..12].try_into().unwrap());
+        let code = decode::i32_at(&info, 8);
         if !me && (code >= 0 || code == -6) {
             return -1; // EPERM
         }
@@ -6751,8 +6763,8 @@ impl ProcessContext {
         let mut total = 0u64;
         let mut out = Vec::with_capacity(cnt as usize);
         for iov in raw.chunks_exact(16) {
-            let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
-            let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
+            let base = decode::u64_at(&iov, 0);
+            let len = decode::u64_at(&iov, 8);
             total = total
                 .checked_add(len)
                 .filter(|&t| t <= i64::MAX as u64)
@@ -6809,7 +6821,7 @@ impl ProcessContext {
         if let Err(e) = self.copy_in(msg_ptr, &mut hdr) {
             return e;
         }
-        let word = |o: usize| u64::from_le_bytes(hdr[o..o + 8].try_into().unwrap());
+        let word = |o: usize| decode::u64_at(&hdr, o);
         let (iov_ptr, iov_cnt, ctl_ptr, ctl_len) = (word(16), word(24), word(32), word(40));
         let iovs = match self.import_iovecs(iov_ptr, iov_cnt, -90) {
             Ok(v) => v,
@@ -6988,7 +7000,7 @@ impl ProcessContext {
         if let Err(e) = self.copy_in(msg_ptr, &mut hdr) {
             return e;
         }
-        let word = |o: usize| u64::from_le_bytes(hdr[o..o + 8].try_into().unwrap());
+        let word = |o: usize| decode::u64_at(&hdr, o);
         let namelen = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
         let (iov_ptr, iov_cnt, ctl_ptr, ctl_len) = (word(16), word(24), word(32), word(40));
         let iovs = match self.import_iovecs(iov_ptr, iov_cnt, -90) {
@@ -7009,18 +7021,17 @@ impl ProcessContext {
                 return e;
             }
             let mut off = 0usize;
-            while off + 16 <= ctl.len() {
-                let clen = u64::from_le_bytes(ctl[off..off + 8].try_into().unwrap()) as usize;
-                if clen < 16 || clen > ctl.len() - off {
-                    return -EINVAL;
-                }
-                let level = i32::from_le_bytes(ctl[off + 8..off + 12].try_into().unwrap());
-                let kind = i32::from_le_bytes(ctl[off + 12..off + 16].try_into().unwrap());
-                if level == 1 {
-                    match kind {
+            loop {
+                let c = match decode::cmsg_next(&ctl, &mut off) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(()) => return -EINVAL,
+                };
+                if c.level == 1 {
+                    match c.kind {
                         1 => {
-                            for c in ctl[off + 16..off + clen].chunks_exact(4) {
-                                let n = i32::from_le_bytes(c.try_into().unwrap());
+                            for ch in ctl.get(c.data.clone()).unwrap_or(&[]).chunks_exact(4) {
+                                let n = decode::i32_at(ch, 0);
                                 let Some(Some(e)) =
                                     usize::try_from(n).ok().and_then(|n| self.fds.get(n))
                                 else {
@@ -7032,11 +7043,10 @@ impl ProcessContext {
                                 return -EINVAL; // SCM_MAX_FD
                             }
                         }
-                        2 if clen == 16 + 12 => {}
+                        2 if c.data.len() == 12 => {}
                         _ => return -EINVAL,
                     }
                 }
-                off += (clen + 7) & !7;
             }
         }
         let total: u64 = iovs.iter().map(|&(_, l)| l).sum();
@@ -7232,6 +7242,7 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
 }
 
 pub(crate) mod argcheck;
+mod decode;
 mod dock;
 mod futex_shared;
 mod inet_sys;
@@ -8559,8 +8570,8 @@ fn copy_out_current(addr: u64, src: &[u8]) -> Result<(), i64> {
 fn timespec_ns(ptr: u64) -> Result<u64, i64> {
     let mut ts = [0u8; 16];
     copy_in_current(ptr, &mut ts)?;
-    let sec = i64::from_le_bytes(ts[..8].try_into().unwrap());
-    let nsec = i64::from_le_bytes(ts[8..].try_into().unwrap());
+    let sec = decode::i64_at(&ts, 0);
+    let nsec = decode::i64_at(&ts, 8);
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(-EINVAL);
     }
@@ -8674,7 +8685,7 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
                 && args.a1 == crate::clock::CLOCK_BOOTTIME
             {
                 // An imported clone's BOOTTIME leads the host by guest_boot - host.
-                let lag = tasks::current_mono_lag();
+                let lag = tasks::current_boot_lag();
                 let now = mono_ns();
                 ns.wrapping_sub(crate::clock_resync::guest_boot(now, lag).wrapping_sub(now))
             } else {
@@ -8838,10 +8849,7 @@ fn select_remaining(args: &SyscallArgs, deadline: Option<u64>) {
 fn timeval_ns(ptr: u64) -> Result<u64, i64> {
     let mut tv = [0u8; 16];
     copy_in_current(ptr, &mut tv)?;
-    crate::timedwait::select_timeval_ns(
-        i64::from_le_bytes(tv[..8].try_into().unwrap()),
-        i64::from_le_bytes(tv[8..].try_into().unwrap()),
-    )
+    crate::timedwait::select_timeval_ns(decode::i64_at(&tv, 0), decode::i64_at(&tv, 8))
 }
 
 /// Millisecond `int` timeout: negative means infinite.
@@ -9359,10 +9367,7 @@ fn sys_itimer(args: &SyscallArgs) -> i64 {
                 return -EFAULT;
             }
             let f = |b: &[u8]| {
-                crate::timedwait::timeval_ns(
-                    i64::from_le_bytes(b[..8].try_into().unwrap()),
-                    i64::from_le_bytes(b[8..16].try_into().unwrap()),
-                )
+                crate::timedwait::timeval_ns(decode::i64_at(&b, 0), decode::i64_at(&b, 8))
             };
             let (interval, value) = match (f(&new[..16]), f(&new[16..])) {
                 (Ok(i), Ok(v)) => (i, v),
@@ -9658,11 +9663,8 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
                 return Some(SyscallAction::Return(e));
             }
             tasks::thaw(
-                u64::from_le_bytes(req[..8].try_into().unwrap()),
-                Some((
-                    u32::from_le_bytes(req[8..12].try_into().unwrap()),
-                    u32::from_le_bytes(req[12..].try_into().unwrap()),
-                )),
+                decode::u64_at(&req, 0),
+                Some((decode::u32_at(&req, 8), decode::u32_at(&req, 12))),
             )
         }
         RK_SNAP_ROLLBACK => SyscallAction::Return(tasks::rollback_files(args.a3)),
@@ -9679,7 +9681,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
             if let Err(e) = copy_in_current(args.a3, &mut req) {
                 return Some(SyscallAction::Return(e));
             }
-            let want = i64::from_le_bytes(req[..8].try_into().expect("8 bytes"));
+            let want = decode::i64_at(&req, 0);
             let want = tasks::resolve_pid_current(want);
             let Some(b) = tasks::mailbox_collect(pid, want, false) else {
                 return Some(SyscallAction::Return(-2)); // ENOENT
@@ -9698,7 +9700,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
             if let Err(e) = copy_in_current(args.a3, &mut req) {
                 return Some(SyscallAction::Return(e));
             }
-            let w = |i: usize| u64::from_le_bytes(req[i * 8..i * 8 + 8].try_into().expect("8"));
+            let w = |i: usize| decode::u64_at(&req, i * 8);
             SyscallAction::Return(match tasks::export_snapshot(w(0), pid) {
                 Err(e) => e,
                 Ok(img) if (img.len() as u64) > w(2) => -34, // ERANGE
@@ -9713,7 +9715,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
             if let Err(e) = copy_in_current(args.a3, &mut req) {
                 return Some(SyscallAction::Return(e));
             }
-            let w = |i: usize| u64::from_le_bytes(req[i * 8..i * 8 + 8].try_into().expect("8"));
+            let w = |i: usize| decode::u64_at(&req, i * 8);
             let len = w(1) as usize;
             if len > tasks::MAX_SNAPSHOT_IMAGE {
                 return Some(SyscallAction::Return(-EINVAL));

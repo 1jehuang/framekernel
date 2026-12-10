@@ -9,13 +9,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
 T=${TMPDIR:-/tmp}/rk-nopanic; mkdir -p "$T"
 ELF=crates/kernel/src/elf.rs
 ELFC=crates/kernel/src/elf_check.rs ARG=crates/kernel/src/linux_abi/argcheck.rs
-cp $ELF "$T/elf.rs"; cp $ELFC "$T/elf_check.rs"; cp $ARG "$T/argcheck.rs"
-restore() { cp "$T/elf.rs" $ELF; cp "$T/elf_check.rs" $ELFC; cp "$T/argcheck.rs" $ARG; }
+DEC=crates/kernel/src/linux_abi/decode.rs
+cp $ELF "$T/elf.rs"; cp $ELFC "$T/elf_check.rs"; cp $ARG "$T/argcheck.rs"; cp $DEC "$T/decode.rs"
+restore() { cp "$T/elf.rs" $ELF; cp "$T/elf_check.rs" $ELFC; cp "$T/argcheck.rs" $ARG; cp "$T/decode.rs" $DEC; }
 trap restore EXIT
 rc=0
 kani() { cargo kani -p kernel --lib --output-format terse --harness "$1" >"$2" 2>&1; }
 HV=prove_elf_validate_panic_free HE=prove_elf_ehdr_parse_panic_free HP=prove_elf_load_phdr_panic_free_and_bounded HA=prove_argcheck_total_and_exact
-for h in $HV $HE $HP $HA; do
+HR=linux_abi::decode::proofs::prove_le_readers_total_and_exact HC=linux_abi::decode::proofs::prove_cmsg_walk_in_bounds
+for h in $HV $HE $HP $HA $HR $HC; do
   if kani $h "$T/base-$h.log"; then echo "BASE $h OK"; else echo "BASE $h FAIL"; tail -20 "$T/base-$h.log"; rc=1; fi
 done
 mut() { # name file harness python
@@ -40,6 +42,16 @@ mut A2-getrandom $ARG $HA 'a="        || flags & (GRND_RANDOM | GRND_INSECURE) =
 assert a in s; s=s.replace(a,"",1)'
 mut A3-file-pos $ARG $HA 'a="if (pos as i64) < 0 {"
 assert a in s; s=s.replace(a,"if (pos as i64) < -1 {",1)'
+mut D1-reader-unchecked $DEC $HR 'a="    match o.checked_add(N).and_then(|e| b.get(o..e)) {"
+assert s.count(a)==1; s=s.replace(a,"    match Some(&b[o..o + N]) {",1)'
+mut D2-reader-wrong-order $DEC $HR 'a="    u64::from_le_bytes(bytes(b, o))"
+assert s.count(a)==1; s=s.replace(a,"    u64::from_be_bytes(bytes(b, o))",1)'
+mut D3-cmsg-len-past-end $DEC $HC 'a="    if clen < 16 || clen > left as u64 {"
+assert s.count(a)==1; s=s.replace(a,"    if clen < 16 || clen > left as u64 + 8 {",1)'
+mut D4-cmsg-short-len $DEC $HC 'a="    if clen < 16 || clen > left as u64 {"
+assert s.count(a)==1; s=s.replace(a,"    if clen > left as u64 {",1)'
+mut D5-cmsg-unaligned-next $DEC $HC 'a="    *off = o + ((clen + 7) & !7);"
+assert s.count(a)==1; s=s.replace(a,"    *off = o + clen;",1)'
 restore
 python3 scripts/lint-syscall-panics.py || rc=1
 python3 scripts/lint-syscall-panics.py --selftest || rc=1

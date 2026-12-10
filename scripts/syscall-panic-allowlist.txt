@@ -1,9 +1,7 @@
 # file | kind | count | justification  (scripts/lint-syscall-panics.py)
 crates/kernel/src/elf.rs | index | 21 | build_selftest_elf64 writes a kernel-built fixture at constant offsets into a buffer sized for them; parse paths use Image::read (bounds-checked) only
 crates/kernel/src/elf_check.rs | index | 6 | le16/le32 byte reads `b[o + k]`: in-bounds for every slice and offset is Verus-proved (crates/kernel/verus/elf_check.rs, mutant "le16 reads past the header slice")
-crates/kernel/src/linux_abi.rs | expect | 3 | `req[..8].try_into()` / `req[i*8..i*8+8].try_into()` on fixed-size copy_in buffers (infallible)
-crates/kernel/src/linux_abi.rs | index | 223 | pre-existing; fd-table indexing follows the EBADF lookup, fixed-size copy_in headers use constant ranges. Not yet individually audited: ratchet only, no new sites
-crates/kernel/src/linux_abi.rs | unwrap | 29 | all but two are `fixed[a..b].try_into().unwrap()` on fixed-size copy_in buffers (infallible); FIONREAD fds[fd] follows the EBADF lookup; write_buffered wbuf is set just above
+crates/kernel/src/linux_abi.rs | index | 215 | pre-existing; fd-table indexing follows the EBADF lookup, fixed-size copy_in headers use constant ranges. Not yet individually audited: ratchet only, no new sites
 crates/kernel/src/linux_abi/dock.rs | index | 2 | `ATTACHED[cpu]`/`DOCKS[resolve(..)]`: cpu is the current CPU's index (< MAX_CPUS), resolve returns OWN or a satellite dock < MAX_CPUS + EXTRA; no syscall argument reaches either
 crates/kernel/src/linux_abi/futex_shared.rs | index | 4 | waiter Vec indexed by an `iter().position()` result or under `i < len()` loop guard
 crates/kernel/src/linux_abi/inet_sys.rs | index | 10 | fd-table `[fd]` after EBADF lookup; constant ranges into the fixed msghdr; `[..n]` clamped. Ratchet only
