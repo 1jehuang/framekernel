@@ -249,6 +249,7 @@ fn capture(p: &ProcessContext, pid: i64, inet_ns: inet_sys::InetNamespace) -> Pr
     c.runnable = p.runnable.clone();
     c.futex_parked = p.futex_parked.clone();
     c.mono_lag = p.mono_lag;
+    c.boot_lag = p.boot_lag;
     c
 }
 
