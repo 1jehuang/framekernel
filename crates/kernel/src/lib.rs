@@ -3286,14 +3286,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         let frames = hal::mm::domain_stats(d).0;
         if frames != 0 {
             kprintln!("[rust-kernel] P1 tenant destruction: tenant {d} still holds {frames} frames");
-            // TODO(dove): the rustc-rootfs `syscall_accept` fixture (shm /
-            // snapshot freeze-thaw section) leaves 2 frames charged to the
-            // launch tenant after every session ended; bisected to that
-            // fixture, owner not yet found. Report-only for the `cost`
-            // build (scripts/cost-run.sh) until fixed; strict elsewhere.
-            if !cfg!(feature = "cost") {
-                tenant_left += 1;
-            }
+            // Strict in every build, `cost` included: the rustc-rootfs
+            // `syscall_accept` fixture munmaps PROT_NONE pages, whose frames
+            // `reclaim_leaf` once leaked (charged to the launch tenant).
+            tenant_left += 1;
         }
     }
     for (t, [mounts, dma]) in tenant_ledger::TENANTS_LEDGER.residue() {
