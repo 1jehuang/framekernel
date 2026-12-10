@@ -44,7 +44,8 @@ def check_archive(path, boot, expected):
                 if parts == ['xboot', 'in.img']:
                     raise ValueError(f'boot {boot}: noncanonical receiver image path')
                 continue
-            if seen or not member.isfile():
+            # Match the regular-file flags accepted by guest tarfs.
+            if seen or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
                 raise ValueError(f'boot {boot}: ambiguous receiver image')
             with archive.extractfile(member) as src:
                 if digest(src) != expected:
