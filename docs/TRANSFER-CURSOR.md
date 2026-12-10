@@ -76,3 +76,16 @@ the child exited normally, and both positions ended at 8,192. Three native
 Linux trials also completed the calls but ended below 8,192. The exact-offset
 assertion is a guest policy check, not a native Linux conformance requirement.
 This tests bounded progress in the observed runs, not all thread schedules.
+
+## Regular-file `sendfile`
+
+`3b5176a` uses the same open-description lock order for a regular-file
+output. With an explicit input offset it locks only the output cursor. The
+pipe/socket write path does not acquire these locks. In two-vCPU boots, the
+same static fixture on the earlier EFI missed 146 of 8,192 positioned-source
+records and 321 implicit-source records. On the candidate EFI both modes
+produced 65,536 bytes with every record present exactly once and none torn.
+The short/EOF suite and dual-implicit `copy_file_range` regression passed on
+that EFI as well. The fixture is diagnostic: check the record counts, not
+just its process exit status. These results say nothing about contention
+against pipe or socket writes.
