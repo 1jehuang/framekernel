@@ -5832,6 +5832,7 @@ impl ProcessContext {
     }
 
     fn sys_execve(&mut self, path_ptr: u64) -> i64 {
+        let _cost = hal::cost::scope(hal::cost::OP_EXEC);
         let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -7523,6 +7524,8 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
+    let _cost = hal::cost::scope(hal::cost::OP_FAULT);
+    hal::cost::add(hal::cost::Cost::PageFault, 1);
     let frame = crate::stats::enter();
     let entry_root = paging::active_pml4();
     let (ok, kind) = handle_page_fault_inner(cr2, err);
@@ -8102,6 +8105,12 @@ pub(crate) use hal::ring3_root;
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
+    // Per-op HAL cost attribution (K-p1..K-p5 contracts, perf-op-contract.py).
+    let _cost = hal::cost::scope(if args.nr < hal::cost::NSYS as u64 {
+        args.nr as u16
+    } else {
+        hal::cost::OP_OTHER
+    });
     let frame = crate::stats::enter();
     // Ring 3 was entered on this root behind `ring3_gate`; a plain return
     // must resume on it whatever raw CR3 switches the handler made.

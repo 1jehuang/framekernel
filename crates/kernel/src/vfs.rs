@@ -935,6 +935,7 @@ impl CowVfs {
         v
     }
     pub fn rollback(&mut self, snap: &VfsSnapshot) {
+        let _cost = hal::cost::scope(hal::cost::OP_ROLLBACK);
         let mut s = self.inner.lock();
         s.rollback(snap);
         self.links.store(s.links, Ordering::Release);
