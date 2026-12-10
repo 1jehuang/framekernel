@@ -1122,6 +1122,12 @@ mod kani_proofs {
                 t.mounts.push(m);
             }
         }
+        // Optionally list the root bind last: a later but shorter covering
+        // mount, so only the longest-target rule picks right.
+        if kani::any() {
+            let k = t.mounts.len() - 1;
+            t.mounts.swap(0, k);
+        }
         t
     }
 
@@ -1157,5 +1163,35 @@ mod kani_proofs {
         let path = any_path(2);
         let ren = any_rename();
         check_resolve(&t, &path, ren.as_deref());
+    }
+
+    /// Proof (P1, private tmpfs store): a mount whose (effective) source is
+    /// the private store root, of ANY kind and at any symbolic target, with
+    /// any probe: `resolve_with` reaches the store only through a tmpfs
+    /// mount, and all `prove_resolve_with_contained_symbolic` properties
+    /// hold. Separate harness: the 8-byte store path needs a deeper unwind
+    /// than the general one can afford in memory.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn prove_resolve_private_store_only_via_tmpfs() {
+        let mut t = MountTable::new();
+        let renamed: bool = kani::any();
+        t.mounts.push(Mount {
+            id: 2,
+            parent: 1,
+            target: NormPath::new(any_path(1)).unwrap_or(NormPath::root()),
+            source: NormPath::new(String::from(PRIVATE_ROOT)).unwrap(),
+            source_id: if renamed { Some(7) } else { None },
+            kind: match kani::any::<u8>() % 3 {
+                0 => Kind::Bind,
+                1 => Kind::Proc,
+                _ => Kind::Tmpfs,
+            },
+            flags: 0,
+            prop: Prop::Private,
+            locked: false,
+        });
+        let path = any_path(1);
+        check_resolve(&t, &path, Some(PRIVATE_ROOT));
     }
 }

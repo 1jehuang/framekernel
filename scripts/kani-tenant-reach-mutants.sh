@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Kani mutation gate for the P1 tenant-reach harnesses:
-#   mounts.rs     prove_resolve_with_contained_symbolic
+#   mounts.rs     prove_resolve_with_contained_symbolic, prove_resolve_private_store_only_via_tmpfs
 #   unix_sys.rs   prove_names_only_reach_same_ns (AF_UNIX connect/sendto, so SCM_RIGHTS)
 #   ownership.rs  prove_self_signal_only_reaches_own_threads (kill/tkill/tgkill/rt_sigqueueinfo)
 # Runs on a SCRATCH copy (git archive HEAD), never the shared tree. Base must pass; every mutant must be KILLED.
@@ -15,7 +15,7 @@ cd "$S"
 if command -v justrust >/dev/null 2>&1; then KANI=(justrust verify); else KANI=(cargo kani); fi
 run() { local log=$1; shift; local a=(); for h in "$@"; do a+=(--harness "$h"); done
   "${KANI[@]}" -p kernel --lib "${a[@]}" >"$log" 2>&1; }
-MOUNT=(prove_resolve_with_contained_symbolic)
+MOUNT=(prove_resolve_with_contained_symbolic prove_resolve_private_store_only_via_tmpfs)
 UNIX=(prove_names_only_reach_same_ns)
 SIG=(prove_self_signal_only_reaches_own_threads)
 rc=0
@@ -29,7 +29,9 @@ import sys
 p,a,b=sys.argv[1:]; s=open(p).read(); assert a in s, a; s=s.replace(a,b,1); open(p,'w').write(s)
 PY
   local -n hs=$grp
-  if run "$S/$name.log" "${hs[@]}"; then echo "$name SURVIVED"; rc=1; else echo "$name KILLED"; fi
+  if run "$S/$name.log" "${hs[@]}"; then echo "$name SURVIVED"; rc=1
+  elif grep -q "FAILED (proof failure)" "$S/$name.log"; then echo "$name KILLED"
+  else echo "$name INCONCLUSIVE (OOM/timeout, see log)"; rc=1; fi
   cp "$S/$f.orig" "$S/$f"
 }
 M=crates/kernel/src/mounts.rs
