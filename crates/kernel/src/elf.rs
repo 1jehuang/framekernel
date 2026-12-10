@@ -159,6 +159,15 @@ pub fn load_elf64<I: Image + ?Sized>(image: &I) -> Result<LoadedElf, &'static st
     load_elf64_with_args(image, &["rust-kernel"], &[], None)
 }
 
+/// `AT_RANDOM` payload: exactly two freshly drawn entropy words, nothing
+/// constant (`prove_at_random_is_drawn_entropy`).
+pub(crate) fn at_random_bytes(mut draw: impl FnMut() -> u64) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&draw().to_le_bytes());
+    b[8..].copy_from_slice(&draw().to_le_bytes());
+    b
+}
+
 /// Load a static/PIE ELF64 binary with explicit `argv`, `envp`, and optional `AT_BASE` override.
 pub fn load_elf64_with_args<I: Image + ?Sized>(
     image: &I,
@@ -382,10 +391,10 @@ fn load_elf64_shared<I: Image + ?Sized>(
     //   [USER_STACK_TOP - 48]  "rust-kernel\0" (argv[0] target)
     //   [user_rsp]             argc=1, argv[0], NULL, envp[0]=NULL, auxv (AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_RANDOM, AT_NULL)
     let rand_addr = USER_STACK_TOP - 32;
-    let rand_bytes: [u8; 16] = [
-        0x42, 0x19, 0xa7, 0x3c, 0x88, 0xf1, 0x05, 0xd4, 0x91, 0x2b, 0x6e, 0x50, 0xc3, 0x7a, 0xe8,
-        0x11,
-    ];
+    // Fresh per-exec entropy: glibc/musl derive the stack canary and
+    // pointer guard from these bytes, so a constant would be shared by every
+    // process, tenant and snapshot clone.
+    let rand_bytes = at_random_bytes(hal::rng::hardware_entropy_u64);
     hal::uaccess::copy_to_user(rand_addr, &rand_bytes)
         .map_err(|_| "failed to write AT_RANDOM bytes")?;
 
@@ -900,5 +909,38 @@ mod kani_proofs {
                 }
             }
         }
+    }
+}
+
+#[cfg(kani)]
+mod at_random_proofs {
+    /// Every AT_RANDOM byte comes from the two drawn words: distinct draws
+    /// give distinct canaries, and no fixed vector can be returned for all.
+    #[kani::proof]
+    fn prove_at_random_is_drawn_entropy() {
+        let (a, b): (u64, u64) = (kani::any(), kani::any());
+        let mut n = 0;
+        let out = super::at_random_bytes(|| {
+            n += 1;
+            if n == 1 { a } else { b }
+        });
+        assert!(n == 2);
+        assert!(u64::from_le_bytes(out[..8].try_into().unwrap()) == a);
+        assert!(u64::from_le_bytes(out[8..].try_into().unwrap()) == b);
+    }
+}
+
+#[cfg(test)]
+mod at_random_tests {
+    #[test]
+    fn at_random_differs_per_draw() {
+        let mut x = 0u64;
+        let mut d = || {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x
+        };
+        let a = super::at_random_bytes(&mut d);
+        let b = super::at_random_bytes(&mut d);
+        assert_ne!(a, b);
     }
 }
