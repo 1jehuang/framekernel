@@ -6,12 +6,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RK_LEASES=1 "$ROOT/scripts/run-qemu-rustc-smp4.sh"
 LOG="${RUSTC_QEMU_SERIAL_LOG:-${RUSTC_QEMU_RUN_DIR:-$ROOT/target}/qemu-rustc.serial.log}"
-line=$(grep -F 'thread leases: taken=' "$LOG" | head -n1 || true)
-taken=$(sed -nE 's/.* taken=([0-9]+).*/\1/p' <<<"$line")
-if [[ -z "$taken" || "$taken" -eq 0 ]]; then
-  echo "FAIL: no thread lease taken (${line:-no lease line})" >&2
-  exit 1
-fi
+line=$(LC_ALL=C awk '/^\[rust-kernel\] thread leases:/ {
+    seen++; sub(/\r$/, "")
+    if ($0 ~ /^\[rust-kernel\] thread leases: taken=[1-9][0-9]* fault_merges=[0-9]+ in_place=[0-9]+ miss=\[([0-9]+(, [0-9]+)*)?\] golden status=0$/) { valid++; print }
+  } END { exit !(seen == 1 && valid == 1) }' "$LOG") ||
+  { echo "FAIL: missing, duplicate or invalid thread lease result" >&2; exit 1; }
 grep -Fq 'cgroup cpu acceptance:' "$LOG" || { echo "FAIL: cgroup golden" >&2; exit 1; }
 # Step 4: kill/exit/exec while a sibling runs leased (reclaim waits).
 LC_ALL=C awk '/^\[rust-kernel\] thread lease teardown:/ {
