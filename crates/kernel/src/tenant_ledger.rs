@@ -28,6 +28,19 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// Tenant ids, shared with the HAL memory charge domains (`0` = none).
 pub const TENANTS: usize = hal::mm::CHARGE_DOMAINS;
 
+/// Charge domain `0` is "none" and `DEFAULT_DOMAIN` (1) is the kernel/boot
+/// domain (kernel page tables, boot self-test address spaces, and sessions
+/// started without a tenant binding). Only `2..TENANTS` are tenant domains:
+/// the per-tenant frame audit covers exactly these.
+pub const fn is_tenant_domain(d: u8) -> bool {
+    d > hal::mm::DEFAULT_DOMAIN && (d as usize) < TENANTS
+}
+
+/// Every tenant domain, for the teardown audit.
+pub fn tenant_domains() -> impl Iterator<Item = u8> {
+    (0..TENANTS as u8).filter(|&d| is_tenant_domain(d))
+}
+
 /// Non-memory resource kinds attributed per tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -276,6 +289,18 @@ mod tests {
         assert_eq!(l.residue().count(), 0);
     }
 
+    #[test]
+    fn tenant_domains_exclude_kernel_domain() {
+        assert!(!is_tenant_domain(0));
+        assert!(!is_tenant_domain(hal::mm::DEFAULT_DOMAIN));
+        assert!(is_tenant_domain(hal::mm::DEFAULT_DOMAIN + 1));
+        assert!(!is_tenant_domain(TENANTS as u8));
+        // The audit visits every id that can carry a tenant.
+        assert_eq!(tenant_domains().count(), TENANTS - 2);
+        assert_eq!(tenant_domains().next(), Some(2));
+        assert_eq!(tenant_domains().last(), Some(TENANTS as u8 - 1));
+    }
+
     /// Exit, cancel (explicit drop), crash (panic unwind) and OOM kill all
     /// drop the process's mount table; each path returns the charge, and a
     /// drop after `destroy` (teardown raced the drop) never underflows.
@@ -343,6 +368,14 @@ mod tests {
 #[cfg(kani)]
 mod kani_tenant_ledger {
     use super::*;
+
+    /// The audit's skip of the kernel domain can never hide a tenant:
+    /// tenant ids are exactly `2..TENANTS`.
+    #[kani::proof]
+    fn prove_tenant_domain_excludes_kernel() {
+        let d: u8 = kani::any();
+        assert_eq!(is_tenant_domain(d), d >= 2 && (d as usize) < TENANTS);
+    }
 
     fn any_ok_word() -> u64 {
         let w: u64 = kani::any();

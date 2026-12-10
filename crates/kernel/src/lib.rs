@@ -3273,9 +3273,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // Per-tenant attribution: after every session ended, no tenant (charge
     // domain) still holds a frame, mount or DMA grant.
     let mut tenant_left = 0usize;
-    // Domain DEFAULT_DOMAIN is the boot/kernel domain (self-test address
-    // spaces), not a tenant.
-    for d in (hal::mm::DEFAULT_DOMAIN + 1)..hal::mm::CHARGE_DOMAINS as u8 {
+    // Tenant domains only: DEFAULT_DOMAIN is the kernel/boot domain.
+    for d in tenant_ledger::tenant_domains() {
         let frames = hal::mm::domain_stats(d).0;
         if frames != 0 {
             kprintln!("[rust-kernel] P1 tenant destruction: tenant {d} still holds {frames} frames");
