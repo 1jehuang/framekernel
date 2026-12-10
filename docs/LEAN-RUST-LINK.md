@@ -117,11 +117,10 @@ Phase 2b adds the following, all proven from the extracted code:
 
 - `addThread_ok` / `becomeAware_ok`: the thread census and its u32 bound. They preserve the invariant `Inv`: while an unaware thread exists, no flush is pending.
 - `call_total` / `drain_total` / `snapshot_total`: under explicit no-overflow bounds the ops return Ok, with no panic and no errno.
-- `casMap_cost`, `rk_cShare_extracted` and `rk_cSnap_extracted`: the cost constants of the Tenancy instance `rk` are the costs of the extracted ops. `lcode` is proven equal by `linuxRunM_matches_mirror`.
+- `casMap_cost`, `rk_cShare_extracted` and `rk_cSnap_extracted`: the cost constants of the Tenancy instance `rk` are the costs of the extracted ops. `rk.lcode` is now defined as `linuxRunP`, the `M` to `Prog` embedding that `scripts/sidedoor_ops_lean.py` generates from the same Rust `linux_run` body as `linuxRunM` (`rk_lcode_extracted` is `rfl`). `linuxRunP_eq` shows it is, op by op, the phase-1 term, and `linuxRunM_embed` that the monadic op costs exactly its embedding.
 - `addC_eq_release`: every Ok result of checked arithmetic equals the wrapping release result. So the Ok-run theorems also hold for release builds on the same inputs, and the `*_total` bounds characterise those inputs.
 
 Not yet linked:
-- `rk.lcode` is still the phase-1 `Prog` term, which is proven cost-equal to the extracted op rather than replaced by it. Replacing it needs an `M` to `Prog` embedding.
 - Release builds on inputs that actually overflow are out of scope.
 
 ## Composed tenant isolation (`FormLang/RustIsolation.lean`)

@@ -473,8 +473,7 @@ theorem addC_eq_release {bd x y r : Nat} {s s' : W} (h : run (addC bd x y) s = (
 (the extractor's fail-closed `embed`). It is the phase-1 Linux tier *by
 definition*, and its `Prog` cost is exactly what the monadic op charges. -/
 
-theorem rk_lcode_extracted : RustLink.rk.lcode = linuxRunP := by
-  funext op; cases op <;> rfl
+theorem rk_lcode_extracted : RustLink.rk.lcode = linuxRunP := rfl
 
 theorem linuxRunM_embed (op : LinuxOp) (b : Nat) :
     Eff (linuxRunM op b) (cost HalM (linuxRunP op) ()) := by

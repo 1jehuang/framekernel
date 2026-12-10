@@ -35,7 +35,7 @@ PY
 echo "[lean-link] lake build RkProofs (proofs/lean)"
 (cd "$LEAN" && lake build RkProofs >/dev/null)
 ax=$(cd "$LEAN" && printf 'import RkProofs\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
-  "$(for t in linux_run_exact rk_linux_zero_cost check_sound restrict_sub rk_cap_tenant_scoped \
+  "$(for t in linux_run_exact linuxRunP_eq linuxRunP_exact rk_linux_zero_cost check_sound restrict_sub rk_cap_tenant_scoped \
       rk_share_public_only rk_cross_tenant_flush_unskippable snapshotCost_le rk_snapshot_o1 \
       restoreOk_owner rk_restore_owner_only shared_always_flushes unaware_always_flushes \
       rk_unaware_linux_only linuxRef_cost rk_quota_bounds_aware; do echo "#print axioms FormLang.RustLink.$t"; done)" \
@@ -71,7 +71,7 @@ cp -r "$LEAN/.lake/packages/form-lang/.lake/build/lib/lean/FormLang/." "$tmp/For
 cp "$LEAN/.lake/packages/form-lang/.lake/build/lib/lean/FormLang.olean" "$tmp/" 2>/dev/null || true
 cp "$LEAN/.lake/build/lib/lean/RkProofs/"*.olean "$tmp/RkProofs/"
 for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation EndToEnd; do cp "$LEAN/RkProofs/$f.lean" "$tmp/RkProofs/"; done
-CHAIN=(RustSidedoorGen RustLink RustRuntime RustSidedoorOps RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation EndToEnd)
+CHAIN=(RustSidedoorGen RustRuntime RustSidedoorOps RustLink RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation EndToEnd)
 relean() {  # regenerate from the given env, then recompile the chain; 0 = all proofs hold
   env "$@" SIDEDOOR_LEAN_OUT="$tmp/RkProofs/RustSidedoorGen.lean" SIDEDOOR_PINS="$tmp/pins.txt" \
     python3 "$X" --write >/dev/null 2>&1 || return 2
