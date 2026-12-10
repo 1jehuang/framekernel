@@ -221,3 +221,60 @@ fn unlink_after_rename_keeps_the_displaced_bytes_until_last_close() {
     assert_eq!(&*v.read_file("/tmp", "dst").unwrap(), b"new");
     assert_eq!(v.usage().bytes, 7);
 }
+
+#[test]
+fn last_close_racing_rename_never_loses_a_name_or_double_charges() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    let mut parent = CowVfs::new(8);
+    parent.write_file("/tmp", "dst", b"base").unwrap();
+    for round in 0..34 {
+        let mut child = parent.fork();
+        child.set_max_inodes(1);
+        child.write_file("/tmp", "src", b"new").unwrap();
+        let (key, token) = child.open_handle("/tmp/dst").unwrap();
+        let gate = Barrier::new(2);
+        let result = thread::scope(|scope| {
+            let gate = &gate;
+            scope.spawn(move || {
+                if round != 0 {
+                    gate.wait();
+                }
+                drop(token);
+                if round == 0 {
+                    gate.wait();
+                }
+            });
+            // Force both linear orders, then race the same real operations.
+            if round != 1 {
+                gate.wait();
+            }
+            let r = child.rename("/tmp", "src", "dst", false);
+            if round == 1 {
+                gate.wait();
+            }
+            r
+        });
+        if round == 0 {
+            assert_eq!(result, Ok(()));
+        }
+        if round == 1 {
+            assert_eq!(result, Err(VfsError::QuotaExceeded));
+        }
+        if result != Ok(()) {
+            assert_eq!(result, Err(VfsError::QuotaExceeded));
+            assert_eq!(&*child.read_file("/tmp", "src").unwrap(), b"new");
+            assert_eq!(&*child.read_file("/tmp", "dst").unwrap(), b"base");
+            child.rename("/tmp", "src", "dst", false).unwrap();
+        }
+        assert_eq!(&*child.read_file("/tmp", "dst").unwrap(), b"new");
+        assert_eq!(
+            child.read_file("/tmp", "src").err(),
+            Some(VfsError::NotFound)
+        );
+        assert_eq!((child.usage().inodes, child.usage().bytes), (1, 3));
+        assert!(child.orphan_payload(&key).is_none());
+        assert_eq!(&*parent.read_file("/tmp", "dst").unwrap(), b"base");
+    }
+}
