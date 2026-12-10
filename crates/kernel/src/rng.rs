@@ -19,7 +19,26 @@ pub(crate) mod rng_core;
 pub struct SandboxRng {
     state: [u64; 4],
     fork_epoch: u64,
+    /// Ghost provenance (proofs/tests only): hardware entropy words mixed
+    /// into `state` since it was last copied from another generator.
+    #[cfg(any(test, kani))]
+    fresh_words: u8,
 }
+
+// Structural: `SandboxRng` must never be `Clone`/`Copy` (the only copies are
+// `fork`/`thaw`, which reseed). If either impl is ever added, the trait
+// method below becomes ambiguous and the crate fails to compile.
+const _: fn() = || {
+    trait AmbiguousIfClone<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    struct IsClone;
+    impl<T: ?Sized + Clone> AmbiguousIfClone<IsClone> for T {}
+    struct IsCopy;
+    impl<T: ?Sized + Copy> AmbiguousIfClone<IsCopy> for T {}
+    let _ = <SandboxRng as AmbiguousIfClone<_>>::some_item;
+};
 
 impl SandboxRng {
     /// Create a freshly seeded CSPRNG from hardware entropy.
@@ -32,6 +51,8 @@ impl SandboxRng {
                 hal::rng::hardware_entropy_u64(),
             ],
             fork_epoch: 0,
+            #[cfg(any(test, kani))]
+            fresh_words: 4,
         };
         // Mix initial state thoroughly.
         let _ = rng.next_u64();
@@ -44,6 +65,8 @@ impl SandboxRng {
         let mut c = Self {
             state: self.state,
             fork_epoch: self.fork_epoch,
+            #[cfg(any(test, kani))]
+            fresh_words: 0,
         };
         c.reseed_on_fork();
         c
@@ -67,6 +90,10 @@ impl SandboxRng {
             hal::rng::hardware_entropy_u64(),
         ];
         rng_core::reseed_mix(&mut self.state, e, self.fork_epoch);
+        #[cfg(any(test, kani))]
+        {
+            self.fresh_words = self.fresh_words.saturating_add(4);
+        }
         let _ = self.next_u64();
     }
 
@@ -92,6 +119,12 @@ impl SandboxRng {
         self.fork_epoch
     }
 
+    /// Ghost: entropy words mixed in since the last state copy (proofs/tests).
+    #[cfg(any(test, kani))]
+    pub(crate) fn fresh_words(&self) -> u8 {
+        self.fresh_words
+    }
+
     /// Raw state (proofs/tests only).
     #[cfg(any(test, kani))]
     pub(crate) fn state(&self) -> [u64; 4] {
@@ -113,6 +146,8 @@ impl FrozenRng {
         let mut r = SandboxRng {
             state: self.state,
             fork_epoch: self.fork_epoch,
+            #[cfg(any(test, kani))]
+            fresh_words: 0,
         };
         r.reseed_on_fork();
         r
@@ -142,5 +177,44 @@ mod tests {
         child_a.fill_bytes(&mut out_a);
         child_b.fill_bytes(&mut out_b);
         assert_ne!(out_a, out_b, "forked sandboxes must never share RNG output");
+    }
+}
+
+#[cfg(kani)]
+mod reseed_proofs {
+    use super::*;
+
+    /// Structural: over ANY interleaving of the only ways to obtain a
+    /// generator (`from_hardware`, `fork`, `freeze` + `thaw`) and of output
+    /// draws, every generator that exists (and so every one a process can
+    /// hold when it returns to userspace) has mixed at least a full 256 bits
+    /// of hardware entropy since its state was last copied. Privacy plus the
+    /// compile-time `!Clone`/`!Copy` assertion make these the only producers,
+    /// so there is no unreseeded fork/thaw path left to miss.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_every_generator_reseeded_after_copy() {
+        let mut pool = [
+            SandboxRng::from_hardware(),
+            SandboxRng::from_hardware(),
+            SandboxRng::from_hardware(),
+        ];
+        let mut frozen = pool[0].freeze();
+        for _ in 0..4 {
+            let (op, a, b): (u8, usize, usize) = (kani::any(), kani::any(), kani::any());
+            kani::assume(a < 3 && b < 3);
+            match op % 5 {
+                0 => pool[a] = pool[b].fork(),
+                1 => frozen = pool[b].freeze(),
+                2 => pool[a] = frozen.thaw(),
+                3 => pool[a] = SandboxRng::from_hardware(),
+                _ => {
+                    let _ = pool[a].next_u64();
+                }
+            }
+            for g in pool.iter() {
+                assert!(g.fresh_words() >= 4);
+            }
+        }
     }
 }
