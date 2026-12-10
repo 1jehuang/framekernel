@@ -137,10 +137,56 @@ struct Parked {
     regs: UserRegs,
 }
 
+/// A parked task's heap slot. The box outlives its task: [`unpark`] keeps
+/// the emptied box in `Sched::spare` and [`park`] refills it, so a
+/// yield/switch round trip allocates nothing (K-p4).
+struct ParkSlot(Box<Option<Parked>>);
+
+impl ParkSlot {
+    fn new(p: Parked) -> Self {
+        Self(Box::new(Some(p)))
+    }
+}
+
+impl core::ops::Deref for ParkSlot {
+    type Target = Parked;
+    fn deref(&self) -> &Parked {
+        self.0.as_ref().as_ref().expect("parked slot holds a task")
+    }
+}
+
+impl core::ops::DerefMut for ParkSlot {
+    fn deref_mut(&mut self) -> &mut Parked {
+        self.0.as_mut().as_mut().expect("parked slot holds a task")
+    }
+}
+
+/// Park `p` under `pid`, reusing the spare slot when there is one.
+fn park(s: &mut Sched, pid: i64, p: Parked) {
+    let slot = match s.spare.take() {
+        Some(mut b) => {
+            *b = Some(p);
+            ParkSlot(b)
+        }
+        None => ParkSlot::new(p),
+    };
+    s.parked.insert(pid, slot);
+}
+
+/// Remove `pid`'s parked task, keeping its emptied box as the spare.
+fn unpark(s: &mut Sched, pid: i64) -> Option<Parked> {
+    let ParkSlot(mut b) = s.parked.remove(&pid)?;
+    let p = b.take();
+    s.spare = Some(b);
+    p
+}
+
 pub(super) struct Sched {
     /// Boxed: a by-value `Parked` (~7 KiB) made every B-tree node op a
     /// multi-KiB debug frame on the syscall stack (#DF overflow).
-    parked: BTreeMap<i64, Box<Parked>>,
+    parked: BTreeMap<i64, ParkSlot>,
+    /// Emptied park slot kept for the next [`park`] (no alloc per switch).
+    spare: Option<Box<Option<Parked>>>,
     rq: RunQueue,
     /// While the BSP halts in `pick`: the wake deadline it armed (`None`:
     /// tickless, no timer). A new earlier block deadline must re-arm it.
@@ -478,6 +524,7 @@ impl Sched {
 static SIGNAL_HINT: AtomicU64 = AtomicU64::new(0);
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     parked: BTreeMap::new(),
+    spare: None,
     rq: RunQueue::new(),
     bsp_idle: None,
     zombies: Vec::new(),
@@ -951,7 +998,7 @@ pub fn ap_dispatch() {
                 hal::trap::set_ap_preempt_tick(AP_TICK, false);
                 return;
             };
-            let n = s.parked.remove(&k.0).expect("runnable task is parked");
+            let n = unpark(&mut s, k.0).expect("runnable task is parked");
             let pml4 = n.proc.task.pml4;
             s.switches += 1;
             on_cpu(&mut s, &n.proc);
@@ -1158,7 +1205,7 @@ fn switch_out_body(
     cur.flush_wbuf();
     drain_pipe_wakes(&mut s);
     let pid = cur.pid;
-    s.parked.insert(pid, Box::new(Parked { proc: cur, regs }));
+    park(&mut s, pid, Parked { proc: cur, regs });
     if !preempt && s.doom[cpu] == Some(pid) {
         // SIGKILLed from another CPU before a Ring 3 tick: retire it now,
         // off its own page tables.
@@ -1184,7 +1231,7 @@ fn switch_out_body(
             pid
         }
     };
-    let Parked { proc, regs } = *s.parked.remove(&next).expect("runnable task is parked");
+    let Parked { proc, regs } = unpark(&mut s, next).expect("runnable task is parked");
     let pml4 = proc.task.pml4;
     on_cpu(&mut s, &proc);
     *g = Some(proc);
@@ -1663,7 +1710,7 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
     child_regs.rax = 0;
     s.parked.insert(
         pid,
-        Box::new(Parked {
+        ParkSlot::new(Parked {
             proc: child,
             regs: child_regs,
         }),
@@ -1716,7 +1763,7 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     let ppid = parent.pid;
     s.rq.block((ppid, 0), &[WaitOn::VforkDone(pid)], None);
     s.parked
-        .insert(ppid, Box::new(Parked { proc: parent, regs }));
+        .insert(ppid, ParkSlot::new(Parked { proc: parent, regs }));
     // The child runs first, on this CPU.
     s.rq.run_on(hal::percpu::cpu_id(), (pid, 0), now_ns());
     s.switches += 1;
@@ -1790,7 +1837,7 @@ pub(super) fn clone_vm_process(
     }
     s.parked.insert(
         pid,
-        Box::new(Parked {
+        ParkSlot::new(Parked {
             proc: child,
             regs: child_regs,
         }),
@@ -2109,7 +2156,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         teardown_space(&mut s, dead.pid, &mut dead.task, base);
         return SyscallAction::Exit(AP_IDLE_EXIT);
     };
-    let n = s.parked.remove(&next).expect("runnable task is parked");
+    let n = unpark(&mut s, next).expect("runnable task is parked");
     let pml4 = n.proc.task.pml4;
     teardown_space(&mut s, dead.pid, &mut dead.task, pml4);
     s.switches += 1;
@@ -2532,6 +2579,7 @@ mod reseed_tests {
     pub(super) fn empty_sched() -> Sched {
         Sched {
             parked: BTreeMap::new(),
+            spare: None,
             rq: RunQueue::new(),
             bsp_idle: None,
             zombies: Vec::new(),
