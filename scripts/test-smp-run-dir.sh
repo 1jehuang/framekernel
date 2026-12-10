@@ -25,6 +25,13 @@ if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo 'accepted stale lease recei
 : > "$tmp/target/$log"
 cp "$tmp/markers" "$RUSTC_QEMU_RUN_DIR/$log"
 "$tmp/scripts/run-qemu-smp4-leases.sh"
+for bad in 'golden status=1' 'golden status=0extra'; do
+  sed "s/golden status=0/$bad/" "$tmp/markers" > "$RUSTC_QEMU_RUN_DIR/$log"
+  if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo "accepted $bad" >&2; exit 1; fi
+done
+cp "$tmp/markers" "$RUSTC_QEMU_RUN_DIR/$log"
+grep 'thread leases:' "$tmp/markers" >> "$RUSTC_QEMU_RUN_DIR/$log"
+if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo 'accepted duplicate lease result' >&2; exit 1; fi
 for bad in 'reclaimed=3' 'reclaimed=0' 'reclaimed=4extra'; do
   sed "s/reclaimed=4/$bad/" "$tmp/markers" > "$RUSTC_QEMU_RUN_DIR/$log"
   if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo "accepted $bad" >&2; exit 1; fi

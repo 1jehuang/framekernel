@@ -148,12 +148,18 @@ def check(abi, tasks):
     if zb >= 0 and "may_reach_zombie(" not in ko[zb: zb + 200]:
         errs.append("kill_other: zombie lookup must be filtered by may_reach_zombie")
     pw = fn_body(tasks, "prepare_wait", errs)
-    if "z.0 == me" not in pw or "parent == me" not in pw or "e.1 == me" not in pw:
+    predicates = (".position(|z| z.0 == me && (matches(z.1) || z.3 == vwant))",
+                  ".any(|p| p.proc.task.parent == me && matches(p.proc.pid))",
+                  ".any(|e| e.1 == me && matches(e.0))")
+    if not all(p in pw for p in predicates):
         errs.append("prepare_wait: must match only the caller's own children")
     return errs
 
 
 MUTANTS = [
+    (TASKS, "parent == me && matches(p.proc.pid)", "parent == me || matches(p.proc.pid)", "parked wait weakens ownership"),
+    (TASKS, "e.1 == me && matches(e.0)", "e.1 == me || matches(e.0)", "running wait weakens ownership"),
+    (TASKS, "z.0 == me && (matches(z.1) || z.3 == vwant)", "(z.0 == me && matches(z.1)) || z.3 == vwant", "virtual zombie pid skips parent check"),
     (TASKS, "p.proc.task.ns == ns && p.proc.task.pgid == group", "p.proc.task.pgid == group", "PGID hits parked peer namespace"),
     (TASKS, "pid != cur.pid && n == ns && pgid == group", "pid != cur.pid && pgid == group", "PGID hits running peer namespace"),
     (ABI, "pid != 0 && pid != self.vpid {", "false {", "setpgid changes group on foreign pid request"),

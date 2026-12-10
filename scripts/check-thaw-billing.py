@@ -27,5 +27,14 @@ def accepted(log):
             and total >= thaw + ru)
 
 
-if __name__ == '__main__' and not accepted(Path(sys.argv[1]).read_bytes()):
-    sys.exit('missing or inconsistent thaw billing measurements')
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('receipt', type=Path)
+    args = parser.parse_args()
+    try:
+        valid = accepted(args.receipt.read_bytes())
+    except OSError as exc:
+        sys.exit(f'unreadable thaw billing receipt: {exc}')
+    if not valid:
+        sys.exit('missing or inconsistent thaw billing measurements')

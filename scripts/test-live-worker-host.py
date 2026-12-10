@@ -29,6 +29,12 @@ class HostChallenge(unittest.TestCase):
             exchange(peer)
         self.assertEqual(peer.sent, (2, 3, 4, 5))
 
+    def test_ambiguous_response_rejected(self):
+        for field in (b'"id": 2.0', b'"id": 99, "id": 2'):
+            data = transcript(range(2, 6)).replace(b'"id": 2', field, 1)
+            with self.subTest(field=field), patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
+                exchange(Peer(data))
+
     def test_replay_rejected(self):
         with patch('secrets.randbelow', side_effect=range(4, 8)), self.assertRaises(ValueError):
             exchange(Peer(transcript(range(2, 6))))

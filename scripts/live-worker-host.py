@@ -8,6 +8,13 @@ import sys
 from pathlib import Path
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError('duplicate worker response field')
+    return fields
+
+
 def exchange(stream):
     if stream.readline(32) != b'RESTORED\n':
         raise ValueError('expected post-reap rebind readiness')
@@ -18,7 +25,10 @@ def exchange(stream):
         expected = dict(type='result', id=nonce, output='    1\tframekernel-read-peer\n',
                         title=None, metadata=None, images=[], error=None)
         row = stream.readline(513)
-        if len(row) > 512 or not row.endswith(b'\n') or json.loads(row) != expected:
+        if len(row) > 512 or not row.endswith(b'\n'):
+            raise ValueError('invalid worker response framing')
+        result = json.loads(row, object_pairs_hook=unique_fields)
+        if result != expected or type(result['id']) is not int:
             raise ValueError('restored worker challenge response mismatch')
     print('host verified restored worker RPC ids:', *ids, flush=True)
 

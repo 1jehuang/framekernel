@@ -26,6 +26,14 @@ class Verdict(unittest.TestCase):
             self.assertTrue(passed(33, table))
             self.assertFalse(passed(33, table, expected))
 
+    def test_optional_xfail_receipt(self):
+        header = 'LTP xfail-list /dev/null fd=3 bytes=0 errno=0'
+        case = 'LTP first PASS'
+        summary = 'LTP summary pass=1 fail=0 xfail=0 xpass=0 total=1'
+        self.assertTrue(passed(33, [header, case, summary]))
+        for prefix in ([header, header, case], [case, header], ['LTP xfail-list broken', case]):
+            self.assertFalse(passed(33, [*prefix, summary]))
+
     def test_guest_exit_and_table(self):
         case = 'LTP link_hard   PASS'
         summary = 'LTP summary pass=1 fail=0 xfail=0 xpass=0 total=1'

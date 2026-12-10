@@ -47,7 +47,7 @@ class WorkerEvidence(unittest.TestCase):
         manifest = {'schema': 2, 'revision': revision, 'artifacts': {},
                     'serial_markers': ['strict PASS']}
         receipts = b''.join(b'[rust-kernel] scripted acceptance ' + label + b' passed\r\n'
-                            for label in (b'46-proc-fd-display', b'46-proc-task-dirs',
+                            for label in (b'46-mount-ns', b'46-orphan-teardown', b'46-proc-fd-display', b'46-proc-task-dirs',
                                           b'46-rooted-handle', b'47-bwrap'))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

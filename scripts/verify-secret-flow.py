@@ -144,8 +144,12 @@ def check(files):
             )
             if not ok:
                 errs.append(f"image_io::{name}: unrecognized sealing key use")
-        if not re.search(r"\bseal_k\.fill\(0\);\s*core::hint::black_box\(&seal_k\);", b):
-            errs.append(f"image_io::{name}: stack copy of the key is not wiped")
+        operation = ("let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);"
+                     if name == "export" else "let opened = snapshot_seal::open(&seal_k, tenant, sealed);")
+        sequence = ("let (mut seal_k, tenant) = seal_key(principal);", operation,
+                    "seal_k.fill(0);", "core::hint::black_box(&seal_k);")
+        if not re.search(r"\s*".join(map(re.escape, sequence)), b):
+            errs.append(f"image_io::{name}: expected uninterrupted derivation, use and observed wipe")
     # snapshot_seal: key reaches only the HMAC constructor.
     ss = src[SEAL_RS]
     sinks = {"seal_owned": ("hmac_sha256", ","), "open": ("mac", ","),
@@ -166,6 +170,12 @@ def check(files):
 
 
 MUTANTS = [
+    (IMAGE_IO, "let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);",
+     "let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE); if sealed.is_none() { return Err(-ENOMEM); }",
+     "export error returns before wipe"),
+    (IMAGE_IO, "let opened = snapshot_seal::open(&seal_k, tenant, sealed);",
+     "let opened = snapshot_seal::open(&seal_k, tenant, sealed); if opened.is_err() { return Err(-EINVAL); }",
+     "import error returns before wipe"),
     ('crates/kernel/src/linux_abi.rs', 'matches!(args.a2, RK_SNAP_EXPORT | RK_SNAP_IMPORT)',
      'matches!(args.a2, RK_SNAP_EXPORT)', 'unassigned import reaches usercopy'),
     (IMAGE_IO, "tenant_key(root, principal.get())", "tenant_key(root, 1)", "fixed principal KDF"),

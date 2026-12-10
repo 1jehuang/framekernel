@@ -36,6 +36,15 @@ class FootprintReplay(unittest.TestCase):
                 self.assertIn(diagnostic, result.stderr)
                 self.assertEqual(result.stdout, '')
 
+    def test_guest_counters_require_ascii_digits(self):
+        receipt = RECEIPT.read_text()
+        for text, replacement in [('roots=2', 'roots=２'), ('frames=', 'frames=０')]:
+            with self.subTest(field=text):
+                self.assertIn(text, receipt)
+                result = self.check(receipt.replace(text, replacement, 1))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+
     def test_worker_failure_overrides_pass(self):
         rows = RECEIPT.read_text().splitlines()
         failure = 'LIVE-WORKER-FAIL line=64 Device or resource busy'

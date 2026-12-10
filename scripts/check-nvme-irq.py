@@ -7,8 +7,8 @@ error = 'FAIL: expected one complete exercised NVMe IRQ receipt'
 row = None
 with open(sys.argv[1], 'rb') as serial:
     for line in serial:
-        if line.startswith(prefix):
-            if row is not None or not line.endswith(b'\n'):
+        if prefix in line:
+            if not line.startswith(prefix) or row is not None or not line.endswith(b'\n'):
                 sys.exit(error)
             row = line[:-1].removesuffix(b'\r')
 match = re.fullmatch(re.escape(prefix) +

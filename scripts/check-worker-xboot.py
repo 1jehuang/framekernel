@@ -6,7 +6,7 @@ from pathlib import Path
 
 def events(path):
     with path.open('rb') as log:
-        return [line.rstrip().decode('ascii') for line in log
+        return [line.removesuffix(b'\n').removesuffix(b'\r').decode('ascii') for line in log
                 if line.startswith((b'LIVE-', b'WORKER-XBOOT-', b'XBOOT-LOCAL-IMPORT', b'XBOOT-IMPORT'))]
 
 
@@ -43,9 +43,17 @@ def accepted(run, scale=False):
                   rf'LIVE-RESTORED worker={source[2]} original={source[2]}\n'
                   r'WORKER-XBOOT-PASS')
     rejection = ready.splitlines() + ['XBOOT-IMPORT handle=-1 errno=22', 'WORKER-XBOOT-REJECTED']
-    return bool(re.fullmatch(transcript, restored) and
-                all(events(run / f'{tag}.log') == rejection
-                    for tag in ('wrongkey', 'runtime', 'peer', 'stale_base')))
+    if not re.fullmatch(transcript, restored):
+        return False
+    seen = set()
+    for tag in ('wrongkey', 'runtime', 'peer', 'stale_base'):
+        path = run / f'{tag}.log'
+        stat = path.stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in seen or events(path) != rejection:
+            return False
+        seen.add(identity)
+    return True
 
 
 if __name__ == '__main__':

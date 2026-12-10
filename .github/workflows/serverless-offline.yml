@@ -41,6 +41,7 @@ jobs:
           bash scripts/test-qemu-guest-verdict.sh
           bash scripts/test-iommu-required-verdict.sh
           bash scripts/test-iommu-ledger-verdict.sh
+          python3 scripts/test-iommu-input-digests.py
           python3 scripts/test-nvme-timeout-media.py
           bash scripts/test-qemu-cpu-args.sh
           bash scripts/test-qemu-smap-gate.sh
@@ -50,6 +51,8 @@ jobs:
           bash scripts/test-smp-run-dir.sh
           python3 scripts/test-noinvpcid-log.py
           python3 scripts/test-nmi-receipt.py
+          python3 scripts/test-smp4-ring3.py
+          python3 scripts/test-smt-receipt.py
           python3 scripts/test-memcg-pressure.py
           python3 scripts/check-memcg-pressure.py --require-post-reap --require-weights docs/evidence/memcg-peer-333e83f/events.txt
       - name: Worker mode, serial provenance, and required lifecycle receipts

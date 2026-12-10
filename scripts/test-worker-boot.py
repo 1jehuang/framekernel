@@ -1,5 +1,7 @@
 import io
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 import unittest
 
@@ -60,6 +62,41 @@ class ColdBoot(unittest.TestCase):
             bad[-1][field] = value
             with self.assertRaises(ValueError): evaluate(bad)
         with self.assertRaises(ValueError): evaluate(rows[:99], 99)
+
+
+class ColdBootCLI(unittest.TestCase):
+    def run_receipt(self, rows):
+        payload = '\n'.join([','.join(GATE['HEADER']), *rows]) + '\n'
+        return subprocess.run(
+            [sys.executable, Path(__file__).with_name('check-worker-boot.py'), '-', '--planned', '100'],
+            input=payload, text=True, capture_output=True, check=False,
+        )
+
+    def setUp(self):
+        self.rows = [','.join(map(str, row)) for row in receipt(range(1, 101))]
+
+    def test_intact_prints_four_percentiles(self):
+        result = self.run_receipt(self.rows)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            'provision_to_handoff: p50_ns=5 p99_ns=5',
+            'handoff_to_ready: p50_ns=50 p99_ns=99',
+            'ready_to_result: p50_ns=3 p99_ns=3',
+            'provision_to_result: p50_ns=58 p99_ns=107',
+        ])
+
+    def test_invalid_prints_no_percentiles(self):
+        for reason, tail in [
+            ('malformed CSV', ['99,10,15,115,118,"matched']),
+            ('missing result timestamp', ['99,10,15,115,,matched']),
+            ('missing sample', []),
+        ]:
+            with self.subTest(reason=reason):
+                result = self.run_receipt(self.rows[:-1] + tail)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('invalid cold boot evidence:', result.stderr)
+                self.assertNotRegex(result.stderr, r'p(?:50|99)_ns=')
 
 
 if __name__ == '__main__':

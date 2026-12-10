@@ -34,6 +34,14 @@ class WorkerBoot(unittest.TestCase):
             self.write('receiver', bad)
             self.assertFalse(accepted(self.run_dir))
 
+    def test_serial_framing_preserves_record_contents(self):
+        path = self.run_dir / 'receiver.log'
+        serial = path.read_bytes().replace(b'\n', b'\r\n')
+        path.write_bytes(serial)
+        self.assertTrue(accepted(self.run_dir))
+        path.write_bytes(serial.replace(b'id=2 ok\r', b'id=2 ok\t\r'))
+        self.assertFalse(accepted(self.run_dir))
+
     def test_cli_cannot_downgrade_scale_with_invalid_arguments(self):
         cmd = [sys.executable, Path(__file__).with_name('check-worker-xboot.py'), self.run_dir]
         for args, rc in [((), 0), (('0',), 0), (('1',), 1), (('01',), 2),
@@ -83,6 +91,14 @@ class WorkerBoot(unittest.TestCase):
                 self.write(tag, bad)
                 self.assertFalse(accepted(self.run_dir))
             self.write(tag, self.refused)
+
+    def test_peer_control_cannot_alias_wrong_key_log(self):
+        peer = self.run_dir / 'peer.log'
+        wrongkey = self.run_dir / 'wrongkey.log'
+        for link in (peer.hardlink_to, peer.symlink_to):
+            peer.unlink()
+            link(wrongkey)
+            self.assertFalse(accepted(self.run_dir))
 
     def test_owner_import_must_be_unique_and_successful(self):
         result, rest = self.receiver.split('\n', 1)

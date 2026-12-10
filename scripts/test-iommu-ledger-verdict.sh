@@ -59,7 +59,7 @@ for field in irq_cmds=12 irq_wakes=0 device_irqs=10; do
   printf '%s\n' "${irq/$field/${field%=*}=18446744073709551616}" > "$d/irq"
   if python3 scripts/check-nvme-irq.py "$d/irq"; then exit 1; fi
 done
-for bad in "$irq FAILED" "$irq"$'\n'"$irq" "diagnostic: $irq" "${irq%10}0" \
+for bad in "$irq FAILED" "$irq"$'\n'"$irq" "diagnostic: $irq" "$irq"$'\n'"diagnostic: $irq" "${irq%10}0" \
            "${irq/irq_live=true/irq_live=false}" "${irq/polls=0/polls=1}" \
            "${irq/irq_cmds=12/irq_cmds=0}"; do
   printf '%s\n' "$bad" > "$d/irq"

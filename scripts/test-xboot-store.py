@@ -58,6 +58,30 @@ class Publication(unittest.TestCase):
         self.root = Path(temp.name) / 'store'
         self.old = store.publish(self.root, 'ws', b'old')
 
+    def test_shared_object_survives_independent_head_rollback(self):
+        peer = store.publish(self.root, 'peer', b'old')
+        self.assertEqual(peer, self.old)
+        left = store.publish(self.root, 'ws', b'left', self.old)
+        self.assertEqual(store.read(self.root, 'peer'), b'old')
+        store.publish(self.root, 'peer', b'right', peer)
+        self.assertEqual(store.publish(self.root, 'ws', b'old', left), self.old)
+        self.assertEqual(store.read(self.root, 'ws'), b'old')
+        self.assertEqual(store.read(self.root, 'peer'), b'right')
+        self.assertEqual(store.verified(self.root, left), b'left')
+
+    def test_delayed_expected_head_can_publish_after_aba(self):
+        store.publish(self.root, 'peer', b'old')
+        expected = store.current(store.headpath(self.root, 'ws'))
+        middle = store.publish(self.root, 'ws', b'middle', expected)
+        with self.assertRaisesRegex(ValueError, '^workspace head changed$'):
+            store.publish(self.root, 'ws', b'delayed', expected)
+        self.assertEqual(store.publish(self.root, 'ws', b'old', middle), expected)
+
+        # The local precondition compares content digests, not generations.
+        store.publish(self.root, 'ws', b'delayed', expected)
+        self.assertEqual(store.read(self.root, 'ws'), b'delayed')
+        self.assertEqual(store.read(self.root, 'peer'), b'old')
+
     def test_would_block_is_not_snapshot_eof(self):
         objects = self.root / 'objects'
         before = set(objects.iterdir())
