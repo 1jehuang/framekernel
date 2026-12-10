@@ -10136,6 +10136,31 @@ mod tests {
         assert!(answered >= 4, "fast path must cover ordinary inodes");
     }
 
+    /// K-p2: an open regular file's fd path is a handle key; the fast path
+    /// answers it (no resolve, no alloc) byte-identically to the slow path,
+    /// also after rename, hard link and unlink of the opened name.
+    #[test]
+    fn fstat_fast_answers_handles() {
+        let mut p = ProcessContext::new(9, CowVfs::new(1 << 20));
+        p.vfs.mkdir("/", "/d").unwrap();
+        p.vfs.write_file("/", "/d/f", b"hello world").unwrap();
+        p.vfs.write_file("/", "/d/g", b"xy").unwrap();
+        let (hf, _tf) = p.vfs.open_handle("/d/f").unwrap();
+        let (hg, _tg) = p.vfs.open_handle("/d/g").unwrap();
+        let check = |p: &ProcessContext, h: &str| {
+            let (mut fast, mut slow) = ([0u8; 144], [0u8; 144]);
+            p.fstat_file_slow(h, &mut slow);
+            assert!(p.fstat_file_fast(h, &mut fast), "{h:?}");
+            assert_eq!(fast, slow, "{h:?}");
+        };
+        check(&p, &hf);
+        p.vfs.rename("/", "/d/f", "/d/r", false).unwrap();
+        p.vfs.link("/", "/d/r", "/d/l", false).unwrap();
+        check(&p, &hf);
+        p.vfs.unlink("/", "/d/g").unwrap();
+        check(&p, &hg);
+    }
+
     #[test]
     fn mprotect_range_must_be_fully_mapped() {
         let mut p = ProcessContext::new(9, CowVfs::new(4096));

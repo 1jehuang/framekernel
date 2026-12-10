@@ -1237,7 +1237,10 @@ impl CowVfs {
     /// `ino`/`nlink` are looked up at the lexical name exactly like
     /// [`CowVfs::ino`]/[`CowVfs::nlink`] (see `stat_node_matches_fields`).
     pub fn stat_node(&self, cwd: &str, raw: &str) -> Option<NodeView> {
-        if raw.starts_with(HANDLE_PREFIX) || raw.ends_with('/') || raw.is_empty() {
+        if raw.starts_with(HANDLE_PREFIX) {
+            return self.stat_handle(raw);
+        }
+        if raw.ends_with('/') || raw.is_empty() {
             return None;
         }
         let mounts = self.mounts.as_ref().map(|m| m.lock());
@@ -1282,6 +1285,32 @@ impl CowVfs {
             mode,
             nlink: g.nlink(k),
             ino: g.ino(k),
+        })
+    }
+    /// [`stat_node`](Self::stat_node) of an fd handle key (K-p2 fstat fast
+    /// path): one lock, no path resolution, no heap allocation. The
+    /// handle's current name is already a backing path (or an orphan key).
+    fn stat_handle(&self, key: &str) -> Option<NodeView> {
+        let g = self.inner.lock();
+        let o = g.open.opens.get(&key_ino(key, HANDLE_PREFIX)?)?;
+        let n = o.name.as_str();
+        let e = if n.starts_with(ORPHAN_PREFIX) {
+            g.open.orphans.get(n)?
+        } else {
+            g.lookup_entry(n)?
+        };
+        let (len, mode) = match e {
+            OverlayEntry::File(d, m) => (d.len() as u64, 0o100000 | u32::from(*m)),
+            OverlayEntry::Lazy(f, m) => (f.size, 0o100000 | u32::from(*m)),
+            _ => return None,
+        };
+        Some(NodeView {
+            is_dir: false,
+            is_sock: false,
+            len,
+            mode,
+            nlink: g.nlink(n),
+            ino: g.ino(n),
         })
     }
     pub fn delta_bytes(&self) -> usize {
