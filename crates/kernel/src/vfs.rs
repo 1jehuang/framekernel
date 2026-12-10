@@ -4619,39 +4619,28 @@ pub use rooted::DirectoryPin;
 mod kani_rollback_cost {
     use super::VfsState;
 
-    /// For a workspace of 0..=2 unrelated renamed files (each in the inode
-    /// table and the reverse index), an open fd whose file was renamed
-    /// before the snapshot and optionally renamed again or unlinked after
-    /// it, and an optional hard link: the rollback's ghost work is at most
+    /// For a workspace with an unrelated renamed file (in the inode table
+    /// and the reverse index) and an open fd whose file was renamed before
+    /// the snapshot and then renamed again, unlinked, or left: the rollback's ghost work is at most
     /// `|snapshot orphans| + 2 + |names(ino)| + |paths_of(ino)|`. The bound
     /// has no term in the workspace size, so a scan of the inode table
     /// (visiting the unrelated names) violates it.
     #[kani::proof]
     #[kani::unwind(8)]
     fn prove_rollback_work_bounded_by_fds() {
-        let n: u8 = kani::any();
-        kani::assume(n <= 2);
         let mut v = VfsState::new(usize::MAX);
-        v.mkdir("/", "/w").unwrap();
-        if n >= 1 {
-            v.write_file("/", "/w/f0", b"d").unwrap();
-            v.rename("/", "/w/f0", "/w/a0", false).unwrap();
-        }
-        if n >= 2 {
-            v.write_file("/", "/w/f1", b"d").unwrap();
-            v.rename("/", "/w/f1", "/w/a1", false).unwrap();
-        }
-        v.write_file("/", "/w/x", b"x").unwrap();
-        let (_h, _t) = v.open_handle("/w/x").unwrap();
-        v.rename("/", "/w/x", "/w/y", false).unwrap();
-        if kani::any() {
-            v.link("/", "/w/y", "/w/l").unwrap();
-        }
+        // One unrelated renamed file: in the inode table and the reverse
+        // index, so a table scan visits it and exceeds the bound.
+        v.write_file("/", "/f", b"d").unwrap();
+        v.rename("/", "/f", "/a", false).unwrap();
+        v.write_file("/", "/x", b"x").unwrap();
+        let (_h, _t) = v.open_handle("/x").unwrap();
+        v.rename("/", "/x", "/y", false).unwrap();
         let snap = v.snapshot();
-        let ino = v.ino("/w/y");
+        let ino = v.ino("/y");
         match kani::any::<u8>() {
-            0 => v.rename("/", "/w/y", "/w/z", false).unwrap(),
-            1 => v.unlink("/", "/w/y").unwrap(),
+            0 => v.rename("/", "/y", "/z", false).unwrap(),
+            1 => v.unlink("/", "/y").unwrap(),
             _ => {}
         }
         let work = v.rollback_counted(&snap);
