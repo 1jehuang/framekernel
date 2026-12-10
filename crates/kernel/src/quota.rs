@@ -145,6 +145,32 @@ impl TaskLedger {
         }
     }
 
+    /// Charge `n` tasks, run `build`, and refund exactly `n` iff `build`
+    /// fails: the single charge/refund point for task creation, so every
+    /// error unwind inside `build` (id exhaustion, page-table clone ENOMEM,
+    /// CHILD_SETTID EFAULT, fd-table EMFILE, ...) is conserving by
+    /// construction instead of needing a hand-written `abort_spawn` per
+    /// `return` (Kani `prove_spawn_attempt_conserves_every_path`).
+    /// `ledger` projects the ledger out of the caller's state so `build` can
+    /// keep using the rest of it. Over-limit returns `Err(EAGAIN)`.
+    #[inline]
+    pub fn attempt<S, T>(
+        st: &mut S,
+        ledger: fn(&mut S) -> &mut TaskLedger,
+        n: u64,
+        build: impl FnOnce(&mut S) -> Result<T, i64>,
+    ) -> Result<T, i64> {
+        const EAGAIN: i64 = 11;
+        if ledger(st).spawn(n).is_err() {
+            return Err(-EAGAIN);
+        }
+        let r = build(st);
+        if r.is_err() {
+            ledger(st).abort_spawn(n);
+        }
+        r
+    }
+
     /// Creation failed after [`Self::spawn`]: refund exactly that charge.
     #[inline]
     pub fn abort_spawn(&mut self, n: u64) {
@@ -496,6 +522,74 @@ mod frame_sites {
     }
 }
 
+/// Every direct `pids` charge/refund outside [`TaskLedger::attempt`]
+/// (fork, vfork, `CLONE_VM` and `CLONE_THREAD` creation all go through
+/// `attempt`, whose single refund point is Kani-proved). Counts are
+/// `pids.spawn(` plus `abort_spawn(` occurrences per file;
+/// `pid_charge_sites_are_registered` fails on any new hand-written site.
+#[cfg(test)]
+const DIRECT_PID_CHARGE_SITES: &[(&str, usize, &str)] = &[
+    (
+        "linux_abi/tasks.rs",
+        2,
+        "unit tests seeding a ledger (pid-space reset, leak audit)",
+    ),
+    (
+        "linux_abi/tasks/live_snapshot.rs",
+        7,
+        "thaw: one n-task charge, three refunds (id exhaustion, page-table clone, late failure; \
+         covered by the thaw late-failure regression), three test seeds",
+    ),
+];
+
+#[cfg(test)]
+mod pid_sites {
+    extern crate std;
+    use super::DIRECT_PID_CHARGE_SITES;
+    use std::string::String;
+    use std::vec::Vec;
+
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, usize)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else if p.extension().is_some_and(|x| x == "rs")
+                && !p.ends_with("quota.rs")
+                && !p.ends_with("quota_step.rs")
+            {
+                let src = std::fs::read_to_string(&p).unwrap();
+                let n: usize = src
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .map(|l| l.matches("pids.spawn(").count() + l.matches("abort_spawn(").count())
+                    .sum();
+                if n > 0 {
+                    let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                    out.push((rel, n));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pid_charge_sites_are_registered() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        walk(&root, &root, &mut found);
+        found.sort();
+        let mut want: Vec<(String, usize)> = DIRECT_PID_CHARGE_SITES
+            .iter()
+            .map(|(f, n, _)| (String::from(*f), *n))
+            .collect();
+        want.sort();
+        assert_eq!(
+            found, want,
+            "hand-written pids charge/refund: use TaskLedger::attempt or register it"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,6 +750,52 @@ mod kani_proofs {
     /// [`TaskLedger`] API with the counts `linux_abi::tasks` passes, keeps
     /// `used == live + extra threads + zombies`, never exceeds `max` on a
     /// successful spawn, and teardown audits exactly that count and leaves 0.
+    /// Every path through a task-creation attempt conserves `pids`: for a
+    /// symbolic ledger, a builder that fails at any of four points (the
+    /// fork unwinds: id exhaustion, page-table ENOMEM, SETTID EFAULT,
+    /// fd-table EMFILE) or succeeds, and arbitrary side effects on the rest
+    /// of the caller's state, success charges exactly `n` within `max`,
+    /// and over-limit or any build failure leaves the ledger unchanged.
+    #[kani::proof]
+    fn prove_spawn_attempt_conserves_every_path() {
+        struct St {
+            l: TaskLedger,
+            other: u64,
+        }
+        let mut st = St {
+            l: TaskLedger::new(kani::any()),
+            other: kani::any(),
+        };
+        st.l.c.used = kani::any();
+        let before = st.l;
+        let n: u64 = kani::any();
+        let fail_at: u8 = kani::any();
+        let errs = [-11i64, -12, -14, -24];
+        let r = TaskLedger::attempt(
+            &mut st,
+            |s| &mut s.l,
+            n,
+            |s| {
+                s.other = kani::any();
+                if (fail_at as usize) < errs.len() {
+                    return Err(errs[fail_at as usize]);
+                }
+                Ok(s.other)
+            },
+        );
+        match r {
+            Ok(_) => {
+                assert!(before.used() as u128 + n as u128 <= before.max() as u128);
+                assert_eq!(st.l.used(), before.used() + n);
+                assert!(st.l.used() <= st.l.max());
+            }
+            Err(e) => {
+                assert!(errs.contains(&e));
+                assert_eq!(st.l, before);
+            }
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(9)]
     fn prove_pid_ledger_matches_tasks() {

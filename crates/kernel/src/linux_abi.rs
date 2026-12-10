@@ -9543,16 +9543,11 @@ fn queue_clone_thread(
             return SyscallAction::Return(-ENOSYS);
         };
         // Threads are tasks: charged to pids.max before creation.
-        if !tasks::charge_pids(1) {
-            return SyscallAction::Return(-EAGAIN);
-        }
         // Unique in the session: a tid never equals another process's pid.
-        let tid = match tasks::alloc_pid() {
+        // Charge and id allocation share one lock and one refund point.
+        let tid = match tasks::charge_thread_id() {
             Ok(t) => t as u64,
-            Err(e) => {
-                tasks::uncharge_pids(1);
-                return SyscallAction::Return(e);
-            }
+            Err(e) => return SyscallAction::Return(e),
         };
         let tid = proc.threads.spawn_thread_as(tid, child_stack, tls);
         proc.runnable.push_back(SavedThread {

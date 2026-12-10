@@ -294,9 +294,16 @@ pub(super) fn pids_stats() -> (u64, u64) {
     (s.pids.used(), s.pids.max())
 }
 
-/// Charge `n` tasks (`CLONE_THREAD`) to this session's `pids.max`.
-pub(super) fn charge_pids(n: u64) -> bool {
-    SCHED.lock().pids.spawn(n).is_ok()
+/// Charge one `CLONE_THREAD` task to this session's `pids.max` and allocate
+/// its tid under the same lock; the charge is refunded iff no id is left.
+pub(super) fn charge_thread_id() -> Result<i64, i64> {
+    let mut s = SCHED.lock();
+    crate::quota::TaskLedger::attempt(
+        &mut *s,
+        |s| &mut s.pids,
+        1,
+        |s| s.life.ids.alloc().ok_or(-EAGAIN),
+    )
 }
 
 /// Release `n` tasks (an exited thread) from this session's `pids`.
@@ -1595,42 +1602,38 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
         return SyscallAction::Return(-ENOSYS);
     };
     ensure_session(parent, &mut s);
-    // pids.max: charged before anything is created; every failure below
-    // refunds it.
-    if s.pids.spawn(1).is_err() {
-        return SyscallAction::Return(-EAGAIN);
-    }
-    let pid = match s.life.ids.alloc().ok_or(-EAGAIN) {
-        Ok(p) => p,
-        Err(e) => {
-            s.pids.abort_spawn(1);
-            return SyscallAction::Return(e);
-        }
-    };
-    let active = paging::active_pml4();
-    let Some(child_pml4) = paging::clone_user_pml4(active) else {
-        s.pids.abort_spawn(1);
-        return SyscallAction::Return(-ENOMEM);
-    };
-    if let Some(ptr) = tidptr {
-        // CLONE_CHILD_SETTID writes the child's own memory only.
-        paging::switch_pml4(child_pml4);
-        let r = uaccess::copy_to_user(ptr, &(pid as i32).to_le_bytes());
-        paging::switch_pml4(active);
-        if r.is_err() {
-            let _ = paging::destroy_user_pml4(child_pml4);
-            s.pids.abort_spawn(1);
-            return SyscallAction::Return(-EFAULT);
-        }
-    }
-    parent.flush_wbuf();
-    let mut child = match spawn_child_context(parent, pid) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = paging::destroy_user_pml4(child_pml4);
-            s.pids.abort_spawn(1);
-            return SyscallAction::Return(e);
-        }
+    // pids.max: one charge, refunded by `attempt` on every failure below.
+    let built = crate::quota::TaskLedger::attempt(
+        &mut *s,
+        |s| &mut s.pids,
+        1,
+        |s| {
+            let pid = s.life.ids.alloc().ok_or(-EAGAIN)?;
+            let active = paging::active_pml4();
+            let child_pml4 = paging::clone_user_pml4(active).ok_or(-ENOMEM)?;
+            if let Some(ptr) = tidptr {
+                // CLONE_CHILD_SETTID writes the child's own memory only.
+                paging::switch_pml4(child_pml4);
+                let r = uaccess::copy_to_user(ptr, &(pid as i32).to_le_bytes());
+                paging::switch_pml4(active);
+                if r.is_err() {
+                    let _ = paging::destroy_user_pml4(child_pml4);
+                    return Err(-EFAULT);
+                }
+            }
+            parent.flush_wbuf();
+            match spawn_child_context(parent, pid) {
+                Ok(c) => Ok((pid, c, child_pml4)),
+                Err(e) => {
+                    let _ = paging::destroy_user_pml4(child_pml4);
+                    Err(e)
+                }
+            }
+        },
+    );
+    let (pid, mut child, child_pml4) = match built {
+        Ok(b) => b,
+        Err(e) => return SyscallAction::Return(e),
     };
     child.task.pml4 = child_pml4;
     child.task.owns_pml4 = true;
@@ -1660,23 +1663,19 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
         return SyscallAction::Return(-ENOSYS);
     };
     ensure_session(parent, &mut s);
-    if s.pids.spawn(1).is_err() {
-        return SyscallAction::Return(-EAGAIN);
-    }
-    let pid = match s.life.ids.alloc().ok_or(-EAGAIN) {
-        Ok(p) => p,
-        Err(e) => {
-            s.pids.abort_spawn(1);
-            return SyscallAction::Return(e);
-        }
-    };
-    parent.flush_wbuf();
-    let mut child = match spawn_child_context(parent, pid) {
-        Ok(c) => c,
-        Err(e) => {
-            s.pids.abort_spawn(1);
-            return SyscallAction::Return(e);
-        }
+    let built = crate::quota::TaskLedger::attempt(
+        &mut *s,
+        |s| &mut s.pids,
+        1,
+        |s| {
+            let pid = s.life.ids.alloc().ok_or(-EAGAIN)?;
+            parent.flush_wbuf();
+            Ok((pid, spawn_child_context(parent, pid)?))
+        },
+    );
+    let (pid, mut child) = match built {
+        Ok(b) => b,
+        Err(e) => return SyscallAction::Return(e),
     };
     // vfork borrows the parent's mm (Linux: CLONE_VM | CLONE_VFORK).
     child.share_mm_of(parent);
@@ -1730,29 +1729,24 @@ pub(super) fn clone_vm_process(
         return SyscallAction::Return(-ENOSYS);
     };
     ensure_session(parent, &mut s);
-    if s.pids.spawn(1).is_err() {
-        return SyscallAction::Return(-EAGAIN);
-    }
-    let pid = match s.life.ids.alloc().ok_or(-EAGAIN) {
-        Ok(p) => p,
-        Err(e) => {
-            s.pids.abort_spawn(1);
-            return SyscallAction::Return(e);
-        }
-    };
-    for ptr in [ptid, ctid].into_iter().flatten() {
-        if uaccess::copy_to_user(ptr, &(pid as i32).to_le_bytes()).is_err() {
-            s.pids.abort_spawn(1);
-            return SyscallAction::Return(-EFAULT);
-        }
-    }
-    parent.flush_wbuf();
-    let mut child = match spawn_child_context(parent, pid) {
-        Ok(c) => c,
-        Err(e) => {
-            s.pids.abort_spawn(1);
-            return SyscallAction::Return(e);
-        }
+    let built = crate::quota::TaskLedger::attempt(
+        &mut *s,
+        |s| &mut s.pids,
+        1,
+        |s| {
+            let pid = s.life.ids.alloc().ok_or(-EAGAIN)?;
+            for ptr in [ptid, ctid].into_iter().flatten() {
+                if uaccess::copy_to_user(ptr, &(pid as i32).to_le_bytes()).is_err() {
+                    return Err(-EFAULT);
+                }
+            }
+            parent.flush_wbuf();
+            Ok((pid, spawn_child_context(parent, pid)?))
+        },
+    );
+    let (pid, mut child) = match built {
+        Ok(b) => b,
+        Err(e) => return SyscallAction::Return(e),
     };
     let pml4 = parent.task.pml4;
     let e = s.mm_share.entry(pml4).or_insert_with(|| MmShare {
