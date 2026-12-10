@@ -100,6 +100,15 @@ int main(void) {
     unsigned char appended[10];
     CHECK(pread(out, appended, sizeof appended, 0) == 9);
     CHECK(!memcmp(appended, got, sizeof got) && !memcmp(appended + sizeof got, bytes + TOTAL - 2, 2));
+    /* Both descriptors share f_pos: only the implicit destination moves it. */
+    CHECK(lseek(out_alias, 0, SEEK_END) == 9);
+    src_pos = 2;
+    CHECK(copy_file_range(out, &src_pos, out_alias, NULL, 4, 0) == 4);
+    CHECK(src_pos == 6);
+    CHECK(lseek(out, 0, SEEK_CUR) == 13 && lseek(out_alias, 0, SEEK_CUR) == 13);
+    unsigned char same_inode[14];
+    CHECK(pread(out, same_inode, sizeof same_inode, 0) == 13);
+    CHECK(!memcmp(same_inode, appended, 9) && !memcmp(same_inode + 9, appended + 2, 4));
     CHECK(ftruncate(out, 0) == 0 && lseek(out, 0, SEEK_SET) == 0);
     CHECK(pipe(gate) == 0);
     child = fork();
