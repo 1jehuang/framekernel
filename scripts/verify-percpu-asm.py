@@ -10,7 +10,9 @@ every IA32_TSC_AUX write, against the contract the SAFETY comments rely on:
   R. Every `rdtscp` executes only when F != 0: it is immediately preceded by
      `movzx r32, byte [F]; test r8,r8; je <skip>` (fall-through = F set).
   C. Every `rdtscp` result (ecx = IA32_TSC_AUX) is clamped before any use:
-     the next instructions are `cmp ecx,MAX; mov R,MAX; cmovb R,ecx` with
+     the next instructions are `cmp ecx,MAX; mov R,MAX; cmovb R,ecx` (or the
+     branch form `cmp ecx,MAX; ja L`, after which raw copies count as clamped
+     only on the unsigned not-above edge and must die unused on the other) with
      MAX = MAX_CPUS - 1 (read from percpu.rs / tlb.rs) and R != rcx, and the
      raw rcx is dead afterwards on every path (written, or killed by a call /
      ret / trap, before any read). So every cpu_id() value is < MAX_CPUS.
@@ -22,6 +24,9 @@ analysis over direct jumps (fails closed at function entries and indirect
 jumps); stale copies of the raw value at a call are followed into the callee.
 One source-pinned exception: the AP idle hook `call rax; sti; hlt` is a
 `fn()` (no argument registers read).
+An indirect `call rax` loaded from a function-pointer slot (the AP idle
+hook) is followed into every function the image ever stores into that slot
+(`lea reg,[rip+F]; mov [rip+S],reg`); axiom: no pointer to S escapes.
   N. No other instruction reads TSC_AUX (no `rdpid`, no rdmsr of 0xC000_0103).
 
 Axioms (hardware, stated not proved): RDTSCP returns IA32_TSC_AUX[31:0] in
@@ -99,6 +104,7 @@ def regs(s):
 
 
 PREDS = {}
+HOOK_USED = set()  # slots resolved on a path carrying raw TSC_AUX
 IDLE_HOOK_NOARGS = "let f: fn() = unsafe { core::mem::transmute(h) };" in open(
     os.path.join(ROOT, "crates/hal/src/percpu.rs")).read()
 CALL_TARGETS = set()
@@ -159,6 +165,39 @@ def reaching_defs(ins, i, reg, budget=600):
     return found
 
 
+def slot_targets(ins, i):
+    """Callees of an indirect `call rax` whose every reaching rax definition
+    loads one rip-relative slot S (the AP idle hook, an AtomicUsize). Every
+    instruction in the image writing [rip+S] must be `mov`/`xchg` of a
+    register whose reaching definitions are all `lea reg,[rip+F]` with F a
+    known function; returns those F (None if any step is not of that form).
+    Axiom: S is a private static, written only through these rip-relative
+    stores (no pointer to it escapes)."""
+    if ins[i][1] != "call rax":
+        return None
+    defs = reaching_defs(ins, i, "rax")
+    slots = {rip_addr(d) for d in defs or ()}
+    if not defs or len(slots) != 1 or not all(d.startswith("mov rax,QWORD PTR [rip+") for d in defs):
+        return None
+    S = slots.pop()
+    fns = set()
+    for k, (_a, t) in enumerate(ins):
+        if rip_addr(t) != S:
+            continue
+        op, _, args = t.partition(" ")
+        dst, _, src_ = args.split("#")[0].strip().partition(",")
+        if "[" not in dst:
+            continue  # a read of S
+        if op not in ("mov", "xchg") or "[" in src_ or src_ not in REG64:
+            return None
+        for d in reaching_defs(ins, k, REG64[src_]) or {None}:
+            m = d and re.fullmatch(r"lea \w+,\[rip\+0x[0-9a-f]+\]\s*# 0x([0-9a-f]+)", d)
+            if not m:
+                return None
+            fns.add(int(m.group(1), 16))
+    return fns or None
+
+
 def const_before(ins, idx, i, reg):
     defs = reaching_defs(ins, i, reg)
     if not defs:
@@ -216,6 +255,18 @@ def aux_flow(ins, idx, targets, i0, MAX, budget=600, init=None, depth=0):
                     # Stale copy in an argument register: the callee must not
                     # read it either (Win64 args rcx, rdx, r8, r9).
                     tg = target(t)
+                    hooks = slot_targets(ins, i) if tg is None and depth < 3 else None
+                    if hooks and all(h in idx for h in hooks):
+                        HOOK_USED.update(rip_addr(d) for d in reaching_defs(ins, i, "rax"))
+                        # Indirect call through a function-pointer slot: check
+                        # every function ever stored there, as a direct callee.
+                        for h in sorted(hooks):
+                            aux_flow(ins, idx, targets, idx[h] - 1, MAX, 400,
+                                     {r: "aux" for r in args_live}, depth + 1)
+                        for r in CALLER_SAVED:
+                            st[r] = None
+                        i += 1
+                        continue
                     if tg is None and IDLE_HOOK_NOARGS and [x[1] for x in ins[i + 1:i + 3]] == ["sti", "hlt"]:
                         # AP idle loop `call hook; sti; hlt`: the hook is a
                         # `fn()` (source-pinned), so it reads no argument regs.
@@ -237,7 +288,17 @@ def aux_flow(ins, idx, targets, i0, MAX, budget=600, init=None, depth=0):
                 if op == "jmp":
                     i = idx[tg]
                     continue
-                work.append((idx[tg], dict(st), fl))
+                taken, fall = dict(st), dict(st)
+                if fl == ("cmp", MAX) and op in ("ja", "jbe", "jb", "jae"):
+                    # Branch refinement of `cmp aux,MAX`: on the edge where
+                    # aux <= MAX (unsigned) every raw copy is in range. The
+                    # other edge keeps them raw (they must die unused).
+                    ok = taken if op in ("jbe", "jb") else fall
+                    for r, v in ok.items():
+                        if v == "aux":
+                            ok[r] = "clamp"
+                work.append((idx[tg], taken, fl))
+                st = fall
                 i += 1
                 continue
             if re.match(r"((data16|cs) )*nop\b", t):
@@ -412,7 +473,17 @@ def mutants(ins):
     st = lambda i, t: t.startswith("mov BYTE PTR [rip+") and any(x[1] == "mov eax,0x80000001" for x in ins[max(i - 8, 0):i])
     yield "flag rewritten", at(st, lambda m, k: m.append((1 << 40, m[k][1].replace(",dl", ",al"))))
     yield "rdpid", ins + [(1 << 40, "rdpid rax")]
-
+    jb = lambda i, t: t == "rdtscp" and ins[i + 2][1].startswith("ja ")
+    if any(jb(i, t) for i, (_a, t) in enumerate(ins)):
+        yield "branch clamp flipped", at(jb, lambda m, k: m.__setitem__(k + 2, (m[k + 2][0], m[k + 2][1].replace("ja ", "jb ", 1))))
+        yield "branch clamp bound 0x100", at(jb, lambda m, k: m.__setitem__(k + 1, (m[k + 1][0], m[k + 1][1].replace("0xff", "0x100"))))
+    S = set(HOOK_USED)  # from the unmutated check()
+    hs = lambda i, t: rip_addr(t) in S and t.startswith("mov QWORD PTR [rip+") and ins[i - 1][1].startswith("lea rax,[rip+")
+    if any(hs(i, t) for i, (_a, t) in enumerate(ins)):
+        yield "hook slot non-function store", at(hs, lambda m, k: m.__setitem__(k - 1, (m[k - 1][0], "mov rax,rdx")))
+        fs = {rip_addr(ins[i - 1][1]) for i, (_a, t) in enumerate(ins) if hs(i, t)}
+        yield "hook callee reads rcx", at(lambda i, t: ins[i][0] in fs,
+                                          lambda m, k: m.__setitem__(k, (m[k][0], "add rdx,rcx")))
 
 def main():
     av = [a for a in sys.argv[1:] if not a.startswith("--")]
