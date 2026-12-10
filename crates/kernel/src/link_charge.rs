@@ -121,6 +121,23 @@ pub fn replace_delta(used: usize, old: usize, new: usize, limit: usize) -> Optio
     }
 }
 
+/// Rename reserves one orphan slot for a still-open destination. If its last
+/// handle closes before commit, removing that slot cannot invalidate an
+/// admitted rename. Other counts are held fixed by the namespace lock; this
+/// checks the arithmetic, not lock coverage or the weak-reference protocol.
+#[cfg(verus_keep_ghost)]
+verus! {
+fn check_rename_last_close(used: usize, displaced: usize, copied: usize, limit: usize)
+    requires copied < usize::MAX,
+{
+    if let Some(reserved) = replace_delta(used, displaced, copied + 1, limit) {
+        let closed = replace_delta(used, displaced, copied, limit);
+        assert(reserved > 0);
+        assert(closed == Some((reserved - 1) as usize));
+    }
+}
+}
+
 /// `drop_name`: name with charge `c` goes away. `heir`: the surviving
 /// link's current charge, if any. Returns the new `delta_bytes` and the
 /// heir's new charge.
