@@ -249,7 +249,6 @@ fn capture(p: &ProcessContext, pid: i64, inet_ns: inet_sys::InetNamespace) -> Pr
     c.runnable = p.runnable.clone();
     c.futex_parked = p.futex_parked.clone();
     c.mono_lag = p.mono_lag;
-    c.boot_lag = p.boot_lag;
     c
 }
 
@@ -695,7 +694,7 @@ fn finish_thaw(
     for (proc, regs) in tree {
         let pid = proc.pid;
         ns_get(s, proc.task.ns);
-        super::park(s, pid, Parked { proc, regs });
+        s.parked.insert(pid, Box::new(Parked { proc, regs }));
         s.rq.enqueue((pid, 0));
     }
     Ok(root)
@@ -919,7 +918,6 @@ mod thaw_tests {
     fn snapshot_thaw_publishes_namespace_only_after_shm_succeeds() {
         let mut s = Sched {
             parked: BTreeMap::new(),
-            spare: None,
             rq: RunQueue::new(),
             bsp_idle: None,
             zombies: Vec::new(),
