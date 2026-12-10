@@ -23,28 +23,45 @@ def check(run):
             if digest(src) != expected:
                 raise ValueError(f'{p.name}: snapshot digest mismatch')
     for boot in range(2, 6):
-        seen = False
-        with tarfile.open(run / f'rootfs{boot}.tar', 'r|') as archive:
-            for member in archive:
-                if member.name != 'xboot/in.img':
-                    # tarfs::join_path skips empty and dot components. Do not
-                    # let an alternate spelling hide a second receiver entry.
-                    parts = [p for p in member.name.split('/') if p not in ('', '.')]
-                    if parts == ['xboot'] and not member.isdir():
-                        raise ValueError(f'boot {boot}: non-directory receiver ancestor')
-                    if parts == ['xboot', 'in.img']:
-                        raise ValueError(f'boot {boot}: noncanonical receiver image path')
-                    continue
-                if seen or not member.isfile():
-                    raise ValueError(f'boot {boot}: ambiguous receiver image')
-                with archive.extractfile(member) as src:
-                    if digest(src) != expected:
-                        raise ValueError(f'boot {boot}: wrong receiver bytes')
-                seen = True
-        if not seen:
-            raise ValueError(f'boot {boot}: missing receiver image')
+        path = run / f'rootfs{boot}.tar'
+        try:
+            check_archive(path, boot, expected)
+        except (tarfile.TarError, OSError, EOFError) as exc:
+            raise ValueError(f'{path.name}: {exc}') from exc
     return expected
 
 
+def check_archive(path, boot, expected):
+    seen = False
+    with path.open('rb') as raw, tarfile.open(fileobj=raw, mode='r:') as archive:
+        for member in archive:
+            if member.name != 'xboot/in.img':
+                # tarfs::join_path skips empty and dot components. Do not
+                # let an alternate spelling hide a second receiver entry.
+                parts = [p for p in member.name.split('/') if p not in ('', '.')]
+                if parts == ['xboot'] and not member.isdir():
+                    raise ValueError(f'boot {boot}: non-directory receiver ancestor')
+                if parts == ['xboot', 'in.img']:
+                    raise ValueError(f'boot {boot}: noncanonical receiver image path')
+                continue
+            if seen or not member.isfile():
+                raise ValueError(f'boot {boot}: ambiguous receiver image')
+            with archive.extractfile(member) as src:
+                if digest(src) != expected:
+                    raise ValueError(f'boot {boot}: wrong receiver bytes')
+            seen = True
+        # tarfile can treat EOF or a malformed later header as end-of-archive.
+        # Require the two zero blocks written by the receiver's ustar producer.
+        raw.seek(archive.offset)
+        if raw.read(1024) != bytes(1024):
+            raise ValueError(f'boot {boot}: invalid or truncated archive terminator')
+    if not seen:
+        raise ValueError(f'boot {boot}: missing receiver image')
+
+
 if __name__ == '__main__':
-    print('xboot: receiver bytes verified:', check(Path(sys.argv[1])))
+    try:
+        verified = check(Path(sys.argv[1]))
+    except (ValueError, OSError) as exc:
+        sys.exit(f'xboot: {exc}')
+    print('xboot: receiver bytes verified:', verified)

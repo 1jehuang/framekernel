@@ -3,11 +3,14 @@ import hashlib
 import io
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 
-check = runpy.run_path(str(Path(__file__).with_name('check-xboot-receiver-bytes.py')))['check']
+CHECKER = Path(__file__).with_name('check-xboot-receiver-bytes.py')
+check = runpy.run_path(str(CHECKER))['check']
 
 
 class ReceiverBytes(unittest.TestCase):
@@ -32,6 +35,30 @@ class ReceiverBytes(unittest.TestCase):
                 member = tarfile.TarInfo('xboot/in.img')
                 member.size = len(payload)
                 archive.addfile(member, io.BytesIO(payload))
+
+    def cli(self):
+        return subprocess.run([sys.executable, CHECKER, self.run_dir],
+                              capture_output=True, text=True)
+
+    def test_cli_intact(self):
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f'xboot: receiver bytes verified: {self.digest}')
+
+    def test_cli_damaged_archive(self):
+        path = self.run_dir / 'rootfs5.tar'
+        intact = path.read_bytes()
+        for data in (None, b'bad header', intact[:513], intact[:1536]):
+            with self.subTest(length=None if data is None else len(data)):
+                if data is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(data)
+                result = self.cli()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertRegex(result.stderr, r'rootfs5\.tar|boot 5')
+                self.assertNotIn('Traceback', result.stderr + result.stdout)
+                self.assertNotIn('receiver bytes verified', result.stderr + result.stdout)
 
     def test_all_receivers(self):
         self.assertEqual(check(self.run_dir), self.digest)
