@@ -1,0 +1,42 @@
+# Regular-file transfer cursors: open concurrency decision
+
+At `2f5497f0`, the ordinary current-position write path holds the open file
+description's `FileOff` lock across position selection, publication and cursor
+update. `sys_copy_file_range` instead samples implicit positions, calls
+`splice_file`, and updates the descriptors afterwards. `sys_sendfile` also
+updates positions after `splice_file` returns. Single-call tests passing does
+not establish that these multi-step operations serialize with another writer.
+
+## What the existing test establishes
+
+`crates/usertest/shared_fd_cursor.c` runs on native Linux and in the guest. A
+same-file copy through duplicate descriptors with an explicit source position
+and a disjoint implicit destination advances the shared cursor once. An
+overlapping copy returns `EINVAL` without changing the file or either position.
+Neither operation has a competing transfer. In particular, *overlapping byte
+ranges within one call* and *two calls competing for the same offset* are
+different cases.
+
+## Proposed guest guarantee (not implemented or signed off)
+
+For regular-file transfers using an implicit position, serialize selection and
+successful advancement with other operations on the same open description.
+If adopted, test the following separately:
+
+- Two transfers with explicit source ranges and one implicit destination must
+  produce both records, in either order, with size and cursor equal to their
+  combined lengths. Use this as a guest policy test, **not** an exact Linux
+  differential oracle for the competing case.
+- Serialize a transfer against `lseek` and ordinary writes on a duplicate fd;
+  final data and offsets must correspond to one of the permitted serial orders.
+- For two implicit positions, cover distinct open descriptions used in reverse
+  order and a duplicated descriptor referring to one description. If locking
+  both, order by description identity, not fd number, and acquire an aliased
+  lock only once. Distinct descriptions of the same inode are not one cursor.
+- Preserve the existing short-copy, EOF and overlap-refusal checks. Exercise
+  explicit-offset copyout faults separately: a failure reporting a position
+  to userspace is not evidence that a write already published was rolled back.
+
+Do not extend regular-file locking mechanically to the pipe/socket branch of
+`splice_file`: it calls `write_fd` and has different progress and short-write
+semantics. The production change and concurrency evidence are still outstanding.
