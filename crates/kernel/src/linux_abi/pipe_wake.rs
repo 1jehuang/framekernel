@@ -12,9 +12,10 @@
 //! A poller blocked only on pipes is therefore woken by those pipes, not by
 //! every task switch of every tenant.
 
+use alloc::sync::Weak;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hal::mm::{SpinLock, SpinLockGuard};
 
 /// Queued pipe keys per CPU.
@@ -55,12 +56,49 @@ pub(super) fn pending() -> bool {
     NONEMPTY[hal::percpu::cpu_id()].load(Ordering::Acquire)
 }
 
-/// A pipe buffer whose mutations queue its readiness wake.
-pub(super) struct PipeCell<T>(SpinLock<T>);
+/// Readiness of a pipe-like buffer, published so `poll` needs no lock
+/// (K-p5: a poller must not spin on a pipe a reader is copying out of).
+pub(super) trait PipeState {
+    /// The word `poll` decodes; recomputed under the lock after every
+    /// mutation.
+    fn ready_word(&self) -> u64;
+    /// Liveness token of the other end, if any (immutable after creation;
+    /// its death needs no lock to observe).
+    fn peer(&self) -> Option<Weak<()>> {
+        None
+    }
+}
 
-impl<T> PipeCell<T> {
-    pub(super) const fn new(v: T) -> Self {
-        PipeCell(SpinLock::new(v))
+/// A pipe buffer whose mutations queue its readiness wake.
+///
+/// Ordering (no lost wakeup): a mutating guard stores the new
+/// [`PipeState::ready_word`] (Release, still under the lock) before it
+/// queues the key ([`note`]), and the queue is drained into a wake only
+/// later. A poller that loaded the old word (Acquire) and blocks is
+/// therefore woken; one that loads after the store sees the new state.
+pub(super) struct PipeCell<T> {
+    lock: SpinLock<T>,
+    ready: AtomicU64,
+    peer: Option<Weak<()>>,
+}
+
+impl<T: PipeState> PipeCell<T> {
+    pub(super) fn new(v: T) -> Self {
+        PipeCell {
+            ready: AtomicU64::new(v.ready_word()),
+            peer: v.peer(),
+            lock: SpinLock::new(v),
+        }
+    }
+
+    /// Published readiness word: one Acquire load, no lock.
+    pub(super) fn ready(&self) -> u64 {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// The other end still exists (true without one).
+    pub(super) fn peer_alive(&self) -> bool {
+        self.peer.as_ref().is_none_or(|w| w.strong_count() != 0)
     }
 
     /// The wait key of this pipe (its address; never 0, the global IO key).
@@ -70,36 +108,40 @@ impl<T> PipeCell<T> {
 
     pub(super) fn lock(&self) -> PipeGuard<'_, T> {
         PipeGuard {
-            g: self.0.lock(),
+            g: self.lock.lock(),
+            ready: &self.ready,
             key: self.key(),
             dirty: false,
         }
     }
 }
 
-pub(super) struct PipeGuard<'a, T> {
+pub(super) struct PipeGuard<'a, T: PipeState> {
     g: SpinLockGuard<'a, T>,
+    ready: &'a AtomicU64,
     key: usize,
     dirty: bool,
 }
 
-impl<T> Deref for PipeGuard<'_, T> {
+impl<T: PipeState> Deref for PipeGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.g
     }
 }
 
-impl<T> DerefMut for PipeGuard<'_, T> {
+impl<T: PipeState> DerefMut for PipeGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         self.dirty = true;
         &mut self.g
     }
 }
 
-impl<T> Drop for PipeGuard<'_, T> {
+impl<T: PipeState> Drop for PipeGuard<'_, T> {
     fn drop(&mut self) {
         if self.dirty {
+            // Publish before queueing the wake (see `PipeCell`).
+            self.ready.store(self.g.ready_word(), Ordering::Release);
             note(self.key);
         }
     }
@@ -108,6 +150,47 @@ impl<T> Drop for PipeGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl PipeState for u32 {
+        fn ready_word(&self) -> u64 {
+            u64::from(*self)
+        }
+    }
+
+    #[test]
+    fn readiness_is_published_before_the_wake_is_queued() {
+        let p = PipeCell::new(7u32);
+        assert_eq!(p.ready(), 7, "initial state published");
+        let _ = take();
+        *p.lock() += 1;
+        // The wake drain runs after the guard; by then the word is new,
+        // so a poller woken by this key re-polls and sees the write.
+        assert!(take().contains(&p.key()));
+        assert_eq!(p.ready(), 8, "a woken poller sees the mutation");
+        let g = p.lock();
+        assert_eq!(*g, 8);
+        drop(g);
+        assert_eq!(p.ready(), 8, "a read-only look keeps the word");
+    }
+
+    #[test]
+    fn peer_death_is_visible_without_the_lock() {
+        struct S(Weak<()>);
+        impl PipeState for S {
+            fn ready_word(&self) -> u64 {
+                0
+            }
+            fn peer(&self) -> Option<Weak<()>> {
+                Some(self.0.clone())
+            }
+        }
+        let t = alloc::sync::Arc::new(());
+        let p = PipeCell::new(S(alloc::sync::Arc::downgrade(&t)));
+        assert!(p.peer_alive());
+        drop(t);
+        assert!(!p.peer_alive());
+        assert!(PipeCell::new(0u32).peer_alive());
+    }
 
     #[test]
     fn only_mutations_queue_the_pipe_key() {

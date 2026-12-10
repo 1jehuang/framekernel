@@ -50,6 +50,10 @@ CONTRACTS = {
     "sys7": ("K-p5 poll_wake (poll)", [
         ZERO("zero_pg", "frames", "pt_pg", "pf"),
         ("cout_b <= cin_b (revents only for fds read)", lambda c, n: c.get("cout_b", 0) <= c.get("cin_b", 0)),
+        # Readiness is a published atomic (pipe_wake::PipeCell): poll takes
+        # no pipe lock. Runner rustc build: 6.4 spins/call (from the fd/run
+        # queue locks), was 80/call in the pre-NONEMPTY sample below.
+        ("spins <= 16 per call", lambda c, n: c.get("spins", 0) <= 16 * n),
     ]),
 }
 
@@ -84,7 +88,7 @@ REAL = """\
 [cost] build op=sys5 n=238 ticks=4301868 tlb_lpg=598 zero_pg=15 cout_b=34272 copies=238 frames=15 locks=7921 spins=25 allocs=2593
 [cost] build op=fault n=32037 ticks=155688824 ipi=68 tlb_lpg=942 tlb_lfull=6 tlb_rpg=68 zero_pg=25142 pf=32037 pt_pg=853 frames=24289 locks=153374 spins=153 allocs=5017
 [cost] build op=sys24 n=1 ticks=10614 locks=7 allocs=1
-[cost] build op=sys7 n=9518 ticks=596304496 cr3=3 ipi=17 tlb_lpg=38088 tlb_lfull=378 cin_b=152352 cout_b=38088 copies=38088 locks=130656 spins=756607 allocs=17847
+[cost] build op=sys7 n=16172 ticks=134072670 tlb_lfull=3 cin_b=258896 cout_b=258816 copies=32354 locks=212914 spins=103040 allocs=19636
 """
 
 # One mutant per contract clause family: each must be rejected.
@@ -101,6 +105,7 @@ MUTANTS = [
     "[cost] m op=sys24 n=1 ticks=1 frames=1 zero_pg=1",          # yield allocates
     "[cost] m op=sys7 n=1 ticks=1 cin_b=8 cout_b=16",            # writes past read fds
     "[cost] m op=sys7 n=1 ticks=1 cin_b=8 cout_b=8 pf=1",        # poll faults
+    "[cost] m op=sys7 n=9518 ticks=1 cin_b=8 cout_b=8 spins=756607",  # poll spins (old sample)
 ]
 
 

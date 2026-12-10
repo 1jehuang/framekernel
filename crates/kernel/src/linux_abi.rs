@@ -280,6 +280,34 @@ struct EventCounter {
 /// Linux default pipe capacity (16 pages); a blocking writer waits for room.
 const PIPE_CAP: usize = 64 * 1024;
 
+/// Socket packet queues and listener backlogs: their length.
+impl<T> pipe_wake::PipeState for VecDeque<T> {
+    fn ready_word(&self) -> u64 {
+        self.len() as u64
+    }
+}
+
+/// eventfd readiness word: the counter itself.
+impl pipe_wake::PipeState for EventCounter {
+    fn ready_word(&self) -> u64 {
+        self.count
+    }
+}
+
+/// Pipe readiness word: buffered bytes (low 32 bits, never above
+/// `PIPE_CAP`) and [`PIPE_HAS_WRITER`].
+const PIPE_HAS_WRITER: u64 = 1 << 32;
+
+impl pipe_wake::PipeState for PipeBuf {
+    fn ready_word(&self) -> u64 {
+        let w = if self.writers != 0 { PIPE_HAS_WRITER } else { 0 };
+        self.data.len() as u64 | w
+    }
+    fn peer(&self) -> Option<alloc::sync::Weak<()>> {
+        Some(self.readers.clone())
+    }
+}
+
 /// A pipe read end: the buffer plus a liveness token (see `PipeBuf::readers`).
 #[derive(Clone)]
 struct PipeReader(Arc<pipe_wake::PipeCell<PipeBuf>>, Arc<()>);
@@ -1125,19 +1153,20 @@ impl ProcessContext {
                     }
                 }
             }
+            // K-p5: published readiness, no pipe lock (see `PipeCell`).
             Some(FdEntry::PipeRead(pipe)) => {
-                let pipe = pipe.lock();
-                (if pipe.data.is_empty() {
+                let w = pipe.ready();
+                (if w & (PIPE_HAS_WRITER - 1) == 0 {
                     0
                 } else {
                     events & POLLIN
-                }) | if pipe.writers == 0 { POLLHUP } else { 0 }
+                }) | if w & PIPE_HAS_WRITER == 0 { POLLHUP } else { 0 }
             }
             Some(FdEntry::PipeWrite(pipe)) => {
-                let p = pipe.lock();
-                if p.writers == 0 || p.readers.strong_count() == 0 {
+                let w = pipe.ready();
+                if w & PIPE_HAS_WRITER == 0 || !pipe.peer_alive() {
                     POLLERR_BIT | (events & POLLOUT)
-                } else if p.data.len() < PIPE_CAP {
+                } else if ((w & (PIPE_HAS_WRITER - 1)) as usize) < PIPE_CAP {
                     events & POLLOUT
                 } else {
                     0
@@ -1146,7 +1175,7 @@ impl ProcessContext {
             Some(FdEntry::ConsoleOut) => events & POLLOUT,
             Some(FdEntry::File { .. }) => events & (POLLIN | POLLOUT),
             Some(FdEntry::EventFd(ev)) => {
-                let c = ev.lock().count;
+                let c = ev.ready();
                 (if c > 0 { events & POLLIN } else { 0 })
                     | if c < u64::MAX - 1 {
                         events & POLLOUT
@@ -2834,8 +2863,15 @@ impl ProcessContext {
             return if p.writers != 0 { -EAGAIN } else { 0 };
         }
         let n = p.data.len().min(len);
-        let kbuf: alloc::vec::Vec<u8> = p.data.iter().take(n).copied().collect();
-        let (done, err) = self.copy_out_prefix(buf_ptr, &kbuf);
+        // Straight from the ring's two slices: no bounce allocation (K-p5).
+        let (front, back) = p.data.as_slices();
+        let a = front.len().min(n);
+        let (mut done, mut err) = self.copy_out_prefix(buf_ptr, &front[..a]);
+        if done == a && a < n {
+            let (d, e) = self.copy_out_prefix(buf_ptr.wrapping_add(a as u64), &back[..n - a]);
+            done += d;
+            err = e;
+        }
         p.data.drain(..done);
         if done == 0 {
             return err;
@@ -10956,6 +10992,26 @@ mod tests {
         assert_eq!(process.sys_poll(0, 0), 0);
         assert_eq!(process.sys_poll(0, MAX_FDS as u64 + 1), -EINVAL);
         assert_eq!(process.sys_ioctl(63, 0x5421, 0), -EBADF);
+    }
+
+    #[test]
+    fn pipe_poll_sees_every_published_change_and_faulting_read_keeps_bytes() {
+        let mut p = ProcessContext::new(805, CowVfs::new(4096));
+        let (r, w) = p.create_pipe().unwrap();
+        let w2 = p.sys_dup(w) as usize;
+        assert_eq!(p.poll_revents(w as i32, 4), 4);
+        p.write_fd(w2, &alloc::vec![1u8; PIPE_CAP]).unwrap();
+        assert_eq!(p.poll_revents(r as i32, 1), 1, "write by a dup is visible");
+        assert_eq!(p.poll_revents(w as i32, 4), 0, "full pipe: no POLLOUT");
+        // A faulting read consumes nothing and keeps POLLIN.
+        assert_eq!(p.sys_read(r as u64, 0, 16), -EFAULT);
+        assert_eq!(p.poll_revents(r as i32, 1), 1);
+        assert_eq!(p.read_fd(r, &mut [0; 16]), Ok(16));
+        assert_eq!(p.poll_revents(w as i32, 4), 4, "room again after a read");
+        p.close_fd(w).unwrap();
+        assert_eq!(p.poll_revents(r as i32, 1), 1, "a writer left");
+        p.close_fd(w2).unwrap();
+        assert_eq!(p.poll_revents(r as i32, 1), 0x11);
     }
 
     #[test]
