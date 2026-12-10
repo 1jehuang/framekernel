@@ -18,7 +18,15 @@ default-members = [
 [profile.dev]
 panic = "abort"
 
+# Debug-build frames overflowed the 100 KiB syscall slice (#DF from RK_FREEZE;
+# static worst case 143 KiB, scripts/check-stack-frames.py). opt-level 1 keeps
+# debug_assertions/overflow checks and brings the worst chain to ~43 KiB.
+[profile.dev.package.kernel]
+opt-level = 1
+
 [profile.release]
+# Line tables only: per-function PDB records for check-stack-frames.py.
+debug = "line-tables-only"
 panic = "abort"
 lto = true
 codegen-units = 1

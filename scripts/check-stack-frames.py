@@ -22,7 +22,10 @@ the frames that actually got compiled:
 chain inflated past the slice, the indirect edge dropped so the watched fns
 disappear) and requires each verdict to flip as expected.
 
-usage: scripts/check-stack-frames.py [--selftest] [--pin] [EFI [PDB]]
+Run on the debug image (run-qemu.sh) and the release image (RELEASE=1; the
+release profile keeps line tables so the PDB has per-function records).
+
+usage: scripts/check-stack-frames.py [--selftest] [EFI [PDB]]
 """
 import os, re, subprocess, sys
 
@@ -31,9 +34,12 @@ DBG = os.path.join(ROOT_DIR, "target/x86_64-unknown-uefi/debug")
 TEXT_VMA = 0x140001000  # section 1 (.text); checked against objdump -h
 SLACK = 8 * 1024  # interrupt/exception frames + asm entry stub pushes
 ROOT = "hal::syscall::x86_64::dispatch_syscall"
-AP_ROOT = "hal::percpu::ap_idle_step"  # runs on the AP boot stack (smp.rs)
+AP_ROOT = "hal::smp::imp::ap_entry64"  # AP boot stack (smp.rs AP_STACK_PAGES)
+# The AP idle hook call lives in percpu::ap_idle_step (debug) or, once that is
+# inlined (release), in ap_entry64 itself; whichever exists gets the edge.
+AP_HOOK_CALLERS = ("hal::percpu::ap_idle_step", AP_ROOT)
 DECLARED_INDIRECT = {ROOT: ["kernel::linux_abi::handle_syscall"],
-                     AP_ROOT: ["kernel::linux_abi::tasks::ap_dispatch"]}
+                     **{c: ["kernel::linux_abi::tasks::ap_dispatch"] for c in AP_HOOK_CALLERS}}
 # Per-function own-frame caps (bytes): a blowup in these caused the #DF.
 # Every chain *through* a watched fn must also fit its root's stack budget.
 WATCH = {
@@ -43,30 +49,25 @@ WATCH = {
     "kernel::linux_abi::tasks::switch_out_body": (ROOT, 14 * 1024),
     "kernel::linux_abi::tasks::ap_dispatch": (AP_ROOT, 14 * 1024),
 }
-# Ratchet for the whole-graph worst case per root (pre-existing deep paths
-# that no watched fn lies on); fails if it grows. See BASELINE file.
-BASELINE = os.path.join(ROOT_DIR, "scripts/stack-frames-baseline.txt")
+# Panic is fatal on this kernel either way (exit_qemu / halt); its formatting
+# subtree is not a syscall-path budget item, so calls into it are leaves.
+PANIC_PREFIXES = ("core::panicking::", "boot_uefi::boot::panic", "core::result::unwrap_failed",
+                  "core::option::unwrap_failed", "core::option::expect_failed")
 
 
 def _const(path, name):
     src = open(os.path.join(ROOT_DIR, path)).read()
     m = re.search(r"const %s: u(?:size|64) = ([0-9_ *]+);" % name, src)
+    if not m:  # `if cfg!(debug_assertions) { DEBUG } else { RELEASE }`: gate reads the debug image
+        m = re.search(r"const %s: u(?:size|64) = if cfg!\(debug_assertions\) \{\s*([0-9_ *]+?)\s*\}" % name, src)
+    if not m:
+        raise SystemExit(f"check-stack-frames: cannot parse {name} in {path}")
     return eval(m.group(1).replace("_", ""), {})
 
 
 def budgets():
     return {ROOT: _const("crates/hal/src/syscall.rs", "ENTRY_STACK_BYTES") - SLACK,
             AP_ROOT: _const("crates/hal/src/smp.rs", "AP_STACK_PAGES") * 4096 - SLACK}
-
-
-def load_baseline():
-    b = {}
-    if os.path.exists(BASELINE):
-        for line in open(BASELINE):
-            if line.strip() and not line.startswith("#"):
-                k, v = line.split()
-                b[k] = int(v)
-    return b
 
 
 def load_procs(pdb):
@@ -97,6 +98,12 @@ def load_insns(efi):
 
 def analyze_image(efi, pdb):
     procs = load_procs(pdb)
+    # Distinct monomorphizations can demangle to one name: key nodes by
+    # address whenever a name is not unique.
+    count = {}
+    for n, _ in procs.values():
+        count[n] = count.get(n, 0) + 1
+    procs = {a: (n if count[n] == 1 else f"{n}@{a:x}", sz) for a, (n, sz) in procs.items()}
     insns = load_insns(efi)
     starts = sorted(procs)
     frames, edges, indirect = {}, {}, {}
@@ -122,7 +129,7 @@ def analyze_image(efi, pdb):
                 f += eax; break
             elif (m := re.match(r"sub\s+rsp,0x([0-9a-f]+)$", ins)):
                 f += int(m.group(1), 16); break
-        frames[name] = max(frames.get(name, 0), f)
+        frames[name] = f
         out, ind = set(), 0
         for ins in body:
             m = re.match(r"(call|jmp)\s+0x([0-9a-f]+)", ins)
@@ -153,6 +160,8 @@ def graph(frames, edges, root):
         onstack.add(n)
         best, nxt, kids = 0, None, []
         for c in sorted(edges.get(n, ())):
+            if c.startswith(PANIC_PREFIXES):
+                continue
             if c in onstack:
                 cut.add((n, c)); continue
             kids.append(c)
@@ -191,20 +200,22 @@ def path_from(down, n):
     return p
 
 
-def verdict(frames, edges, indirect, limits, baseline, quiet=False):
+def verdict(frames, edges, indirect, limits, quiet=False):
     errs, worst = [], {}
     for root, limit in limits.items():
         if root not in frames:
             errs.append(f"root {root} not found in PDB"); continue
+        for t in DECLARED_INDIRECT.get(root if root == ROOT else AP_HOOK_CALLERS[0], ()):
+            if t not in frames:
+                errs.append(f"declared indirect target {t} of {root} missing from PDB")
         down, up, cut = graph(frames, edges, root)
         depth = down[root][0]
         worst[root] = depth
         ind = sum(indirect.get(n, 0) for n in down)
-        pin = baseline.get(root, limit)
-        if depth > max(limit, pin):
-            errs.append(f"{root}: worst-case chain {depth} B > budget {limit} B (pinned {pin} B)")
+        if depth > limit:
+            errs.append(f"{root}: worst-case chain {depth} B > budget {limit} B")
         if not quiet:
-            print(f"check-stack-frames: {root}: worst chain {depth} B, budget {limit} B, pinned {pin} B "
+            print(f"check-stack-frames: {root}: worst chain {depth} B, budget {limit} B "
                   f"({len(down)} fns, {len(cut)} recursion edges cut, {ind} indirect call sites unfollowed)")
             for n in path_from(down, root)[:40]:
                 if frames.get(n, 0) >= 2048:
@@ -213,7 +224,11 @@ def verdict(frames, edges, indirect, limits, baseline, quiet=False):
             if r != root:
                 continue
             if w not in frames:
-                errs.append(f"watched fn {w} missing from image"); continue
+                # Inlined (opt-level >= 1): its frame is part of its caller's,
+                # which the chain bound below already covers.
+                if not quiet:
+                    print(f"  watch {w}: inlined (counted in caller frames)")
+                continue
             if frames[w] > cap:
                 errs.append(f"{w} frame {frames[w]} B > cap {cap} B")
             if w not in up:
@@ -225,9 +240,8 @@ def verdict(frames, edges, indirect, limits, baseline, quiet=False):
                     for n in path_from(down, w)[:40]:
                         if frames.get(n, 0) >= 2048:
                             print(f"      below {frames[n]:>6} B  {n[:130]}")
-            wpin = baseline.get("through:" + w, limit)
-            if through > max(limit, wpin):
-                errs.append(f"chain through {w} is {through} B > {root} budget {limit} B (pinned {wpin} B)")
+            if through > limit:
+                errs.append(f"chain through {w} is {through} B > {root} budget {limit} B")
             worst["through:" + w] = through
     return errs, worst
 def main(argv):
@@ -236,16 +250,8 @@ def main(argv):
     efi = args[0] if args else os.path.join(DBG, "boot-uefi.efi")
     pdb = args[1] if len(args) > 1 else os.path.join(os.path.dirname(efi), "boot_uefi.pdb")
     limits = budgets()
-    baseline = load_baseline()
     frames, edges, indirect = analyze_image(efi, pdb)
-    errs, worst = verdict(frames, edges, indirect, limits, baseline)
-    if "--pin" in argv:
-        with open(BASELINE, "w") as f:
-            f.write("# check-stack-frames.py --pin: whole-graph worst chain per root (debug image).\n"
-                    "# Ratchet only: chains through WATCH fns must fit the real budget regardless.\n")
-            for k, v in worst.items():
-                if v > (limits.get(k) or limits[WATCH[k[8:]][0]]):
-                    f.write(f"{k} {v}\n")
+    errs, worst = verdict(frames, edges, indirect, limits)
     rc = 0
     if errs:
         for e in errs:
@@ -261,18 +267,18 @@ def main(argv):
                                  ROOT: frames.get(ROOT, 0) + limits[ROOT]}), edges),
             "inflate ap_dispatch frame past the AP stack":
                 (dict(frames, **{"kernel::linux_abi::tasks::ap_dispatch": 70 * 1024}), edges),
-            "ap_dispatch +9408 B (c29ccef3 growth: 11328 -> ~20.7 KiB)":
-                (dict(frames, **{"kernel::linux_abi::tasks::ap_dispatch": frames["kernel::linux_abi::tasks::ap_dispatch"] + 4672 + 4736}), edges),
-            "grow whole-graph worst chain past the pin":
-                (dict(frames, **{ROOT: frames.get(ROOT, 0) + 4096 + max(0, baseline.get(ROOT, 0) - limits[ROOT])}), edges),
+            "grow the AP-root chain 4 KiB past the AP stack budget":
+                (dict(frames, **{AP_ROOT: frames.get(AP_ROOT, 0) + 4096 + max(0, limits[AP_ROOT] - worst.get(AP_ROOT, 0))}), edges),
+            "grow the syscall-root chain 4 KiB past the slice budget":
+                (dict(frames, **{ROOT: frames.get(ROOT, 0) + 4096 + max(0, limits[ROOT] - worst[ROOT])}), edges),
             "drop declared handler edges (watched fns unreachable)":
-                (frames, dict(edges, **{ROOT: set(), AP_ROOT: set()})),
+                (frames, dict(edges, **{ROOT: set(), AP_ROOT: set(), AP_HOOK_CALLERS[0]: set()})),
         }
         saved = dict(DECLARED_INDIRECT)
         for desc, (fr, ed) in muts.items():
             if "drop" in desc:
                 DECLARED_INDIRECT.clear()
-            e, _ = verdict(fr, ed, indirect, limits, baseline, quiet=True)
+            e, _ = verdict(fr, ed, indirect, limits, quiet=True)
             DECLARED_INDIRECT.update(saved)
             print(f"check-stack-frames: mutant {'KILLED' if e else 'SURVIVED'}: {desc}")
             if not e:

@@ -33,10 +33,8 @@ else
   echo "check-kpti-image: SKIPPED (llvm-pdbutil/llvm-readobj missing)" >&2
 fi
 # Syscall/AP stack budget on the built image (c29ccef3 #DF: frames outgrew the AP stack).
-# Debug image only: the release PDB lacks per-function frame records (LTO).
-if [[ "${RELEASE:-0}" == "1" ]]; then
-  echo "check-stack-frames: SKIPPED (release image; gate measures the debug build)" >&2
-elif command -v llvm-pdbutil >/dev/null; then
+# Debug and release images (release keeps line tables for per-function PDB records).
+if command -v llvm-pdbutil >/dev/null; then
   python3 "$ROOT/scripts/check-stack-frames.py" --selftest "$EFI_BIN" "$(dirname "$EFI_BIN")/boot_uefi.pdb" || exit 1
 else
   echo "check-stack-frames: SKIPPED (llvm-pdbutil missing)" >&2
