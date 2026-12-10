@@ -64,7 +64,13 @@ pub(crate) fn release(used: &mut u64) {
             final(cm)@ == old(cm)@.update(word as int, old(cm)@[word as int] | (1u64 << shift))
             && *final(used) == *old(used) + 1 && *final(used) <= limit,
 ))]
-pub(crate) fn charge_bit(cm: &mut [u64], used: &mut u64, limit: u64, word: usize, shift: u64) -> bool {
+pub(crate) fn charge_bit(
+    cm: &mut [u64],
+    used: &mut u64,
+    limit: u64,
+    word: usize,
+    shift: u64,
+) -> bool {
     let w = cm[word];
     if (w >> shift) & 1 == 1 {
         return true;

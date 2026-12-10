@@ -96,11 +96,7 @@ pub const fn admit_plan(active: bool, failed: bool, require: bool) -> Option<boo
         r == Some(true) ==> active && !failed,
 ))]
 pub const fn dma_gate(active: bool, failed: bool) -> Option<bool> {
-    if failed {
-        None
-    } else {
-        Some(active)
-    }
+    if failed { None } else { Some(active) }
 }
 
 /// Hardware state protected by the IOMMU state lock.
@@ -623,11 +619,7 @@ pub const AMD_IW: u64 = 1 << 62;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == present_s(amd, e)))]
 pub const fn pte_present(amd: bool, e: u64) -> bool {
-    if amd {
-        e & 1 != 0
-    } else {
-        e & 3 != 0
-    }
+    if amd { e & 1 != 0 } else { e & 3 != 0 }
 }
 
 /// Hardware rule: leaf `e` permits DMA writes.
@@ -1285,11 +1277,7 @@ pub fn io_translate<M: IoRead>(m: &M, root: u64, levels: u8, amd: bool, iova: u6
         assert(idx == sidx(iova, l, l - 1));
     }
     let e = m.io_read(table, idx);
-    if pte_present(amd, e) {
-        Some(e)
-    } else {
-        None
-    }
+    if pte_present(amd, e) { Some(e) } else { None }
 }
 
 /// Clear the leaf for `iova` (step 1 of revocation). Returns whether a

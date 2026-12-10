@@ -110,6 +110,9 @@ mod tests {
         assert_eq!(run(&[true, true]), (COMMIT, 2));
         assert_eq!(run(&[false]), (ABORT, 1));
         assert_eq!(run(&[true, false, true, true]), (COMMIT, 4));
-        assert_eq!(run(&[true, false, true, false, true, false, true, false]), (ABORT, 8));
+        assert_eq!(
+            run(&[true, false, true, false, true, false, true, false]),
+            (ABORT, 8)
+        );
     }
 }

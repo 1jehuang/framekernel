@@ -52,7 +52,13 @@ pub const DOMAINS: usize = 64;
             && final(counts)@ == old(counts)@.update(d as int, (old(counts)@[d as int] + 1) as u64)
             && final(counts)@[d as int] <= limits@[d as int],
 ))]
-pub(crate) fn charge_owned(owner: &mut [u8], counts: &mut [u64], limits: &[u64], i: usize, d: u8) -> bool {
+pub(crate) fn charge_owned(
+    owner: &mut [u8],
+    counts: &mut [u64],
+    limits: &[u64],
+    i: usize,
+    d: u8,
+) -> bool {
     if owner[i] != 0 {
         return true;
     }

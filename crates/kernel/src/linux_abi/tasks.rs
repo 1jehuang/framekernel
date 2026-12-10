@@ -850,9 +850,9 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         s.unlocked(|| {
             // Backstop: never halt past IDLE_BACKSTOP_NS, so a missed
             // timer re-arm (an oversleep) is detected and recovered.
-            let left = Some(
-                deadline.map_or(IDLE_BACKSTOP_NS, |d| d.saturating_sub(now_ns()).min(IDLE_BACKSTOP_NS)),
-            );
+            let left = Some(deadline.map_or(IDLE_BACKSTOP_NS, |d| {
+                d.saturating_sub(now_ns()).min(IDLE_BACKSTOP_NS)
+            }));
             // Tickless (K-d): no deadline arms no timer, else a one-shot.
             if left.is_some_and(|l| l <= IDLE_SPIN_NS) || !hal::trap::idle_until_deadline(left) {
                 // IF=0 here: answer AP shootdowns (an exiting AP task's
@@ -2844,38 +2844,34 @@ fn shm_each_mapper(
         // running root not yet zapped is visited once, a contended mm lock
         // forces another round.
         let running = &s.running_mm;
-        let busy = crate::shm_cover::sweep(
-            running,
-            &mut seen,
-            |slot, root| {
-                // Use this slot's handle, not a first match by root: a dead
-                // weak handle must not hide a later live slot with the same root.
-                let Some(m) = running
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .and_then(|(_, m)| m.upgrade())
-                else {
-                    return crate::shm_cover::Visit::Gone;
-                };
-                let Some(g) = m.try_lock() else {
-                    return crate::shm_cover::Visit::Busy;
-                };
-                let maps = |v: &&Vma| {
-                    v.shm
-                        .as_ref()
-                        .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
-                };
-                if g.vmas.iter().any(|v| maps(&v)) {
-                    if root != paging::active_pml4() {
-                        paging::switch_pml4(root);
-                    }
-                    for v in g.vmas.iter().filter(maps) {
-                        zap(v);
-                    }
+        let busy = crate::shm_cover::sweep(running, &mut seen, |slot, root| {
+            // Use this slot's handle, not a first match by root: a dead
+            // weak handle must not hide a later live slot with the same root.
+            let Some(m) = running
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(|(_, m)| m.upgrade())
+            else {
+                return crate::shm_cover::Visit::Gone;
+            };
+            let Some(g) = m.try_lock() else {
+                return crate::shm_cover::Visit::Busy;
+            };
+            let maps = |v: &&Vma| {
+                v.shm
+                    .as_ref()
+                    .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
+            };
+            if g.vmas.iter().any(|v| maps(&v)) {
+                if root != paging::active_pml4() {
+                    paging::switch_pml4(root);
                 }
-                crate::shm_cover::Visit::Done
-            },
-        );
+                for v in g.vmas.iter().filter(maps) {
+                    zap(v);
+                }
+            }
+            crate::shm_cover::Visit::Done
+        });
         if paging::active_pml4() != active {
             paging::switch_pml4(active);
         }

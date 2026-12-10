@@ -16,7 +16,7 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 cd proofs/lean  # select lean-toolchain via elan; no Lake dependency fetch
 mkdir -p "$work/RkProofs"
 export LEAN_PATH="$work"
-for mod in BiosBV BiosImage BiosPaging BiosHandoff BiosPrologue BiosLoopCode BiosModeCode BiosBoot BiosGdt BiosCertificate BiosStart; do
+for mod in BiosBV BiosImage BiosPaging BiosHandoff BiosPrologue BiosLoopCode BiosModeCode BiosBoot BiosGdt BiosCertificate BiosStart BiosPath BiosTables BiosTrace; do
   lean -DwarningAsError=true -o "$work/RkProofs/$mod.olean" "RkProofs/$mod.lean"
 done
 python3 "$root/scripts/bios-lean-image.py" "$elf" "$work/Witness.lean" --mutants "$work/mutants"

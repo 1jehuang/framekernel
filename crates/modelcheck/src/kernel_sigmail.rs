@@ -105,8 +105,15 @@ mod tests {
                     [SIGUSR1, SIGTERM],
                     "lost or duplicated signal: delivered {d:?}"
                 );
-                assert_eq!(g.mail.queued(), 0, "lost signal: mail left queued after park");
-                assert!(!may_have_mail(&HINT), "PENDING hint out of sync with the mailbox");
+                assert_eq!(
+                    g.mail.queued(),
+                    0,
+                    "lost signal: mail left queued after park"
+                );
+                assert!(
+                    !may_have_mail(&HINT),
+                    "PENDING hint out of sync with the mailbox"
+                );
             },
             None,
         );

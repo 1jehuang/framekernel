@@ -404,12 +404,19 @@ mod tests {
             let delta = IncrementalDelta {
                 changes: alloc::vec![VfsDiffEntry {
                     path: "/workspace/pending".into(),
-                    kind: VfsChangeKind::FileModified { digest, size, mode: 0o644 },
+                    kind: VfsChangeKind::FileModified {
+                        digest,
+                        size,
+                        mode: 0o644
+                    },
                 }],
                 new_blobs: alloc::vec![(digest, Arc::from(blob))],
                 total_blob_bytes: blob.len(),
             };
-            assert_eq!(apply_incremental_delta(&mut vfs, &delta, &mut cas, Reader::ControlPlane), Err(VfsError::Io));
+            assert_eq!(
+                apply_incremental_delta(&mut vfs, &delta, &mut cas, Reader::ControlPlane),
+                Err(VfsError::Io)
+            );
             assert_eq!(&*vfs.read_file("/workspace", "pending").unwrap(), b"old");
         }
     }

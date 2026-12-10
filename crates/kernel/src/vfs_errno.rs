@@ -255,8 +255,8 @@ pub fn rmdir_decide(anc: Anc, root: bool, k: Kind, nonempty: bool) -> Result<(),
         return Err(Fail::Busy); // rmdir root
     }
     match k {
-        Kind::Absent => Err(Fail::NoEnt),   // rmdir missing
-        Kind::NonDir => Err(Fail::NotDir),  // rmdir file
+        Kind::Absent => Err(Fail::NoEnt),             // rmdir missing
+        Kind::NonDir => Err(Fail::NotDir),            // rmdir file
         Kind::Dir if nonempty => Err(Fail::NotEmpty), // rmdir nonempty
         Kind::Dir => Ok(()),
     }

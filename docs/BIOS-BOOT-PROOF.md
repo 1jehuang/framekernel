@@ -12,7 +12,7 @@
 
 `scripts/bios-lean-image.py` extracts addresses, bytes, permissions and the zero-filled scratch extent from the **post-fixup ET_EXEC ELF that `build-bios-img.sh` copies into the disk image**. It uses ELF program headers, not a dump of the assembly source. It requires nonoverlapping identity-loaded segments, executable code and writable zero-initialized tables/stack. Lean checks relocation-sensitive byte equality for the 32-bit and 64-bit code and the GDT/GDTR. The encoding of each modeled instruction block is checked against those bytes.
 
-The modules under `proofs/lean/RkProofs/Bios*` separate the stack/CPUID projection, counted page-table stores, mode-switch instructions and image layout. The generated `linkedHandoff` specializes the shared theorem to the extracted artifact. The gate prints the ELF SHA-256, audits theorem axioms, and verifies that single-byte corruptions in nine independent copies are rejected. The digest identifies a run; it is **not** a substitute for checking instructions in the next build.
+The generated `linkedHandoff` specializes `BiosTrace.handoff` to the extracted ELF. `BiosPath` threads the program counter and registers through the selected loops to the control-register block. `BiosTables` relates the resulting physical dwords to the page-table walk and proves that writes in one allocated table preserve the others. `BiosGdt` decodes the linked descriptor bytes. The gate prints the ELF SHA-256, audits theorem axioms, and checks that nine corrupt instruction/descriptor variants and five invalid ELF layouts are rejected. The digest identifies a run; it is **not** a substitute for checking the next build.
 
 ## Reproduce
 
@@ -24,6 +24,8 @@ The modules under `proofs/lean/RkProofs/Bios*` separate the stack/CPUID projecti
 QEMU_EXTRA_ARGS='-cpu qemu64,+pdpe1gb' ./scripts/run-qemu-bios.sh
 QEMU_EXTRA_ARGS='-cpu qemu64,-pdpe1gb' ./scripts/run-qemu-bios.sh
 ```
+
+**Recorded local run (2026-12-06 UTC):** The release disk from source `d9186ba` contained `kernel.elf` with SHA-256 `4e7920ca0b2520cd28dd403c40370a9e4bd06bcc5645b729d94f046059d54fc0` (extracted from FAT and compared with the build output). SeaBIOS/QEMU TCG with `qemu64,+pdpe1gb` and `qemu64,-pdpe1gb` both reached the kernel self-test pass marker and exited 33. This was not a new AWS run.
 
 ## What remains trusted
 

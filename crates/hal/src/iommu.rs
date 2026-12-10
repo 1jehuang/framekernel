@@ -21,7 +21,7 @@ use crate::pci::PciDevice;
 
 pub const PAGE: u64 = 4096;
 // Verified (Verus, IO-2/IO-3): the ownership ledger lives in a pure module.
-pub use crate::dma_ledger::{DmaError, DmaLedger, DID_IOMMU};
+pub use crate::dma_ledger::{DID_IOMMU, DmaError, DmaLedger};
 pub const MAX_DOMAINS: usize = 16;
 pub const MAX_DMA_FRAMES: usize = 4096;
 
@@ -2593,19 +2593,11 @@ mod proofs {
         }
         fn push(&mut self, d: u64) -> Result<(), &'static str> {
             self.rec(Ev::Push(d));
-            if kani::any() {
-                Ok(())
-            } else {
-                Err("full")
-            }
+            if kani::any() { Ok(()) } else { Err("full") }
         }
         fn push_wait(&mut self) -> Result<(), &'static str> {
             self.rec(Ev::Wait);
-            if kani::any() {
-                Ok(())
-            } else {
-                Err("full")
-            }
+            if kani::any() { Ok(()) } else { Err("full") }
         }
         fn ring(&mut self) {
             self.rec(Ev::Ring);

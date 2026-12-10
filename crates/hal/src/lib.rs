@@ -31,14 +31,13 @@
 pub mod acpi;
 pub mod boot;
 pub mod boottime;
+pub(crate) mod charge_domain;
 pub mod context;
 pub mod coresched;
-pub mod ring3_root;
 pub mod cost;
 pub mod cost_profile;
 pub mod cowref;
 pub mod cowref_step;
-pub mod pt_share;
 pub mod debugreg;
 pub mod dma_ledger;
 pub mod dmaguard;
@@ -49,21 +48,21 @@ pub mod ena;
 pub(crate) mod frame_bitmap;
 pub(crate) mod frame_bump;
 pub(crate) mod frame_charge;
-pub(crate) mod charge_domain;
-pub mod ipi_bucket;
-pub mod ipi_charge;
-pub mod ipi_quota;
 pub(crate) mod frame_scrub;
 pub(crate) mod frame_stack;
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod heap_guard_selftest;
 pub mod highhalf;
 pub mod hwcap;
+pub mod idle_timer;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)
 )]
 pub mod iommu;
+pub mod ipi_bucket;
+pub mod ipi_charge;
+pub mod ipi_quota;
 pub mod ivrs;
 pub(crate) mod kpti_plan;
 #[cfg_attr(
@@ -76,6 +75,7 @@ pub mod memtype;
 pub mod mitigation;
 pub mod mitigation_policy;
 pub mod mm;
+pub mod mm_plan;
 pub mod nospec;
 pub mod nvme;
 pub mod pagebuf;
@@ -92,14 +92,14 @@ pub mod percpu_id;
 pub mod phys;
 pub mod privilege;
 pub mod proofs;
+pub mod pt_share;
+pub mod ring3_root;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)
 )]
 pub mod rng;
 pub mod rng_plan;
-pub mod uaccess_walk;
-pub mod mm_plan;
 pub mod rootset_plan;
 pub mod rtc;
 pub mod serial;
@@ -117,11 +117,9 @@ pub mod spinlock;
 pub mod sync;
 pub mod syscall;
 pub mod syscall_msr;
-pub mod idle_timer;
 pub mod tlb;
-pub mod tlb_plan;
 pub mod tlb_ack;
-pub mod uart_tx;
+pub mod tlb_plan;
 pub(crate) mod tlb_retire;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
@@ -129,6 +127,8 @@ pub(crate) mod tlb_retire;
 )]
 pub mod trap;
 pub mod uaccess;
+pub mod uaccess_walk;
+pub mod uart_tx;
 pub mod xstate;
 pub mod xstate_plan;
 

@@ -45,7 +45,10 @@ enum Node<V> {
     Branch { kids: Vec<(u32, Arc<Node<V>>)> },
     /// Every key here has hash `hash` (more than one only on a full 64-bit
     /// collision).
-    Leaf { hash: u64, items: Vec<(Arc<str>, V)> },
+    Leaf {
+        hash: u64,
+        items: Vec<(Arc<str>, V)>,
+    },
 }
 
 /// Persistent merged `path -> entry` map; cloning is O(1).
@@ -429,7 +432,11 @@ fn find_item<V>(items: &Vec<(Arc<str>, V)>, key: &str) -> Option<usize> {
     ensures r@ == kids@,
 ))]
 fn copy_kids<V>(kids: &Vec<(u32, Arc<Node<V>>)>) -> Vec<(u32, Arc<Node<V>>)> {
-    let cap = if kids.len() < usize::MAX { kids.len() + 1 } else { kids.len() };
+    let cap = if kids.len() < usize::MAX {
+        kids.len() + 1
+    } else {
+        kids.len()
+    };
     let mut out = Vec::with_capacity(cap);
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -453,7 +460,11 @@ fn copy_kids<V>(kids: &Vec<(u32, Arc<Node<V>>)>) -> Vec<(u32, Arc<Node<V>>)> {
     ensures r@ == items@,
 ))]
 fn copy_items<V: Clone>(items: &Vec<(Arc<str>, V)>) -> Vec<(Arc<str>, V)> {
-    let cap = if items.len() < usize::MAX { items.len() + 1 } else { items.len() };
+    let cap = if items.len() < usize::MAX {
+        items.len() + 1
+    } else {
+        items.len()
+    };
     let mut out = Vec::with_capacity(cap);
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -648,8 +659,7 @@ fn split<V>(level: u32, a: Arc<Node<V>>, ha: u64, b: Arc<Node<V>>, hb: u64) -> A
         r.1 == lookup(**n, level as nat, h, key@).is_none(),
     decreases **n,
 ))]
-fn ins<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str, v: V) -> (Arc<Node<V>>, bool)
-{
+fn ins<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str, v: V) -> (Arc<Node<V>>, bool) {
     match &**n {
         Node::Leaf { hash, items } => {
             if *hash == h {
@@ -674,7 +684,10 @@ fn ins<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str, v: V) -> (Arc<
                 }
                 #[cfg(verus_keep_ghost)]
                 proof_decl! { let ghost o = out@; }
-                let r = Arc::new(Node::Leaf { hash: h, items: out });
+                let r = Arc::new(Node::Leaf {
+                    hash: h,
+                    items: out,
+                });
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     let s = items@;
@@ -867,8 +880,7 @@ fn ins<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str, v: V) -> (Arc<
             == if hk == h && k == key@ { None } else { lookup(**n, level as nat, hk, k) },
     decreases **n,
 ))]
-fn rem<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str) -> (Option<Arc<Node<V>>>, bool)
-{
+fn rem<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str) -> (Option<Arc<Node<V>>>, bool) {
     match &**n {
         Node::Leaf { hash, items } => {
             if *hash != h {
@@ -906,7 +918,10 @@ fn rem<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str) -> (Option<Arc
             }
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost o = out@; }
-            let r = Arc::new(Node::Leaf { hash: h, items: out });
+            let r = Arc::new(Node::Leaf {
+                hash: h,
+                items: out,
+            });
             #[cfg(verus_keep_ghost)]
             proof! {
                 let s = items@;
@@ -1085,7 +1100,6 @@ fn rem<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str) -> (Option<Arc
         }
     }
 }
-
 
 impl<V: Clone> PathIndex<V> {
     pub fn new() -> Self {

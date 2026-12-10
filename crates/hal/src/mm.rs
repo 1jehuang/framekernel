@@ -1196,9 +1196,15 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
         // identity-mapped contiguous frames for the kernel's lifetime;
         // `owner_bytes` fits in the pages allocated above.
         let owner = unsafe {
-            core::slice::from_raw_parts_mut(crate::phys::ptr::<u8>(owner.addr), owner_bytes as usize)
+            core::slice::from_raw_parts_mut(
+                crate::phys::ptr::<u8>(owner.addr),
+                owner_bytes as usize,
+            )
         };
-        assert!(alloc.enable_charge_domains(owner), "memory owner map rejected");
+        assert!(
+            alloc.enable_charge_domains(owner),
+            "memory owner map rejected"
+        );
         // DMA/user exclusion tags (dmaguard): 2 bits per frame of the span,
         // installed before any device is enabled or user page mapped.
         let frames = (span_end - span_base) / PAGE_SIZE;
@@ -2046,7 +2052,10 @@ mod tests {
                 .sum();
             assert_eq!(cur, bits, "memory.current == charged resident frames");
             assert_eq!(cur, live.iter().filter(|l| l.1).count() as u64);
-            assert!(cur <= max || cur <= before, "a charge never passes memory.max");
+            assert!(
+                cur <= max || cur <= before,
+                "a charge never passes memory.max"
+            );
         }
     }
 
@@ -2081,7 +2090,11 @@ mod tests {
         // The root limit still caps everyone.
         alloc.set_charge_limit(3);
         assert_eq!(alloc.alloc_charged_to(3), Err(ChargeErr::OverLimit));
-        assert_eq!(alloc.domain_stats(3).0, 1, "refused root charge leaves no domain charge");
+        assert_eq!(
+            alloc.domain_stats(3).0,
+            1,
+            "refused root charge leaves no domain charge"
+        );
         alloc.set_charge_limit(u64::MAX);
         for f in [a, b, c] {
             alloc.dealloc_frame(f);
@@ -2127,7 +2140,10 @@ mod tests {
             }
             assert_eq!(sum, alloc.charge_stats().0, "domains sum to the root");
             let (cur, max) = alloc.domain_stats(d);
-            assert!(cur <= max || cur <= before, "a charge never passes the tenant's memory.max");
+            assert!(
+                cur <= max || cur <= before,
+                "a charge never passes the tenant's memory.max"
+            );
         }
     }
 

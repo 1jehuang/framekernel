@@ -79,7 +79,11 @@ fn cycle(w: &World, tag: u64, charged: bool) {
     let i = slot(f.addr());
     // scrub_before_exposure: after the lock is dropped.
     w.mem[i].with_mut(|p| unsafe { *p = 0 });
-    assert_eq!(w.mem[i].with(|p| unsafe { *p }), 0, "FA-2: exposed unzeroed");
+    assert_eq!(
+        w.mem[i].with(|p| unsafe { *p }),
+        0,
+        "FA-2: exposed unzeroed"
+    );
     w.mem[i].with_mut(|p| unsafe { *p = tag });
     assert_eq!(w.mem[i].with(|p| unsafe { *p }), tag, "FA-1: frame shared");
     w.alloc.lock().dealloc_frame(f);

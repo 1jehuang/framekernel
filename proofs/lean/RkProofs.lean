@@ -13,3 +13,4 @@ import RkProofs.RustCheckSpec
 import RkProofs.RustIsolation
 import RkProofs.RustCost
 import RkProofs.RustSnapshot
+import RkProofs.BiosTrace

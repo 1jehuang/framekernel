@@ -264,11 +264,11 @@ MUTANTS=(
   "crates/kernel/verus/sigmail.rs|crates/kernel/src/sigmail.rs|pre.sig.insert(pid, pre.sig[pid].insert(s))|pre.sig.insert(pid, Set::empty().insert(s))|post_signal overwrites earlier queued bits (lost signal)"
   "crates/kernel/verus/sigmail.rs|crates/kernel/src/sigmail.rs|update unp = pre.unp.remove(id);|update unp = pre.unp;|take leaves the unpark queued (thread unparked twice)"
   "crates/kernel/verus/sigmail.rs|crates/kernel/src/sigmail.rs|            update pending = 0;|            update pending = pre.pending;|clear keeps a stale PENDING count"
-  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|charge_step(cur, n, max)|charge_step(cur, n, u64::MAX)|try_add ignores the limit (overcharge past max)"
+  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|quota_step::charge_step(cur, n, max)|quota_step::charge_step(cur, n, u64::MAX)|try_add ignores the limit (overcharge past max)"
   "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|fetch_sub(n) @|fetch_sub(n / 2) @|sub releases less than charged (leaked quota)"
   "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|fetch_add(n) @|fetch_add(n / 2) @|add_forced charges less than held (undercount)"
   "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|                    ok = true;|                    ok = false;|try_add reports failure after a successful CAS (charge leaked)"
-  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|            update used = pre.used + n;|            update used = pre.used + n + 1;|charge_limited bumps used off by one"
+  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|.charge_limited(n as nat, max as nat,|.charge_limited(n as nat + 1, max as nat,|charge_limited ghost charge off by one from the CAS"
   "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if self.b.len() < n {|        if self.b.len() < n - 1 {|take reads past the end of the image"
   "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if n > self.b.len() as u64 {|        if n > self.b.len() as u64 + 1 {|count exceeds the bytes left (unbounded allocation)"
   "crates/hal/verus/dma_ledger.rs|crates/hal/src/dma_ledger.rs|        if self.did[i] != did {|        if false {|IOMMU revoke strips another domain's DMA grant"
@@ -503,9 +503,9 @@ fail=0
 check_root() {
   local r=$1
   # Only production modules by path; no item definitions in the root.
-  if grep -vE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|extern crate alloc;$|fn main\(\) \{\}$|$)' "$r" | grep -q .; then
+  if grep -vE '^\s*(//|#!\[|#\[path = "\.\./(\.\./[a-z_]+/)?src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|extern crate alloc;$|fn main\(\) \{\}$|$)' "$r" | grep -q .; then
     echo "[verus] FAIL $r: roots may only include production files by #[path] (no copies)" >&2
-    grep -nvE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|extern crate alloc;$|fn main\(\) \{\}$|$)' "$r" >&2
+    grep -nvE '^\s*(//|#!\[|#\[path = "\.\./(\.\./[a-z_]+/)?src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|extern crate alloc;$|fn main\(\) \{\}$|$)' "$r" >&2
     return 1
   fi
 }
@@ -574,6 +574,8 @@ if (( focused )); then vr=${roots[0]}; fi
 if [[ -n ${rootok[$vr]:-} ]]; then
   crate=${vr%/verus/*}; tmp=$(mktemp -d); mkdir -p "$tmp/$crate"
   cp -r "$crate/src" "$crate/verus" "$tmp/$crate/"
+  # Roots may #[path]-include a sibling crate's production src (e.g. hal sync).
+  for sib in crates/*/src; do [[ -e "$tmp/$sib" ]] || { mkdir -p "$tmp/${sib%/src}"; cp -r "$sib" "$tmp/${sib%/src}/"; }; done
   printf '\nfn __rk_vacuous_control() -> RkUndefinedType { 0 }\n' >> "$tmp/$vr"
   vout=$("$VERUS" --triggers-mode silent "$tmp/$vr" 2>&1) && vc=survived || vc=$(classify "$vout")
   if [[ $vc == vacuous ]]; then echo "[verus] vacuous-control OK (compile error not counted as a kill)"
@@ -596,6 +598,8 @@ for m in "${MUTANTS[@]}"; do
   crate=$(echo "$r" | cut -d/ -f1-2)
   mkdir -p "$tmp/$crate"
   cp -r "$crate/src" "$crate/verus" "$tmp/$crate/"
+  # Roots may #[path]-include a sibling crate's production src (e.g. hal sync).
+  for sib in crates/*/src; do [[ -e "$tmp/$sib" ]] || { mkdir -p "$tmp/${sib%/src}"; cp -r "$sib" "$tmp/${sib%/src}/"; }; done
   if ! OLD="$old" NEW="$new" python3 - "$tmp/$f" <<'EOF'
 import os, sys
 p = sys.argv[1]; s = open(p).read(); o = os.environ["OLD"].replace("\\&", "&"); n = os.environ["NEW"].replace("\\&", "&")

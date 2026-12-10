@@ -329,7 +329,11 @@ mod x86_64 {
                 crate::kprintln!(
                     "[rust-kernel] KPTI: {} ({n} kernel pages in user page tables, sections {})",
                     if on { "on" } else { "off (RK_NO_KPTI)" },
-                    if kpti::ATTESTED.load(Ordering::Acquire) { "attested" } else { "UNSTAMPED" }
+                    if kpti::ATTESTED.load(Ordering::Acquire) {
+                        "attested"
+                    } else {
+                        "UNSTAMPED"
+                    }
                 );
             }
             Err(e) => crate::kprintln!("[rust-kernel] KPTI: off ({e})"),
@@ -1321,7 +1325,10 @@ mod x86_64 {
             let ok = text.1 == expect(4)
                 && data.1 == expect(6)
                 && text.0.wrapping_sub(data.0) == expect(3).wrapping_sub(expect(5));
-            assert!(ok, "KP-1: .kentry/.kdata differ from the build-time image check");
+            assert!(
+                ok,
+                "KP-1: .kentry/.kdata differ from the build-time image check"
+            );
             ATTESTED.store(true, Ordering::Release);
         }
 
@@ -1578,7 +1585,9 @@ mod x86_64 {
             // index < 512, rewritten only by compare-exchange (the CPU's A/D
             // updates are locked RMWs on the same word).
             let slot = unsafe {
-                core::sync::atomic::AtomicU64::from_ptr(crate::phys::ptr::<u64>(table).add(index & 511))
+                core::sync::atomic::AtomicU64::from_ptr(
+                    crate::phys::ptr::<u64>(table).add(index & 511),
+                )
             };
             slot.compare_exchange(expect, new, Ordering::AcqRel, Ordering::Acquire)
                 .map(|_| ())
@@ -1698,7 +1707,11 @@ mod x86_64 {
         /// only allocation, <= 3 tables each, charged), then drop every
         /// shared subtree the range wholly covers (no allocation). On
         /// `Err` nothing was unmapped. Drains retired tables itself.
-        pub(in super::super) fn prepare_unmap(root: u64, lo: u64, hi: u64) -> Result<(), &'static str> {
+        pub(in super::super) fn prepare_unmap(
+            root: u64,
+            lo: u64,
+            hi: u64,
+        ) -> Result<(), &'static str> {
             if hi <= lo {
                 return Ok(());
             }
@@ -1722,7 +1735,11 @@ mod x86_64 {
         /// Protect of `[lo, hi)`: every shared table meeting the range is
         /// made private first, so a later failure cannot leave the range
         /// half-protected. Allocates one table per shared table met.
-        pub(in super::super) fn prepare_protect(root: u64, lo: u64, hi: u64) -> Result<(), &'static str> {
+        pub(in super::super) fn prepare_protect(
+            root: u64,
+            lo: u64,
+            hi: u64,
+        ) -> Result<(), &'static str> {
             if hi <= lo {
                 return Ok(());
             }
@@ -3275,10 +3292,19 @@ mod fork_tree {
     /// parent's links lost W) and resyncs the parent's KPTI shadow.
     /// User slots of `table` (level 4: the low half) meeting `[lo, hi)`,
     /// with each slot's base address. `base` is the table's own base.
-    fn slots_meeting(level: usize, base: u64, lo: u64, hi: u64) -> impl Iterator<Item = (usize, u64)> {
+    fn slots_meeting(
+        level: usize,
+        base: u64,
+        lo: u64,
+        hi: u64,
+    ) -> impl Iterator<Item = (usize, u64)> {
         let shift = 12 + 9 * (level as u32 - 1);
         let slots = if level == 4 { 256 } else { 512 };
-        let first = if lo > base { ((lo - base) >> shift) as usize } else { 0 };
+        let first = if lo > base {
+            ((lo - base) >> shift) as usize
+        } else {
+            0
+        };
         (first.min(slots)..slots)
             .map(move |i| (i, base + ((i as u64) << shift)))
             .take_while(move |&(_, s)| s < hi)
@@ -3290,8 +3316,20 @@ mod fork_tree {
     /// Links that only partly meet the range are left (the caller unshares
     /// the two boundary paths first, and only boundary links are partial).
     /// `Err(())`: no retire room; retry after draining.
-    pub(super) fn drop_covered(m: &mut impl ForkMemory, root: u64, lo: u64, hi: u64) -> Result<(), ()> {
-        fn walk(m: &mut impl ForkMemory, t: u64, level: usize, base: u64, lo: u64, hi: u64) -> Result<(), ()> {
+    pub(super) fn drop_covered(
+        m: &mut impl ForkMemory,
+        root: u64,
+        lo: u64,
+        hi: u64,
+    ) -> Result<(), ()> {
+        fn walk(
+            m: &mut impl ForkMemory,
+            t: u64,
+            level: usize,
+            base: u64,
+            lo: u64,
+            hi: u64,
+        ) -> Result<(), ()> {
             let span = 1u64 << (12 + 9 * (level as u32 - 1));
             for (i, s) in slots_meeting(level, base, lo, hi) {
                 let e = m.entry(t, i);
@@ -4228,9 +4266,9 @@ mod tests {
         // Skipping never passes a mapped page.
         let mut p = va - 0x20_0000 * 3;
         let mut seen = false;
-#[cfg(kani)]
-#[path = "paging_cost_proofs.rs"]
-mod paging_cost_proofs;
+        #[cfg(kani)]
+        #[path = "paging_cost_proofs.rs"]
+        mod paging_cost_proofs;
         while p < va + 0x40_0000 {
             seen |= p == va;
             p += absent_span_pages(&m, root, p).max(1) * 4096;
@@ -4941,7 +4979,11 @@ mod fork_tests {
             destroy(&mut m, child, 4);
             destroy(&mut m, root, 4);
             assert!(m.cow.is_empty(), "budget {budget}: {:?}", m.cow);
-            assert!(m.pages.is_empty(), "budget {budget}: {} frames leaked", m.pages.len());
+            assert!(
+                m.pages.is_empty(),
+                "budget {budget}: {} frames leaked",
+                m.pages.len()
+            );
         }
     }
 
@@ -4973,7 +5015,12 @@ mod fork_tests {
     }
 
     /// Model munmap pre-pass: boundary paths, then covered drops.
-    fn prepare_unmap_model(m: &mut Memory, root: u64, lo: u64, hi: u64) -> Result<(), &'static str> {
+    fn prepare_unmap_model(
+        m: &mut Memory,
+        root: u64,
+        lo: u64,
+        hi: u64,
+    ) -> Result<(), &'static str> {
         private_va(m, root, lo)?;
         private_va(m, root, hi - 1)?;
         drop_covered(m, root, lo, hi).map_err(|_| "no room")
@@ -5024,7 +5071,11 @@ mod fork_tests {
             let b = share_tree(&mut m, a).unwrap();
             let before = m.remaining;
             prepare_unmap_model(&mut m, b, lo, hi).unwrap();
-            assert!(before - m.remaining <= 6, "[{lo:#x},{hi:#x}): {}", before - m.remaining);
+            assert!(
+                before - m.remaining <= 6,
+                "[{lo:#x},{hi:#x}): {}",
+                before - m.remaining
+            );
             // After the pre-pass, no shared link meets the range anywhere.
             let mut t = b;
             for (level, shift) in [(4usize, 39u32), (3, 30), (2, 21)] {
@@ -5097,7 +5148,10 @@ mod fork_tests {
             m.remaining = budget;
             assert!(prepare_unmap_model(&mut m, b, VA1, VA1 + 4096).is_err());
             // The mapping the unmap would have cleared is still there.
-            assert_eq!(view(&m) & 0x000f_ffff_ffff_f000, leaf & 0x000f_ffff_ffff_f000);
+            assert_eq!(
+                view(&m) & 0x000f_ffff_ffff_f000,
+                leaf & 0x000f_ffff_ffff_f000
+            );
             m.remaining = 10_000;
             destroy(&mut m, b, 4);
             destroy(&mut m, a, 4);

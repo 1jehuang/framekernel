@@ -151,8 +151,7 @@ impl ShmObject {
         // records it dirty first (O(dirty) writeback, `shm_dirty`): a
         // store through a read-only mapping faults back here.
         // (`crate::shm_wb_plan::fault_plan`, Verus: no lost write.)
-        let (map_w, mark) =
-            crate::shm_wb_plan::fault_plan(self.file.is_some(), write, writable);
+        let (map_w, mark) = crate::shm_wb_plan::fault_plan(self.file.is_some(), write, writable);
         if mark {
             self.dirty.lock().mark(index);
         }

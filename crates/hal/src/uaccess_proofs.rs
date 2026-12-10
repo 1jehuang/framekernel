@@ -81,7 +81,10 @@ fn prove_permission_walk_matches_four_level_contract() {
         e & required == required
             || (write
                 && e & REQUIRED_READ == REQUIRED_READ
-                && e & (paging::FLAG_PRESENT | paging::FLAG_WRITABLE | paging::FLAG_HUGE | (1 << 11))
+                && e & (paging::FLAG_PRESENT
+                    | paging::FLAG_WRITABLE
+                    | paging::FLAG_HUGE
+                    | (1 << 11))
                     == paging::FLAG_PRESENT | (1 << 11))
     };
     let p0 = link_ok(entries[0]);

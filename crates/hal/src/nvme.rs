@@ -1034,7 +1034,10 @@ mod layout_tests {
         assert_eq!(d(0, 0x0001_0007, 7, 0, true), Done(0));
         assert_eq!(d(1 << 16, 0x0003_0007 | (5 << 17), 7, 1, true), Done(5));
         // Head wraps and flips phase only at the end of the ring.
-        assert_eq!(plan::nvme_cq_advance(NVME_QUEUE_DEPTH - 1, true), (0, false));
+        assert_eq!(
+            plan::nvme_cq_advance(NVME_QUEUE_DEPTH - 1, true),
+            (0, false)
+        );
         assert_eq!(plan::nvme_cq_advance(0, true), (1, true));
     }
 

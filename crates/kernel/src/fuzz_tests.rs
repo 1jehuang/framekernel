@@ -345,8 +345,12 @@ fn regress_mremap_unmapped_range_is_efault_not_a_page_walk() {
     };
     assert!(matches!(proc.dispatch(args), SyscallAction::Return(-14)));
     for a in [
-        &include_bytes!("../fuzz/regressions/dispatch/timeout-61e111dd35dfe613143be5ea7bffcdc5fee9b1f1")[..],
-        &include_bytes!("../fuzz/regressions/dispatch/timeout-45631131a36ae1cc5e6c37c646e2bddcff64d0ed")[..],
+        &include_bytes!(
+            "../fuzz/regressions/dispatch/timeout-61e111dd35dfe613143be5ea7bffcdc5fee9b1f1"
+        )[..],
+        &include_bytes!(
+            "../fuzz/regressions/dispatch/timeout-45631131a36ae1cc5e6c37c646e2bddcff64d0ed"
+        )[..],
     ] {
         replay_dispatch(a);
     }
@@ -370,8 +374,12 @@ fn regress_mmap_offset_overflow_is_eoverflow_not_a_fault_panic() {
     };
     assert!(matches!(proc.dispatch(args), SyscallAction::Return(-75)));
     for a in [
-        &include_bytes!("../fuzz/regressions/dispatch/crash-3ddb2d4196324b2cc86145b08a347fe7df971222")[..],
-        &include_bytes!("../fuzz/regressions/dispatch/crash-f599697b6b30147d32f856298ab8c35990ffbc07")[..],
+        &include_bytes!(
+            "../fuzz/regressions/dispatch/crash-3ddb2d4196324b2cc86145b08a347fe7df971222"
+        )[..],
+        &include_bytes!(
+            "../fuzz/regressions/dispatch/crash-f599697b6b30147d32f856298ab8c35990ffbc07"
+        )[..],
     ] {
         replay_dispatch(a);
     }

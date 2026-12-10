@@ -96,7 +96,8 @@ mod kani_proofs {
         assert_eq!(f1.addr() % crate::PAGE_SIZE, 0);
         assert_eq!(f2.addr() % crate::PAGE_SIZE, 0);
         assert_ne!(
-            f1.addr(), f2.addr(),
+            f1.addr(),
+            f2.addr(),
             "frame allocator must never double-allocate"
         );
         assert!(f1.addr() >= base && f1.addr() < base + pages * crate::PAGE_SIZE);

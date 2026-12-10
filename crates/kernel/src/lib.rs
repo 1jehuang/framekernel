@@ -42,26 +42,26 @@ pub mod overlay_step;
 pub mod ownership;
 pub mod pathwalk;
 pub mod pid_space;
+pub mod proc;
 pub mod proc_target;
+pub mod procmaps;
 pub mod procview;
 pub mod procview_step;
-pub mod proc;
-pub mod procmaps;
 pub mod proofs;
 pub mod quota;
 pub mod quota_step;
 pub(crate) mod reach;
 pub mod reclaim_queue;
-pub mod retained_vfs;
 pub mod reclock;
+pub mod retained_vfs;
 pub mod rng;
 pub mod runq;
 pub mod sched;
 mod scripted;
 pub mod shm_cover;
-pub mod shm_zap_plan;
 pub mod shm_dirty;
 pub mod shm_wb_plan;
+pub mod shm_zap_plan;
 pub mod sidedoor;
 pub mod sidedoor_hal;
 pub mod sigmail;
@@ -86,9 +86,9 @@ pub mod vfs_errno;
 pub mod vfs_index;
 pub mod vfs_index_merge;
 pub mod vfs_index_step;
-pub mod wake_ring;
 #[cfg(test)]
 mod vfs_refine;
+pub mod wake_ring;
 
 #[cfg(fuzzing)]
 pub mod fuzz_api;
@@ -300,12 +300,16 @@ fn run_fixture_as(
     // structured failure (non-zero exit), never a panic.
     let late = linux_abi::OVERSLEEPS.swap(0, core::sync::atomic::Ordering::Relaxed);
     if late != 0 {
-        kprintln!("[acceptance] FAIL {path}: {late} timed sleepers overslept (BSP timer not re-armed)");
+        kprintln!(
+            "[acceptance] FAIL {path}: {late} timed sleepers overslept (BSP timer not re-armed)"
+        );
         hal::exit_qemu(0x11);
     }
     let lost = linux_abi::LOST_WAKES.swap(0, core::sync::atomic::Ordering::Relaxed);
     if lost != 0 {
-        kprintln!("[acceptance] FAIL {path}: {lost} lost wakeups (all tasks blocked untimed for 5 s)");
+        kprintln!(
+            "[acceptance] FAIL {path}: {lost} lost wakeups (all tasks blocked untimed for 5 s)"
+        );
         hal::exit_qemu(0x11);
     }
     let mapped = hal::mm::shared_mapped_refs();
@@ -470,7 +474,9 @@ fn nvme_irq_marker(live: bool, irq0: u64, nv0: (u64, u64, u64), serial: &str) {
 fn image_lower_layer(mut image: vfs::CowVfs) -> vfs::CowVfs {
     // Both the eager and lazy rootfs loaders arrive here before tenant
     // code runs. Never promote a tenant-modified tree to an import base.
-    image.seal_portable_base().expect("invalid boot rootfs base");
+    image
+        .seal_portable_base()
+        .expect("invalid boot rootfs base");
     let mut tenant = image.fork();
     tenant.set_max_inodes(vfs::DEFAULT_MAX_INODES);
     tenant
@@ -1829,7 +1835,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         hal::paging::switch_pml4(pml4_fork2);
         // Phase A under OOM fails cleanly too, and changes nothing.
         hal::paging::inject_pt_alloc_failures(64);
-        assert_eq!(hal::paging::try_prepare_unmap(test_va, 1), Err(-12), "K-b3: phase A OOM");
+        assert_eq!(
+            hal::paging::try_prepare_unmap(test_va, 1),
+            Err(-12),
+            "K-b3: phase A OOM"
+        );
         hal::paging::inject_pt_alloc_failures(64);
         let r = hal::paging::try_unmap_owned_range(test_va, 1, |_| {});
         hal::paging::inject_pt_alloc_failures(0);
@@ -1920,11 +1930,18 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             // mapping sits in fork-shared page tables fails with ENOMEM
             // under a table-frame shortage and changes nothing (file length,
             // mapping); the retry truncates and drops the page.
-            let sys6 = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4, a5, a6| {
-                match p.dispatch(SyscallArgs { nr, a1, a2, a3, a4, a5, a6 }) {
-                    SyscallAction::Return(v) => v,
-                    _ => panic!("K-b3: unexpected syscall action"),
-                }
+            let sys6 = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4, a5, a6| match p
+                .dispatch(SyscallArgs {
+                    nr,
+                    a1,
+                    a2,
+                    a3,
+                    a4,
+                    a5,
+                    a6,
+                }) {
+                SyscallAction::Return(v) => v,
+                _ => panic!("K-b3: unexpected syscall action"),
             };
             let space = hal::paging::create_user_pml4().expect("K-b3: pml4");
             hal::paging::switch_pml4(space);
@@ -1944,7 +1961,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             linux_abi::set_current_process(q);
             assert!(linux_abi::handle_page_fault(page, 6), "K-b3: shm fault");
             let mut q = linux_abi::take_current_process().expect("K-b3: proc");
-            assert!(hal::paging::translate(page).is_some(), "K-b3: shm page mapped");
+            assert!(
+                hal::paging::translate(page).is_some(),
+                "K-b3: shm page mapped"
+            );
             let sibling = hal::paging::clone_user_pml4(space).expect("K-b3: fork");
             hal::paging::inject_pt_alloc_failures(64);
             let r = sys(&mut q, 77, fd as u64, 0, 0, 0);
@@ -1952,25 +1972,45 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             assert_eq!(r, -12, "K-b3: ftruncate under OOM");
             let len = q.vfs.read_file("/", "f").map(|d| d.len());
             assert_eq!(len.ok(), Some(8192), "K-b3: ENOMEM truncated the file");
-            assert!(hal::paging::translate(page).is_some(), "K-b3: ENOMEM unmapped");
-            assert_eq!(sys(&mut q, 77, fd as u64, 0, 0, 0), 0, "K-b3: ftruncate retry");
-            assert_eq!(hal::paging::translate(page), None, "K-b3: page past EOF still mapped");
+            assert!(
+                hal::paging::translate(page).is_some(),
+                "K-b3: ENOMEM unmapped"
+            );
+            assert_eq!(
+                sys(&mut q, 77, fd as u64, 0, 0, 0),
+                0,
+                "K-b3: ftruncate retry"
+            );
+            assert_eq!(
+                hal::paging::translate(page),
+                None,
+                "K-b3: page past EOF still mapped"
+            );
             hal::paging::switch_pml4(kernel_pml4);
             let _ = hal::paging::destroy_user_pml4(sibling);
             drop(q);
             let _ = hal::paging::destroy_user_pml4(space);
         }
-        kprintln!("[rust-kernel] K-b3 ok: munmap/mprotect/ftruncate ENOMEM leave VMAs, file and mappings unchanged");
+        kprintln!(
+            "[rust-kernel] K-b3 ok: munmap/mprotect/ftruncate ENOMEM leave VMAs, file and mappings unchanged"
+        );
         {
             // O(dirty) shared file writeback: of 64 faulted-in pages of a
             // MAP_SHARED file, fsync copies exactly the 2 written ones, a
             // read fault maps read-only, and a store after the writeback
             // re-faults (re-recorded) and reaches the file at the next one.
-            let sys6 = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4, a5, a6| {
-                match p.dispatch(hal::syscall::SyscallArgs { nr, a1, a2, a3, a4, a5, a6 }) {
-                    hal::syscall::SyscallAction::Return(v) => v,
-                    _ => panic!("K-b3 wb: unexpected syscall action"),
-                }
+            let sys6 = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4, a5, a6| match p
+                .dispatch(hal::syscall::SyscallArgs {
+                    nr,
+                    a1,
+                    a2,
+                    a3,
+                    a4,
+                    a5,
+                    a6,
+                }) {
+                hal::syscall::SyscallAction::Return(v) => v,
+                _ => panic!("K-b3 wb: unexpected syscall action"),
             };
             let sys = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4| {
                 sys6(p, nr, a1, a2, a3, a4, 0, 0)
@@ -1978,7 +2018,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let space = hal::paging::create_user_pml4().expect("K-b3 wb: pml4");
             hal::paging::switch_pml4(space);
             let mut fvfs = vfs::CowVfs::new(1024 * 1024);
-            fvfs.write_file("/", "g", &[1u8; 64 * 4096]).expect("K-b3 wb: file");
+            fvfs.write_file("/", "g", &[1u8; 64 * 4096])
+                .expect("K-b3 wb: file");
             let mut q = linux_abi::ProcessContext::new(79, fvfs);
             let sva = sys(&mut q, 9, 0, 0x1000, 3, 0x22) as u64;
             let f = hal::mm::alloc_frame_charged().ok().expect("K-b3 wb: frame");
@@ -1991,35 +2032,64 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let mva = mva as u64;
             linux_abi::set_current_process(q);
             for i in 0..64u64 {
-                assert!(linux_abi::handle_page_fault(mva + i * 4096, 4), "K-b3 wb: read fault");
+                assert!(
+                    linux_abi::handle_page_fault(mva + i * 4096, 4),
+                    "K-b3 wb: read fault"
+                );
             }
             assert!(
                 hal::uaccess::copy_to_user(mva + 5 * 4096, &[9u8]).is_err(),
                 "K-b3 wb: read fault mapped a file page writable"
             );
             for i in [5u64, 40] {
-                assert!(linux_abi::handle_page_fault(mva + i * 4096, 6), "K-b3 wb: write fault");
+                assert!(
+                    linux_abi::handle_page_fault(mva + i * 4096, 6),
+                    "K-b3 wb: write fault"
+                );
                 hal::uaccess::copy_to_user(mva + i * 4096, &[9u8]).expect("K-b3 wb: store");
             }
             let mut q = linux_abi::take_current_process().expect("K-b3 wb: proc");
             let c0 = linux_abi::shm_file::wb_pages();
             assert_eq!(sys(&mut q, 74, fd as u64, 0, 0, 0), 0, "K-b3 wb: fsync");
-            assert_eq!(linux_abi::shm_file::wb_pages() - c0, 2, "K-b3 wb: fsync copied clean pages");
+            assert_eq!(
+                linux_abi::shm_file::wb_pages() - c0,
+                2,
+                "K-b3 wb: fsync copied clean pages"
+            );
             let d = q.vfs.read_file("/", "g").expect("K-b3 wb: read");
-            assert_eq!((d.page(5)[0], d.page(40)[0], d.page(6)[0]), (9, 9, 1), "K-b3 wb: bytes");
-            assert_eq!(hal::paging::translate(mva + 5 * 4096), None, "K-b3 wb: written page still mapped");
+            assert_eq!(
+                (d.page(5)[0], d.page(40)[0], d.page(6)[0]),
+                (9, 9, 1),
+                "K-b3 wb: bytes"
+            );
+            assert_eq!(
+                hal::paging::translate(mva + 5 * 4096),
+                None,
+                "K-b3 wb: written page still mapped"
+            );
             linux_abi::set_current_process(q);
-            assert!(linux_abi::handle_page_fault(mva + 5 * 4096, 6), "K-b3 wb: re-fault");
+            assert!(
+                linux_abi::handle_page_fault(mva + 5 * 4096, 6),
+                "K-b3 wb: re-fault"
+            );
             hal::uaccess::copy_to_user(mva + 5 * 4096 + 1, &[8u8]).expect("K-b3 wb: store 2");
             let mut q = linux_abi::take_current_process().expect("K-b3 wb: proc");
             // Snapshot without a process context: O(dirty), keeps the set.
             let c0 = linux_abi::shm_file::wb_pages();
             let snap = q.vfs.snapshot();
-            assert_eq!(linux_abi::shm_file::wb_pages() - c0, 1, "K-b3 wb: snapshot cost");
+            assert_eq!(
+                linux_abi::shm_file::wb_pages() - c0,
+                1,
+                "K-b3 wb: snapshot cost"
+            );
             drop(snap);
             let c0 = linux_abi::shm_file::wb_pages();
             assert_eq!(sys(&mut q, 74, fd as u64, 0, 0, 0), 0, "K-b3 wb: fsync 2");
-            assert_eq!(linux_abi::shm_file::wb_pages() - c0, 1, "K-b3 wb: second fsync cost");
+            assert_eq!(
+                linux_abi::shm_file::wb_pages() - c0,
+                1,
+                "K-b3 wb: second fsync cost"
+            );
             let d = q.vfs.read_file("/", "g").expect("K-b3 wb: read 2");
             assert_eq!(d.page(5)[1], 8, "K-b3 wb: store after writeback lost");
             assert_eq!(
@@ -2031,7 +2101,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             drop(q);
             let _ = hal::paging::destroy_user_pml4(space);
         }
-        kprintln!("[rust-kernel] K-b3 ok: shared file writeback copies only written pages (2 of 64), later stores kept, snapshot O(dirty)");
+        kprintln!(
+            "[rust-kernel] K-b3 ok: shared file writeback copies only written pages (2 of 64), later stores kept, snapshot O(dirty)"
+        );
 
         hal::paging::switch_pml4(kernel_pml4);
         kprintln!(
@@ -2177,7 +2249,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         );
                     }
                     ro_prev = Some(ro_after);
-                    kprintln!("[rust-kernel] Jcode acceptance: source teardown round {round} passed");
+                    kprintln!(
+                        "[rust-kernel] Jcode acceptance: source teardown round {round} passed"
+                    );
                 }
             }
             if let Ok(rustc_elf) = dyn_vfs.read_file("/", "/bin/rustc") {
@@ -2590,7 +2664,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     // uncharged, and silently widens the tenant's headroom.
                     linux_abi::sweep_shared_ro();
                     let launch = LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed);
-                    let quota = (crate::linux_abi::memcg_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
+                    let quota =
+                        (crate::linux_abi::memcg_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
                     linux_abi::set_memcg_quota(quota);
                     // And a CoW delta inode ceiling memcg_accept fills (ENOSPC).
                     let mut mvfs = cproc.vfs.fork();

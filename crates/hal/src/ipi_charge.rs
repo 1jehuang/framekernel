@@ -55,7 +55,11 @@ pub fn mint(last: &mut u64, now: u64, period: u64) -> u64 {
         *final(tokens) == if *old(tokens) + k >= burst { burst as int } else { *old(tokens) + k },
 ))]
 pub fn credit(tokens: &mut u64, k: u64, burst: u64) {
-    *tokens = if k >= burst - *tokens { burst } else { *tokens + k };
+    *tokens = if k >= burst - *tokens {
+        burst
+    } else {
+        *tokens + k
+    };
 }
 
 /// Sequential refill: [`mint`] then [`credit`] (the runtime does the two

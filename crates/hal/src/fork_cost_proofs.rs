@@ -166,7 +166,10 @@ fn protect_cost(lo: u64, hi: u64) {
         }
     }
     let _ = fork_tree::unshare_range(&mut m, ROOT, lo, hi);
-    assert!(m.pt_allocs <= met, "protect pre-pass > 1 frame per shared table");
+    assert!(
+        m.pt_allocs <= met,
+        "protect pre-pass > 1 frame per shared table"
+    );
     assert_eq!(m.leaf_allocs, 0);
 }
 

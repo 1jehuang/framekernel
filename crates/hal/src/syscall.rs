@@ -868,9 +868,7 @@ pub(crate) mod x86_64 {
             wrmsr(IA32_FMASK, crate::privilege::SYSCALL_FMASK); // IF/TF/DF/AC/NT
         }
         check_syscall_msrs();
-        crate::kprintln!(
-            "[rust-kernel] syscall MSR spec (Verus syscall_msr::msrs_ok): BSP ok"
-        );
+        crate::kprintln!("[rust-kernel] syscall MSR spec (Verus syscall_msr::msrs_ok): BSP ok");
     }
 
     /// Read back this CPU's SYSCALL MSRs and halt unless they match the

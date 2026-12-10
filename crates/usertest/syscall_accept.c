@@ -2129,6 +2129,10 @@ static int rooted_handle_accept(void) {
     CHECK(mkdirat(d, "inner/original", 0700) == 0);
     CHECK(renameat(d, "inner", d, "moved") == 0);
     CHECK(mkdirat(d, "inner", 0700) == 0);
+    CHECK(mkdirat(anchor, "created", 0700) == 0);
+    CHECK(fstatat(d, "moved/created", &actual, 0) == 0 && S_ISDIR(actual.st_mode));
+    CHECK(fstatat(d, "inner/created", &actual, 0) == -1 && errno == ENOENT);
+    CHECK(unlinkat(d, "moved/created", AT_REMOVEDIR) == 0);
     int child = syscall(SYS_openat2, anchor, "/original", how, sizeof(how));
     CHECK(child >= 0);
     CHECK(fstat(child, &actual) == 0 && fstatat(d, "moved/original", &expected, 0) == 0);

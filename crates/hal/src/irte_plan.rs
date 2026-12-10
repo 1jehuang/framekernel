@@ -476,7 +476,14 @@ mod tests {
     #[test]
     fn reserved_vectors_refused_and_reuse_needs_drain() {
         let all = [u64::MAX; 4];
-        for v in [0u8, 0x1f, LAPIC_TIMER_VECTOR, TLB_VECTOR, RESCHED_VECTOR, SPURIOUS_VECTOR] {
+        for v in [
+            0u8,
+            0x1f,
+            LAPIC_TIMER_VECTOR,
+            TLB_VECTOR,
+            RESCHED_VECTOR,
+            SPURIOUS_VECTOR,
+        ] {
             assert!(irte_alloc(IrteSlot::Free, 0x18, v, 0, &all).is_none());
         }
         let (live, lo, hi) = irte_alloc(IrteSlot::Free, 0x18, DEVICE_IRQ_VECTOR, 2, &all).unwrap();
@@ -489,7 +496,10 @@ mod tests {
         assert_eq!(f, IrteSlot::Free);
         assert!(irte_alloc(f, 0x20, DEVICE_IRQ_VECTOR, 2, &dest_mask_one(3)).is_none());
         assert!(irte_alloc(f, 0x20, DEVICE_IRQ_VECTOR, 200, &dest_mask_one(200)).is_some());
-        assert_eq!(decode_amd_irte(amd_irte(DEVICE_IRQ_VECTOR, 7)), Some((DEVICE_IRQ_VECTOR, 7)));
+        assert_eq!(
+            decode_amd_irte(amd_irte(DEVICE_IRQ_VECTOR, 7)),
+            Some((DEVICE_IRQ_VECTOR, 7))
+        );
         assert_eq!(decode_amd_irte(0), None);
     }
 }

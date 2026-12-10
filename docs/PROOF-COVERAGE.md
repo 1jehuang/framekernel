@@ -160,6 +160,8 @@ scripts/verify-verus.sh --roots crates/hal/verus/pcid_reuse.rs
 
 ### Toolchain pins
 
+The legacy BIOS trampoline has a separate [binary-linked Lean proof](BIOS-BOOT-PROOF.md): both page-size branches, from the Multiboot2 entry to the Rust call. This is not a promotion of the UEFI firmware/boot-services row in the scorecard.
+
 | Tool | Pin |
 | --- | --- |
 | Verus | release `0.2026.11.29.f823b28`, x86_64-linux zip sha256 `1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16`, Rust `1.100.0` (from `version.json`). Installed by `verify-verus.sh` into `/srv/rk/verus`. |

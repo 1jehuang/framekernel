@@ -195,8 +195,14 @@ mod imp {
     #[cfg(target_os = "none")]
     pub fn section(name: &[u8]) -> Option<(u64, u64)> {
         let (a, b) = match name {
-            b".kentry" => (&raw const __kentry_start as u64, &raw const __kentry_end as u64),
-            b".kdata" => (&raw const __kdata_start as u64, &raw const __kdata_end as u64),
+            b".kentry" => (
+                &raw const __kentry_start as u64,
+                &raw const __kentry_end as u64,
+            ),
+            b".kdata" => (
+                &raw const __kdata_start as u64,
+                &raw const __kdata_end as u64,
+            ),
             _ => return None,
         };
         (b > a).then_some((a, b - a))
@@ -514,7 +520,10 @@ mod tests {
         assert_eq!(find_section(&h, b".text"), Some((0xf800, 0x800)));
         h[t + 12..t + 16].copy_from_slice(&0xf801u32.to_le_bytes());
         assert_eq!(find_section(&h, b".text"), None);
-        assert_eq!(pe_section::loaded_span(u64::MAX - 3, 1, 2), Some((u64::MAX - 2, 2)));
+        assert_eq!(
+            pe_section::loaded_span(u64::MAX - 3, 1, 2),
+            Some((u64::MAX - 2, 2))
+        );
         assert_eq!(pe_section::loaded_span(u64::MAX - 3, 1, 3), None);
         assert_eq!(pe_section::loaded_span(u64::MAX, 1, 0), None);
         assert_eq!(find_section(&h[..t + 50], b".kentry"), None);

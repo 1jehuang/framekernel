@@ -4429,5 +4429,5 @@ mod portable;
 
 #[path = "vfs_rooted.rs"]
 mod rooted;
-pub use rooted::DirectoryPin;
 pub(crate) use rooted::DirectoryMutation;
+pub use rooted::DirectoryPin;

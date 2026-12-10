@@ -37,7 +37,7 @@ def symbols(data, names):
                 continue
             end = strings.find(b'\0', idx)
             require(idx < n and end >= 0, 'invalid symbol name offset')
-            name = strings[idx:end]
+            name = bytes(strings[idx:end])
             if name in names:
                 require(name not in syms, f'duplicate symbol {name!r}')
                 syms[name] = addr
@@ -45,8 +45,7 @@ def symbols(data, names):
     return [syms[s] for s in names]
 
 
-def extract(path):
-    data = path.read_bytes()
+def extract_bytes(data):
     require(data[:7] == b'\x7fELF\x02\x01\x01', 'need little-endian ELF64')
     kind, arch, ver, entry, phoff = struct.unpack_from('<HHIQQ', data, 16)
     require((kind, arch, ver) == (2, 62, 1), 'need post-fixup x86_64 ET_EXEC')
@@ -55,8 +54,10 @@ def extract(path):
     loads = []
     for i in range(count):
         typ, flags, off, va, pa, fs, ms, _ = struct.unpack_from('<II6Q', data, phoff+i*size)
-        if typ == 1 and ms:
+        if typ == 1:
             require(va == pa and fs <= ms and off+fs <= len(data), 'invalid identity LOAD')
+            if not ms:
+                continue
             require(all(va+ms <= old or old+n <= va for old, _, n, _, _ in loads), 'overlapping LOADs')
             loads.append((va, fs, ms, flags, off))
 
@@ -85,26 +86,64 @@ def extract(path):
     return vals, chunks, bounds, sha256(data).hexdigest()
 
 
-def cert(path, output):
+def extract(path):
+    return extract_bytes(path.read_bytes())
+
+
+def reader_controls(raw, entry, root):
+    """Check refusal for specific reasons before any model proof is attempted."""
+    phoff, = struct.unpack_from('<Q', raw, 32)
+    size, count = struct.unpack_from('<HH', raw, 54)
+    def load_for(addr):
+        for i in range(count):
+            p = phoff+i*size
+            kind, _, _, va, _, _, ms, _ = struct.unpack_from('<II6Q', raw, p)
+            if kind == 1 and va <= addr < va+ms:
+                return p, va
+        raise ValueError('missing control segment')
+    code, _ = load_for(entry)
+    scratch, va = load_for(root)
+    cases = [
+        ('wrong ELF entry', '<Q', 24, entry+1, 'invalid ELF entry'),
+        ('nonidentity load', '<Q', code+24, entry+1, 'invalid identity LOAD'),
+        ('nonexecutable entry', '<I', code+4, 4, 'missing required PT_LOAD'),
+        ('readonly scratch', '<I', scratch+4, 4, 'missing required PT_LOAD'),
+        ('scratch not zero-filled', '<Q', scratch+32, root-va+1, 'missing required PT_LOAD'),
+    ]
+    for name, fmt, off, value, expected in cases:
+        bad = bytearray(raw)
+        struct.pack_into(fmt, bad, off, value)
+        try:
+            extract_bytes(bad)
+        except ValueError as exc:
+            require(expected in str(exc), f'{name}: unexpected rejection: {exc}')
+        else:
+            raise ValueError(f'reader accepted {name}')
+    print(f'ELF reader rejected {len(cases)} invalid loader layouts')
+
+
+def cert(path, output, *, announce=True):
     vals, chunks, (lo, hi), digest = extract(path)
     def lit(xs):
         return '[' + ','.join(f'0x{x:02x}' for x in xs) + ']'
-    text = ('import RkProofs.BiosStart\nopen BiosImage BiosCertificate\n'
+    text = ('import RkProofs.BiosTrace\nopen BiosImage BiosCertificate\n'
             'set_option maxRecDepth 4096\n'
             f'-- sha256 of post-fixup ELF: {digest}\n'
             'def image : Layout := ⟨' + ','.join(map(str, vals)) + '⟩\n'
             f'def elf : Elf := ⟨image,{lo},{hi},' + ','.join(map(lit, chunks)) + '⟩\n'
             'theorem valid : elf.Valid := by decide\n'
-            'theorem linkedHandoff : type_of% (BiosStart.handoff elf valid) := BiosStart.handoff elf valid\n'
+            'theorem linkedHandoff : type_of% (BiosTrace.handoff elf valid) := BiosTrace.handoff elf valid\n'
             '#print axioms linkedHandoff\n')
     output.write_text(text)
-    print(f'BIOS ELF {digest}: {sum(map(len,chunks))} code/descriptor bytes, entry {vals[0]:#x}')
+    if announce:
+        print(f'BIOS ELF {digest}: {sum(map(len,chunks))} code/descriptor bytes, entry {vals[0]:#x}')
 
 
 def mutant_certificates(path, folder):
     """Flip one byte in a private copy of the ELF, re-extract, then restore."""
-    _, chunks, _, _ = extract(path)
     raw = path.read_bytes()
+    vals, chunks, _, _ = extract_bytes(raw)
+    reader_controls(raw, vals[0], vals[5])
     mutations = [
         ('invert_cpuid_branch', 0, '743131c9', 0, 0x75),
         ('huge_high_half', 0, '89cac1ea02', 4, 3),
@@ -127,7 +166,7 @@ def mutant_certificates(path, folder):
         require(value != raw[pos], 'ineffective mutant '+name)
         with tmp.open('r+b') as f:
             f.seek(pos); f.write(bytes([value]))
-        cert(tmp, folder/(name+'.lean'))
+        cert(tmp, folder/(name+'.lean'), announce=False)
         with tmp.open('r+b') as f:
             f.seek(pos); f.write(raw[pos:pos+1])
     tmp.unlink()
