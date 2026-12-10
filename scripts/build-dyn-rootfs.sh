@@ -16,6 +16,8 @@ int main(void) {
 }
 EOF
 cc -O2 "$ROOT/target/dyn_hello.c" -o "$STAGE/bin/dyn_hello"
+# Hostile two-tenant fixture (default run-qemu gate).
+cc -O2 -Wall -Werror "$ROOT/crates/usertest/tenant_hostile.c" -o "$STAGE/bin/tenant_hostile"
 cp -L /lib64/ld-linux-x86-64.so.2 "$STAGE/lib64/ld-linux-x86-64.so.2"
 cp -L /usr/lib/libc.so.6 "$STAGE/usr/lib/libc.so.6"
 
