@@ -131,10 +131,14 @@ mod imp {
     pub fn ibpb_barrier() {
         #[cfg(kani)]
         super::GHOST_BARRIERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(kani)]
+        super::GHOST_IBPB.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     pub fn verw_mds_clear() {
         #[cfg(kani)]
         super::GHOST_BARRIERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(kani)]
+        super::GHOST_VERW.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     pub fn l1d_flush() {
         #[cfg(kani)]
@@ -144,6 +148,16 @@ mod imp {
 
 #[cfg(kani)]
 pub(crate) static GHOST_BARRIERS: AtomicU64 = AtomicU64::new(0);
+/// Kani ghosts: IBPB / VERW barriers executed (per kind).
+#[cfg(kani)]
+pub(crate) static GHOST_IBPB: AtomicU64 = AtomicU64::new(0);
+#[cfg(kani)]
+pub(crate) static GHOST_VERW: AtomicU64 = AtomicU64::new(0);
+/// Kani: install a switch policy directly (production stores it in `init`).
+#[cfg(kani)]
+pub(crate) fn kani_set_policy(p: SwitchPolicy) {
+    POLICY.store(p.bits(), Ordering::Release);
+}
 
 pub use imp::{detect_caps, ibpb_barrier, l1d_flush, verw_mds_clear};
 

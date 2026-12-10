@@ -35,6 +35,8 @@ static RDTSCP: AtomicBool = AtomicBool::new(false);
 /// Index of the calling CPU (BSP = 0), always `< MAX_CPUS`.
 #[inline]
 pub fn cpu_id() -> usize {
+    #[cfg(kani)]
+    return KANI_CPU.load(Ordering::Relaxed);
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     if RDTSCP.load(Ordering::Relaxed) {
         let aux: u32;
@@ -49,6 +51,10 @@ pub fn cpu_id() -> usize {
     }
     cpu_id_slow()
 }
+
+/// Kani: the CPU the harness is currently executing production code on.
+#[cfg(kani)]
+static KANI_CPU: AtomicUsize = AtomicUsize::new(0);
 
 /// No-RDTSCP fallback, kept out of line so `cpu_id` inlines at every call
 /// site (`scripts/check-zero-cost-hal.py` found it emitted out of line).
@@ -591,6 +597,57 @@ mod core_sched_proofs {
             }
             assert!(held[0] == NO_TENANT || held[1] == NO_TENANT || held[0] == held[1]);
         }
+    }
+
+    /// A sibling holds A while the second CPU requests B. Observe its actual
+    /// claim step (a whole blocking gate cannot return yet), then release A
+    /// and complete the switch through the scheduler's real gate. Symbolic
+    /// policy bits independently control the IBPB and VERW stub counters.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_production_sched_no_smt_corun_and_switch_fenced() {
+        use crate::coresched::{Ph, gate_begin};
+        use crate::mitigation::{GHOST_IBPB, GHOST_VERW, kani_set_policy};
+        use crate::mitigation_policy::SwitchPolicy;
+        let policy = SwitchPolicy {
+            ibpb: kani::any(),
+            verw: kani::any(),
+            l1d: kani::any(),
+        };
+        kani_set_policy(policy);
+        let a = 2;
+        let b = 3;
+        KANI_CPU.store(0, Ordering::Relaxed);
+        set_cpu_tenant(a);
+        assert_eq!(ring3_enter().tenant(), a);
+        KANI_CPU.store(1, Ordering::Relaxed);
+        set_cpu_tenant(a);
+        assert_eq!(ring3_enter().tenant(), a);
+        ring3_exit();
+        set_cpu_tenant(b);
+        let w = &CORE_WORD[core_slot(1)];
+        let g = gate_begin(HELD[1].load(Ordering::Acquire), gate_tenant(1));
+        let g = word_step(w, g);
+        assert!(g.ph == Ph::Claim);
+        let blocked = word_step(w, g);
+        assert!(blocked.ph == Ph::Claim && blocked.held == NO_TENANT);
+        assert_eq!(core_owner_of(1), a);
+        KANI_CPU.store(0, Ordering::Relaxed);
+        ring3_exit();
+        KANI_CPU.store(1, Ordering::Relaxed);
+        let i = GHOST_IBPB.load(Ordering::Relaxed);
+        let v = GHOST_VERW.load(Ordering::Relaxed);
+        assert_eq!(ring3_enter().tenant(), b);
+        assert_eq!(current_tenant(1), b);
+        assert_eq!(core_owner_of(1), b);
+        assert_eq!(
+            GHOST_IBPB.load(Ordering::Relaxed) - i,
+            u64::from(policy.ibpb)
+        );
+        assert_eq!(
+            GHOST_VERW.load(Ordering::Relaxed) - v,
+            u64::from(policy.verw)
+        );
     }
 
     /// `core_claim` never admits a tenant other than the owner of a held word.
