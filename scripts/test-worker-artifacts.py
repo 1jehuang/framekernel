@@ -2,6 +2,8 @@
 import hashlib
 import io
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,16 @@ checker = runpy.run_path(str(Path(__file__).with_name('check-worker-artifacts.py
 
 
 class WorkerEvidence(unittest.TestCase):
+    def test_duplicate_json_fields_rejected_before_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / 'record.json'
+            for text in ('{"schema":1,"schema":2}', '{"artifacts":{"serial":{"bytes":0,"bytes":1}}}'):
+                manifest.write_text(text)
+                result = subprocess.run([sys.executable, checker['__file__'], '--root', tmp,
+                                         '--manifest', str(manifest)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('INVALID manifest: duplicate field', result.stderr)
+
     def test_invalid_metadata_precedes_missing_artifact(self):
         for size, digest in [(True, '0'*64), (-1, '0'*64), (1, 'z'*64), (1, None)]:
             record = {'artifacts': {checker['SERIAL']: {'bytes': size, 'sha256': digest}},

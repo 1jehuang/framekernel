@@ -17,6 +17,15 @@ RUN_FILES = ('revision', 'run/esp/EFI/BOOT/BOOTX64.EFI', RUN_SERIAL,
              'run/rustc-rootfs/workspace/j-target/debug/jcode')
 
 
+def unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f'duplicate field {key!r}')
+        fields[key] = value
+    return fields
+
+
 def check(root, manifest):
     artifacts = manifest.get('artifacts') if isinstance(manifest, dict) else None
     if not isinstance(artifacts, dict) or any(
@@ -80,5 +89,8 @@ if __name__ == '__main__':
     parser.add_argument('--root', type=Path, help='override the local artifact directory')
     parser.add_argument('--manifest', type=Path, default=MANIFEST, help='trusted evidence manifest')
     args = parser.parse_args()
-    record = json.loads(args.manifest.read_text())
+    try:
+        record = json.loads(args.manifest.read_text(), object_pairs_hook=unique_fields)
+    except ValueError as exc:
+        parser.exit(1, f'INVALID manifest: {exc}\n')
     raise SystemExit(check(args.root or REPO / record['artifact_root'], record))
