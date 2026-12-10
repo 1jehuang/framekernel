@@ -21,6 +21,12 @@
 
 use super::sync::{AtomicBool, AtomicU64, Ordering, shim_const_fn};
 
+/// The handshake's decisions, Verus-proved against an any-CPU interleaving
+/// model of this protocol (root `crates/kernel/verus/lease_step.rs`).
+#[path = "lease_step.rs"]
+pub mod step;
+use step::{Plan, is_settled, merge_plan, request_hits};
+
 /// Per-CPU lease handshake state.
 pub struct Lease {
     /// pid of the leased thread (0: none). Stays set until the hand-back.
@@ -74,19 +80,21 @@ impl Lease {
     /// reclaimer. `locked` tries the ordinary path without blocking and
     /// returns true if it handed the image back.
     pub fn merge_step(&self, deposit: impl FnOnce(), locked: impl FnOnce() -> bool) -> Merge {
-        if self.pid.load(Ordering::Acquire) == 0 {
-            return Merge::None;
+        let pid = self.pid.load(Ordering::Acquire);
+        let want = pid != 0 && self.want.load(Ordering::Acquire);
+        match merge_plan(pid, want) {
+            Plan::Nothing => Merge::None,
+            Plan::Deposit => {
+                deposit();
+                self.pid.store(0, Ordering::Release);
+                Merge::Slot
+            }
+            Plan::TryLocked if locked() => {
+                self.pid.store(0, Ordering::Release);
+                Merge::Locked
+            }
+            Plan::TryLocked => Merge::Retry,
         }
-        if self.want.load(Ordering::Acquire) {
-            deposit();
-            self.pid.store(0, Ordering::Release);
-            return Merge::Slot;
-        }
-        if locked() {
-            self.pid.store(0, Ordering::Release);
-            return Merge::Locked;
-        }
-        Merge::Retry
     }
 
     /// Lessee: back on the kernel root (after leaving the leased one).
@@ -97,8 +105,8 @@ impl Lease {
     /// Reclaimer (`SCHED` held): flag this CPU if it may be on `pml4` for
     /// `pid`. True if the caller must wait for [`Lease::settled`].
     pub fn request(&self, pml4: u64, pid: u64) -> bool {
-        if self.held.load(Ordering::Acquire) == pml4 && self.held_pid.load(Ordering::Relaxed) == pid
-        {
+        let held = self.held.load(Ordering::Acquire);
+        if request_hits(held, self.held_pid.load(Ordering::Relaxed), pml4, pid) {
             self.want.store(true, Ordering::Release);
             return true;
         }
@@ -107,7 +115,7 @@ impl Lease {
 
     /// Reclaimer: the CPU has left `pml4` (any deposit is visible).
     pub fn settled(&self, pml4: u64) -> bool {
-        self.held.load(Ordering::Acquire) != pml4
+        is_settled(self.held.load(Ordering::Acquire), pml4)
     }
 
     /// Reclaimer: done with this CPU (then take the slot).
