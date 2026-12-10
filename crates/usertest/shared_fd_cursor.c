@@ -90,6 +90,16 @@ int main(void) {
     unsigned char got[7];
     CHECK(pread(out, got, sizeof got, 0) == sizeof got);
     CHECK(!memcmp(got, bytes + TOTAL - 3, 3) && got[3] == 0 && !memcmp(got + 4, got, 3));
+    /* Append the final two source bytes via the shared destination cursor. */
+    CHECK(lseek(out_alias, 0, SEEK_END) == 7);
+    src_pos = TOTAL - 2;
+    CHECK(copy_file_range(fd, &src_pos, out, NULL, 9, 0) == 2 && src_pos == TOTAL);
+    CHECK(lseek(out_alias, 0, SEEK_CUR) == 9 && lseek(alias, 0, SEEK_CUR) == 17);
+    CHECK(copy_file_range(alias, &src_pos, out_alias, NULL, 9, 0) == 0 && src_pos == TOTAL);
+    CHECK(lseek(out, 0, SEEK_CUR) == 9 && lseek(fd, 0, SEEK_CUR) == 17);
+    unsigned char appended[10];
+    CHECK(pread(out, appended, sizeof appended, 0) == 9);
+    CHECK(!memcmp(appended, got, sizeof got) && !memcmp(appended + sizeof got, bytes + TOTAL - 2, 2));
     CHECK(ftruncate(out, 0) == 0 && lseek(out, 0, SEEK_SET) == 0);
     CHECK(pipe(gate) == 0);
     child = fork();
