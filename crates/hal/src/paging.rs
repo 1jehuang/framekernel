@@ -197,6 +197,28 @@ mod x86_64 {
         }
     }
 
+    /// One leaf retirement for `tlb_retire::retire_replaced`/`retire_cleared`
+    /// (Verus): `clear` is the page-table write of the leaf at `vaddr`, run
+    /// first; `shootdown` is `flush_tlb(vaddr)` of that same address, run
+    /// after it. `scripts/verify-frame-release-sites.py` checks every user.
+    struct LeafAt<C> {
+        vaddr: u64,
+        clear: Option<C>,
+    }
+
+    impl<C: FnOnce() -> Result<u64, &'static str>> crate::tlb_retire::LeafRetire for LeafAt<C> {
+        fn clear(&mut self) -> Result<u64, &'static str> {
+            match self.clear.take() {
+                Some(c) => c(),
+                None => Err("leaf already cleared"),
+            }
+        }
+
+        fn shootdown(&mut self) -> bool {
+            flush_tlb(self.vaddr)
+        }
+    }
+
     /// `vaddr` is in a user root's private half (PML4 slots 0..256, never
     /// shared with the kernel root) and the active root is a user root.
     #[inline]
@@ -531,17 +553,22 @@ mod x86_64 {
         {
             return Err("user mapping of a DMA-pinned frame");
         }
-        let old = {
-            let root = read_cr3();
-            let _g = pt_share_hw::private_path(root, vaddr)?;
-            walk::map_4k_in(&mut TenantTables, root, vaddr, frame.addr(), flags)?
-        };
-        pt_share_hw::drain_retired();
         // x86 never caches a non-present translation (SDM 4.10.2.3), and a fresh
         // intermediate table only replaced a non-present parent: filling a hole
         // needs no invalidation, so demand faults never IPI other CPUs.
-        let present = old & FLAG_PRESENT != 0;
-        if !crate::tlb_retire::may_release(present, !present || flush_tlb(vaddr)) {
+        let (old, release) = crate::tlb_retire::retire_replaced(&mut LeafAt {
+            vaddr,
+            clear: Some(|| {
+                let old = {
+                    let root = read_cr3();
+                    let _g = pt_share_hw::private_path(root, vaddr)?;
+                    walk::map_4k_in(&mut TenantTables, root, vaddr, frame.addr(), flags)?
+                };
+                pt_share_hw::drain_retired();
+                Ok(old)
+            }),
+        })?;
+        if !release {
             // Stale translations may remain: leak the replaced leaf.
             return Ok(0);
         }
@@ -589,24 +616,28 @@ mod x86_64 {
         if !mm::shared_inc(frame) {
             return Err("shared frame is no longer live");
         }
-        let old = match pt_share_hw::private_path(read_cr3(), vaddr).and_then(|_g| {
-            walk::map_4k_soft_in(
-                &mut TenantTables,
-                read_cr3(),
-                vaddr,
-                frame.addr(),
-                flags,
-                FLAG_SHARED,
-            )
+        let (old, release) = match crate::tlb_retire::retire_replaced(&mut LeafAt {
+            vaddr,
+            clear: Some(|| {
+                pt_share_hw::private_path(read_cr3(), vaddr).and_then(|_g| {
+                    walk::map_4k_soft_in(
+                        &mut TenantTables,
+                        read_cr3(),
+                        vaddr,
+                        frame.addr(),
+                        flags,
+                        FLAG_SHARED,
+                    )
+                })
+            }),
         }) {
-            Ok(old) => old,
+            Ok(r) => r,
             Err(e) => {
                 mm::shared_dec(frame);
                 return Err(e);
             }
         };
-        let present = old & FLAG_PRESENT != 0;
-        if crate::tlb_retire::may_release(present, !present || flush_tlb(vaddr)) {
+        if release {
             release_leaf(old);
         }
         Ok(())
@@ -632,24 +663,28 @@ mod x86_64 {
         if !mm::shared_inc(f) {
             return Err("shared memory frame is no longer live");
         }
-        let old = match pt_share_hw::private_path(read_cr3(), vaddr).and_then(|_g| {
-            walk::map_4k_soft_in(
-                &mut TenantTables,
-                read_cr3(),
-                vaddr,
-                frame.addr(),
-                flags,
-                FLAG_SHARED | FLAG_SHM,
-            )
+        let (old, release) = match crate::tlb_retire::retire_replaced(&mut LeafAt {
+            vaddr,
+            clear: Some(|| {
+                pt_share_hw::private_path(read_cr3(), vaddr).and_then(|_g| {
+                    walk::map_4k_soft_in(
+                        &mut TenantTables,
+                        read_cr3(),
+                        vaddr,
+                        frame.addr(),
+                        flags,
+                        FLAG_SHARED | FLAG_SHM,
+                    )
+                })
+            }),
         }) {
-            Ok(old) => old,
+            Ok(r) => r,
             Err(e) => {
                 mm::shared_dec(f);
                 return Err(e);
             }
         };
-        let present = old & FLAG_PRESENT != 0;
-        if crate::tlb_retire::may_release(present, !present || flush_tlb(vaddr)) {
+        if release {
             release_leaf(old);
         }
         Ok(())
@@ -663,13 +698,21 @@ mod x86_64 {
         if fork_mapping_locked(read_cr3()) {
             return None;
         }
-        let e = {
-            let _g = pt_share_hw::private_path(read_cr3(), vaddr).ok()?;
-            walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr)?
-        };
-        pt_share_hw::drain_retired();
         // Never hand back a frame another CPU may still reach: leak it.
-        match super::reclaim_leaf(e, flush_tlb(vaddr)) {
+        let (e, rc) = crate::tlb_retire::retire_cleared(&mut LeafAt {
+            vaddr,
+            clear: Some(|| {
+                let e = {
+                    let _g = pt_share_hw::private_path(read_cr3(), vaddr)?;
+                    walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr)
+                        .ok_or("no leaf")?
+                };
+                pt_share_hw::drain_retired();
+                Ok(e)
+            }),
+        })
+        .ok()?;
+        match rc {
             super::Reclaim::Leak => None,
             super::Reclaim::Shared(a) => {
                 let f = mm::SharedFrame::from_shared_leaf(a);

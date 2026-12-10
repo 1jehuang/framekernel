@@ -34,7 +34,7 @@ SINKS = [
     r"\bbreak_share\(va,",
 ]
 
-GATES = ("tlb_retire::may_release(", "reclaim_leaf(")
+GATES = ("tlb_retire::may_release(", "reclaim_leaf(", "tlb_retire::retire_replaced(", "tlb_retire::retire_cleared(")
 # A release decided by a raw ack instead of a gate.
 RAW = re.compile(r"\|\|\s*flush_tlb\(|\bif ok \{|\bif acked \{")
 
@@ -140,17 +140,116 @@ def check(src):
     # map_4k releases the leaf map_4k_borrowed returns: 0 (leaked) unless
     # its may_release gate passed.
     mb = [x for x in spans if x[0] == "map_4k_borrowed"]
-    if not any("tlb_retire::may_release(" in src[a:b] and "return Ok(0)" in src[a:b] for _, a, b in mb):
+    if not any("tlb_retire::retire_replaced(" in src[a:b] and re.search(r"if !release \{\s*(//[^\n]*\s*)*return Ok\(0\);", src[a:b]) for _, a, b in mb):
         errs.append("map_4k_borrowed no longer returns 0 unless its may_release gate passed")
     for n in sorted((GATED | set(EXEMPT)) - seen):
         errs.append(f"stale table entry `{n}`: no release sink found")
+    errs += check_premises(src, spans)
+    return errs
+
+
+# Gate premises (FA-3): the PTE is cleared before the gate is consulted and
+# the ack is of a shootdown of that leaf issued after the clear.
+# Single-leaf paths run through the Verus-verified `tlb_retire::retire_*`
+# (clear, then shootdown; `acked_after_clear`), via the `LeafAt` adapter.
+COMPOSED = {
+    "map_4k_borrowed": ("retire_replaced", "walk::map_4k_in("),
+    "map_4k_shared": ("retire_replaced", "walk::map_4k_soft_in("),
+    "map_4k_shm": ("retire_replaced", "walk::map_4k_soft_in("),
+    "unmap_4k_entry": ("retire_cleared", "walk::unmap_4k_entry_in("),
+}
+# Batched paths: every leaf clear of a chunk precedes its one shootdown.
+BATCHED = {
+    "try_unmap_owned_range": "walk::unmap_4k_entry_in(",
+    "try_protect_range": "walk::protect_page_in(",
+}
+FLUSH = re.compile(r"\bflush_tlb\(|flush_active_user_cpus\(|tlb::flush_")
+CLEARS = re.compile(r"walk::(map_4k_in|map_4k_soft_in|unmap_4k_entry_in|protect_page_in)\(")
+
+
+def brace_end(src, i):
+    depth = 0
+    while i < len(src):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return i
+
+
+def check_premises(src, spans):
+    errs = []
+    by = {}
+    for n, a, b in spans:
+        if not test_region(src, a):
+            by.setdefault(n, (a, b))
+    # The adapter: clear runs the closure once; shootdown flushes its own vaddr.
+    m = re.search(r"impl<C: FnOnce\(\) -> Result<u64, &'static str>> crate::tlb_retire::LeafRetire for LeafAt<C> \{", src)
+    if not m:
+        errs.append("LeafAt adapter for tlb_retire::LeafRetire missing")
+    else:
+        body = src[m.end():brace_end(src, m.end() - 1)]
+        sd = re.search(r"fn shootdown\(&mut self\) -> bool \{\s*flush_tlb\(self\.vaddr\)\s*\}", body)
+        cl = re.search(r"fn clear\(&mut self\) -> Result<u64, &'static str> \{\s*match self\.clear\.take\(\) \{\s*Some\(c\) => c\(\),\s*None => Err\(", body)
+        if not sd:
+            errs.append("LeafAt::shootdown is not exactly flush_tlb(self.vaddr) (ack of another address or no shootdown)")
+        if not cl:
+            errs.append("LeafAt::clear does not run its clear closure exactly once")
+    for fn, (gate, prim) in COMPOSED.items():
+        if fn not in by:
+            errs.append(f"composed path `{fn}` missing")
+            continue
+        a, b = by[fn]
+        body = src[a:b]
+        g = body.find(f"tlb_retire::{gate}(&mut LeafAt {{")
+        if g < 0:
+            errs.append(f"`{fn}` does not retire its leaf through tlb_retire::{gate}(&mut LeafAt {{..}})")
+            continue
+        lit = body[g:brace_end(body, body.find("{", g))]
+        if not re.search(r"LeafAt \{\s*vaddr,\s*clear: Some\(\|\| \{", lit):
+            errs.append(f"`{fn}` LeafAt does not shoot down the cleared vaddr")
+        if not re.search(re.escape(prim) + r"[^;]*\bvaddr\b", lit):
+            errs.append(f"`{fn}` clear closure does not run {prim}..vaddr..)")
+        outside = body[:g] + body[g + len(lit):]
+        if FLUSH.search(outside):
+            errs.append(f"`{fn}` shoots down outside the verified clear-then-shootdown order")
+        if CLEARS.search(outside):
+            errs.append(f"`{fn}` writes a leaf outside the verified clear closure")
+        if FLUSH.search(lit):
+            errs.append(f"`{fn}` clear closure shoots down (ack may predate the clear)")
+    for fn, prim in BATCHED.items():
+        if fn not in by:
+            errs.append(f"batched path `{fn}` missing")
+            continue
+        a, b = by[fn]
+        body = src[a:b]
+        c, f = body.find(prim), FLUSH.search(body)
+        if c < 0 or f is None or not c < f.start():
+            errs.append(f"`{fn}`: chunk shootdown not after its leaf clears")
+    # Stale leaves: the ticket is drawn after the clear, the ack ticket before
+    # its flush (may_retire then requires leaf_seq < ack_seq).
+    if "unmap_4k_stale" in by:
+        a, b = by["unmap_4k_stale"]
+        body = src[a:b]
+        c, t = body.find("walk::unmap_4k_entry_in("), body.find("stale_tick()")
+        if not 0 <= c < t:
+            errs.append("unmap_4k_stale draws its ticket before clearing the leaf")
+    if "flush_stale" in by:
+        a, b = by["flush_stale"]
+        body = src[a:b]
+        f = FLUSH.search(body)
+        if f is None or not 0 <= body.find("super::stale_tick()") < f.start():
+            errs.append("flush_stale draws its ack ticket after the flush began")
     return errs
 
 
 MUTANTS = [
-    ("map_4k_shm bypasses may_release with the raw ack",
-     "        let present = old & FLAG_PRESENT != 0;\n        if crate::tlb_retire::may_release(present, !present || flush_tlb(vaddr)) {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return",
-     "        if old & FLAG_PRESENT == 0 || flush_tlb(vaddr) {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return"),
+    ("map_4k_shm releases on a raw ack after its gate",
+     "        if release {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return",
+     "        if release || flush_tlb(vaddr) {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return"),
     ("CoW commit frees the old frame without the gate",
      "        if crate::tlb_retire::may_release(true, flush_tlb(va)) {\n            mm::dealloc_frame(PhysFrame::from_cleared_leaf(old));",
      "        if flush_tlb(va) {\n            mm::dealloc_frame(PhysFrame::from_cleared_leaf(old));"),
@@ -161,8 +260,26 @@ MUTANTS = [
      "    pub fn active_pml4() -> u64 {",
      "    pub fn sneaky(e: u64) {\n        mm::dealloc_frame(PhysFrame::from_cleared_leaf(e));\n    }\n\n    pub fn active_pml4() -> u64 {"),
     ("map_4k_borrowed returns the replaced leaf without its gate",
-     "        if !crate::tlb_retire::may_release(present, !present || flush_tlb(vaddr)) {\n            // Stale",
-     "        if !(!present || flush_tlb(vaddr)) {\n            // Stale"),
+     "        if !release {\n            // Stale",
+     "        if false {\n            // Stale"),
+    ("unmap_4k_entry clears outside the verified order",
+     "        // Never hand back a frame another CPU may still reach: leak it.\n        let (e, rc)",
+     "        let _ = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr);\n        let (e, rc)"),
+    ("map_4k_shm shoots down before the clear",
+     "                        FLAG_SHARED | FLAG_SHM,\n                    )\n                })\n            }),",
+     "                        FLAG_SHARED | FLAG_SHM,\n                    )\n                })\n            }),\n            _pre: flush_tlb(vaddr),"),
+    ("adapter shoots down another address",
+     "            flush_tlb(self.vaddr)",
+     "            flush_tlb(0)"),
+    ("map_4k_borrowed bypasses retire_replaced",
+     "let (old, release) = crate::tlb_retire::retire_replaced(&mut LeafAt {",
+     "let (old, release) = crate::tlb_retire::retire_replaced_unchecked(&mut LeafAt {"),
+    ("batched unmap flushes before clearing",
+     "        let mut cleared = [(0u64, 0u64); CHUNK];",
+     "        let _ = flush_active_user_cpus(start, pages);\n        let mut cleared = [(0u64, 0u64); CHUNK];"),
+    ("stale ticket drawn before the clear",
+     "            return None;\n        }\n        let e = {\n            let _g = pt_share_hw::private_path(root, vaddr).ok()?;\n            walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?\n        };\n        Some(super::StaleLeaf {\n            entry: e,\n            root,\n            seq: super::stale_tick(),",
+     "            return None;\n        }\n        let t = super::stale_tick();\n        let e = {\n            let _g = pt_share_hw::private_path(root, vaddr).ok()?;\n            walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?\n        };\n        Some(super::StaleLeaf {\n            entry: e,\n            root,\n            seq: t,"),
     ("destroy_user_pml4 drops its gate",
      "        if !crate::tlb_retire::may_release(true, crate::tlb::flush_all_cpus_scoped(user_root)) {",
      "        if !crate::tlb::flush_all_cpus_scoped(user_root) {"),

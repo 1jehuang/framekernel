@@ -459,6 +459,32 @@ pub proof fn lemma_gate_free_preserves(s: St, t: nat)
     lemma_step_inv(s, Step::Free(t));
 }
 
+/// Gate premises discharged for the single-leaf paths (`map_4k_borrowed`,
+/// `map_4k_shared`, `map_4k_shm`, `unmap_4k_entry`, which run the verified
+/// `tlb_retire::retire_replaced`/`retire_cleared`): the model's `Unmap`
+/// happened at the clear (model generation `gen` = the leaf's
+/// `cleared_at`), so the holder retires at `cleared_at + 1`; the gate's
+/// `acked_after_clear` (an ack through a generation published after the
+/// clear) then gives `gate_abs` and an enabled `Free` in any later state
+/// whose CPU acks are at least the adapter's `acked_through`.
+pub(crate) proof fn lemma_retire_premises<L: crate::tlb_retire::LeafRetire>(l: L, s: St, t: nat, s2: St)
+    requires
+        inv(s), enabled(s, Step::Unmap(t)),
+        crate::tlb_retire::acked_after_clear(l),
+        l.cleared_at()->Some_0 == s.gen,
+        s2.pc.dom().contains(t),
+        s2.pc[t] == next(s, Step::Unmap(t)).pc[t],
+        forall|c: int| 0 <= c < s2.ack.len() ==> #[trigger] s2.ack[c] >= l.acked_through(),
+    ensures
+        gate_abs(s2, s2.pc[t], true, true),
+        enabled(s2, Step::Free(t)),
+{
+    assert(s2.pc[t] == Pc::Retiring(held(s.pc[t]), (s.gen + 1) as nat));
+    assert forall|c: int| 0 <= c < s2.ack.len() implies #[trigger] s2.ack[c] >= (s.gen + 1) as nat by {
+        assert(s2.ack[c] >= l.acked_through());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Refinement, allocation side: the production issue decisions
 // (`frame_stack::pop`, `frame_bitmap::take_free` + `frame_addr`,

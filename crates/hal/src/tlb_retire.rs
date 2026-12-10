@@ -106,6 +106,102 @@ pub(crate) fn may_retire(
     ok && leaf_root == ack_root && leaf_seq < ack_seq
 }
 
+/// One single-leaf retirement in production order (`paging.rs`
+/// `map_4k_borrowed`, `map_4k_shared`, `map_4k_shm`, `unmap_4k_entry`):
+/// `clear` writes the page table (clear or replace the leaf), `shootdown`
+/// is the `flush_tlb` of that leaf's address.
+///
+/// Ghost view: `published` is the last shootdown generation published
+/// (`tlb_ack` GEN, monotone); `cleared_at` the generation current when the
+/// leaf stopped being reachable through the page table; `acked_through` the
+/// generation every target CPU acknowledged (`scan_acked`). Trusted: the
+/// `paging.rs` adapter's `clear` is the walk write and its `shootdown` is
+/// `tlb_ack::shootdown` (which publishes a fresh generation, Verus
+/// `tlb_ack`), checked syntactically by `scripts/verify-frame-release-sites.py`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) trait LeafRetire {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    uninterp spec fn published(&self) -> nat;
+    uninterp spec fn cleared_at(&self) -> Option<nat>;
+    uninterp spec fn acked_through(&self) -> nat;
+    }
+
+    /// Clear or replace the leaf; the previous entry.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self).published() >= old(self).published(),
+            final(self).acked_through() == old(self).acked_through(),
+            r is Ok ==> final(self).cleared_at() is Some
+                && final(self).cleared_at()->Some_0 <= final(self).published(),
+            r is Err ==> final(self).cleared_at() == old(self).cleared_at(),
+    ))]
+    fn clear(&mut self) -> Result<u64, &'static str>;
+
+    /// Shoot down the leaf's translation: publishes a generation newer than
+    /// every earlier one; `true` only if every target CPU acknowledged it.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            final(self).published() > old(self).published(),
+            final(self).cleared_at() == old(self).cleared_at(),
+            r ==> final(self).acked_through() >= final(self).published(),
+    ))]
+    fn shootdown(&mut self) -> bool;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The FA-3 premise of the gates above, for one leaf: the gate saw an ack
+/// of a generation published after the PTE was cleared.
+pub(crate) open spec fn acked_after_clear<L: LeafRetire>(l: L) -> bool {
+    &&& l.cleared_at() is Some
+    &&& l.cleared_at()->Some_0 < l.published()
+    &&& l.acked_through() >= l.published()
+}
+}
+
+/// Replace path: clear the leaf, shoot it down only if it was present
+/// (a non-present leaf is never cached, SDM 4.10.2.3), then decide with
+/// [`may_release`]. `Ok((old, release))`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Ok((e, rel)) => final(l).cleared_at() is Some
+                && (rel && e & FLAG_PRESENT != 0 ==> acked_after_clear(*final(l))),
+            Err(_) => true,
+        },
+))]
+pub(crate) fn retire_replaced<L: LeafRetire>(l: &mut L) -> Result<(u64, bool), &'static str> {
+    let e = match l.clear() {
+        Ok(e) => e,
+        Err(x) => return Err(x),
+    };
+    let present = e & FLAG_PRESENT != 0;
+    let acked = !present || l.shootdown();
+    Ok((e, may_release(present, acked)))
+}
+
+/// Unmap path: clear the leaf, always shoot down (PROT_NONE leaves own
+/// frames too), then decide with [`reclaim_leaf`]. A frame is handed back
+/// only under [`acked_after_clear`].
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Ok((e, rc)) => final(l).cleared_at() is Some
+                && (!(rc is Leak) ==> acked_after_clear(*final(l))
+                    && e & (FLAG_PRESENT | FLAG_PROT_NONE) != 0),
+            Err(_) => true,
+        },
+))]
+pub(crate) fn retire_cleared<L: LeafRetire>(l: &mut L) -> Result<(u64, Reclaim), &'static str> {
+    let e = match l.clear() {
+        Ok(e) => e,
+        Err(x) => return Err(x),
+    };
+    let acked = l.shootdown();
+    Ok((e, reclaim_leaf(e, acked)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
