@@ -4583,3 +4583,52 @@ mod portable;
 mod rooted;
 pub(crate) use rooted::DirectoryMutation;
 pub use rooted::DirectoryPin;
+
+/// K-b3 cost contract of the production `VfsState::rollback_counted`,
+/// lifted from the host test to Kani.
+#[cfg(kani)]
+mod kani_rollback_cost {
+    use super::VfsState;
+
+    /// For a workspace of 0..=2 unrelated renamed files (each in the inode
+    /// table and the reverse index), an open fd whose file was renamed
+    /// before the snapshot and optionally renamed again or unlinked after
+    /// it, and an optional hard link: the rollback's ghost work is at most
+    /// `|snapshot orphans| + 2 + |names(ino)| + |paths_of(ino)|`. The bound
+    /// has no term in the workspace size, so a scan of the inode table
+    /// (visiting the unrelated names) violates it.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_rollback_work_bounded_by_fds() {
+        let n: u8 = kani::any();
+        kani::assume(n <= 2);
+        let mut v = VfsState::new(usize::MAX);
+        v.mkdir("/", "/w").unwrap();
+        if n >= 1 {
+            v.write_file("/", "/w/f0", b"d").unwrap();
+            v.rename("/", "/w/f0", "/w/a0", false).unwrap();
+        }
+        if n >= 2 {
+            v.write_file("/", "/w/f1", b"d").unwrap();
+            v.rename("/", "/w/f1", "/w/a1", false).unwrap();
+        }
+        v.write_file("/", "/w/x", b"x").unwrap();
+        let (_h, _t) = v.open_handle("/w/x").unwrap();
+        v.rename("/", "/w/x", "/w/y", false).unwrap();
+        if kani::any() {
+            v.link("/", "/w/y", "/w/l").unwrap();
+        }
+        let snap = v.snapshot();
+        let ino = v.ino("/w/y");
+        match kani::any::<u8>() {
+            0 => v.rename("/", "/w/y", "/w/z", false).unwrap(),
+            1 => v.unlink("/", "/w/y").unwrap(),
+            _ => {}
+        }
+        let work = v.rollback_counted(&snap);
+        let t = &snap.inos;
+        let links = t.names.get(&ino).map_or(0, |s| s.len());
+        let hits = t.by_path.paths_of(ino).count();
+        assert!(work <= snap.open.orphans.len() + 2 + links + hits);
+    }
+}
