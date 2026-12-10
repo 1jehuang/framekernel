@@ -402,10 +402,9 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             let _ = paging::destroy_user_pml4(pml4);
             return SyscallAction::Return(-ENOMEM);
         };
-        let parent = index
-            .iter()
-            .position(|&x| x == p.proc.task.parent)
-            .expect("tree order");
+        // Verified first match (`freeze_gate::parent_slot`): below this slot.
+        let parent =
+            crate::freeze_gate::parent_slot(&index, p.proc.task.parent).expect("tree order");
         if !strip_shm(&p.proc, m4) {
             let _ = paging::destroy_user_pml4(m4);
             for m in members {
@@ -583,8 +582,13 @@ pub(in crate::linux_abi) fn thaw(id: u64, bind: Option<(u32, u32)>) -> SyscallAc
             // Its own filesystem namespace, starting at the frozen files (O(1)),
             // shared by the whole thawed tree.
             let vfs = cur.vfs.fork_from(&snap.vfs);
-            let srcs = core::iter::once((&snap.proc, snap.regs, usize::MAX))
-                .chain(snap.members.iter().map(|m| (&m.proc, m.regs, m.parent)));
+            // Slot `i` resumes from captured frame `i` (verified
+            // `freeze_gate::thaw_frames`, the image `lemma_thaw_image` restores).
+            let member_frames: Vec<(UserRegs, usize)> =
+                snap.members.iter().map(|m| (m.regs, m.parent)).collect();
+            let frames = crate::freeze_gate::thaw_frames(snap.regs, &member_frames);
+            let procs = core::iter::once(&snap.proc).chain(snap.members.iter().map(|m| &m.proc));
+            let srcs = procs.zip(frames).map(|(p, (r, parent))| (p, r, parent));
             let mut tree: Vec<(ProcessContext, UserRegs)> = Vec::with_capacity(spaces.len());
             // Neither the restorer's nor the captured process's grants authorize a clone.
             let inet_ns = inet_sys::new_namespace();

@@ -410,6 +410,287 @@ where
     tree_running(&parked, &running, root)
 }
 
+// ---------------------------------------------------------------------------
+// The snapshot image (`live_snapshot::LiveSnapshot`): what `FzSt.mem` stands
+// for. A capture saves every tree slot's register frame (`regs`, the root's
+// and each `Member.regs`) and a CoW clone of its user page table
+// (`clone_user_pml4`: PTE copy, frames shared, `cow_mark_entry`). A thaw
+// clones those page tables again and resumes slot `i` from register frame
+// `i` (`thaw_frames`). `ImgSt` models it at page granularity: `live` maps
+// (task, page) to a frame for every live address space, `img` is the
+// snapshot's register frames and page set, `data` the frame contents.
+// A write by any live task follows the production CoW rule
+// (`paging::cow_step` + `cowref`): in place only if no other mapping
+// (live or the image's) holds the frame (`cowref` count 0, `Put::Last` /
+// `CowStep::InPlace`), else into a fresh frame; unmap frees a frame only
+// when it held the last mapping. Proved (`lemma_img_trace`,
+// `lemma_thaw_image`): for any interleaving of writes, register changes,
+// unmaps, captures and thaws (by any task, thawed clones included), every
+// thaw maps each slot's pages to frames whose contents are exactly those
+// at capture, and resumes each slot from its captured register frame.
+#[cfg(verus_keep_ghost)]
+verus! {
+
+pub struct ImgSt {
+    pub live: Map<(int, u64), u64>,
+    pub data: Map<u64, int>,
+    pub regs: Map<int, int>,
+    /// Captured register frames and page set (PTE copy).
+    pub img: Option<(Map<int, int>, Map<(int, u64), u64>)>,
+    /// Ghost: each captured page's contents at capture.
+    pub want: Map<(int, u64), int>,
+}
+
+pub enum ImgStep {
+    /// Task `t` changes its register frame.
+    Regs(int, int),
+    /// Task writes `v` to page `k`; `g` is the fresh frame a CoW copy takes.
+    Write((int, u64), int, u64),
+    Unmap((int, u64)),
+    Capture,
+    /// Thaw into tasks `base + slot`.
+    Thaw(int),
+}
+
+/// Another mapping (live, or the image's) holds `f`: `cowref` count > 0.
+pub open spec fn shared(s: ImgSt, k: (int, u64), f: u64) -> bool {
+    ||| exists|j: (int, u64)| j != k && #[trigger] s.live.dom().contains(j) && s.live[j] == f
+    ||| s.img is Some && exists|j: (int, u64)| #[trigger] s.img->Some_0.1.dom().contains(j)
+            && s.img->Some_0.1[j] == f
+}
+
+pub open spec fn thawed_live(s: ImgSt, base: int) -> Map<(int, u64), u64> {
+    let pg = s.img->Some_0.1;
+    Map::new(s.live.dom().union(pg.dom().map(|k: (int, u64)| (k.0 + base, k.1))),
+        |k: (int, u64)| if s.live.dom().contains(k) { s.live[k] } else { pg[(k.0 - base, k.1)] })
+}
+
+pub open spec fn thawed_regs(s: ImgSt, base: int) -> Map<int, int> {
+    let r = s.img->Some_0.0;
+    Map::new(s.regs.dom().union(r.dom().map(|t: int| t + base)),
+        |t: int| if t >= base && r.dom().contains(t - base) { r[t - base] } else { s.regs[t] })
+}
+
+pub open spec fn img_next(s: ImgSt, st: ImgStep) -> Option<ImgSt> {
+    match st {
+        ImgStep::Regs(t, v) => Some(ImgSt { regs: s.regs.insert(t, v), ..s }),
+        ImgStep::Write(k, v, g) => if !s.live.dom().contains(k) { None }
+            else if !shared(s, k, s.live[k]) { Some(ImgSt { data: s.data.insert(s.live[k], v), ..s }) }
+            else if !s.data.dom().contains(g) {
+                Some(ImgSt { live: s.live.insert(k, g), data: s.data.insert(g, v), ..s })
+            } else { None },
+        ImgStep::Unmap(k) => if !s.live.dom().contains(k) { None } else {
+            Some(ImgSt { live: s.live.remove(k),
+                data: if shared(s, k, s.live[k]) { s.data } else { s.data.remove(s.live[k]) }, ..s })
+        },
+        ImgStep::Capture => if s.img is None {
+            Some(ImgSt { img: Some((s.regs, s.live)),
+                want: Map::new(s.live.dom(), |k: (int, u64)| s.data[s.live[k]]), ..s })
+        } else { None },
+        ImgStep::Thaw(base) => if s.img is Some
+            && (forall|k: (int, u64)| #[trigger] s.live.dom().contains(k) ==> k.0 < base)
+            && (forall|t: int| #[trigger] s.regs.dom().contains(t) ==> t < base)
+            && (forall|k: (int, u64)| #[trigger] s.img->Some_0.1.dom().contains(k) ==> k.0 >= 0)
+            && (forall|t: int| #[trigger] s.img->Some_0.0.dom().contains(t) ==> t >= 0) {
+            Some(ImgSt { live: thawed_live(s, base), regs: thawed_regs(s, base), ..s })
+        } else { None },
+    }
+}
+
+/// Every live page is backed; the image's pages still hold the captured
+/// contents.
+pub open spec fn img_inv(s: ImgSt) -> bool {
+    &&& forall|k: (int, u64)| #[trigger] s.live.dom().contains(k) ==> s.data.dom().contains(s.live[k])
+    &&& s.img is Some ==> forall|k: (int, u64)| #[trigger] s.img->Some_0.1.dom().contains(k)
+            ==> s.data.dom().contains(s.img->Some_0.1[k]) && s.want.dom().contains(k)
+                && s.data[s.img->Some_0.1[k]] == s.want[k]
+}
+
+pub proof fn lemma_img_step(s: ImgSt, st: ImgStep)
+    requires img_inv(s), img_next(s, st) is Some,
+    ensures img_inv(img_next(s, st)->Some_0),
+        img_next(s, st)->Some_0.img == s.img || (s.img is None && st is Capture),
+        s.img is Some ==> img_next(s, st)->Some_0.want == s.want,
+{
+    let n = img_next(s, st)->Some_0;
+    match st {
+        ImgStep::Write(k, v, g) => {
+            let f = s.live[k];
+            if s.img is Some {
+                let pg = s.img->Some_0.1;
+                assert forall|j: (int, u64)| #[trigger] pg.dom().contains(j)
+                    implies n.data.dom().contains(pg[j]) && n.data[pg[j]] == s.want[j] by {
+                    if !shared(s, k, f) { assert(pg[j] != f); }
+                }
+            }
+            assert forall|j: (int, u64)| #[trigger] n.live.dom().contains(j) implies n.data.dom().contains(n.live[j]) by {
+                if j != k { assert(s.live.dom().contains(j)); }
+            }
+        },
+        ImgStep::Unmap(k) => {
+            let f = s.live[k];
+            assert forall|j: (int, u64)| #[trigger] n.live.dom().contains(j) implies n.data.dom().contains(n.live[j]) by {
+                assert(s.live.dom().contains(j) && j != k);
+                if !shared(s, k, f) { assert(s.live[j] != f); }
+            }
+            if s.img is Some {
+                let pg = s.img->Some_0.1;
+                assert forall|j: (int, u64)| #[trigger] pg.dom().contains(j)
+                    implies n.data.dom().contains(pg[j]) && n.data[pg[j]] == s.want[j] by {
+                    if !shared(s, k, f) { assert(pg[j] != f); }
+                }
+            }
+        },
+        ImgStep::Capture => {
+            let pg = n.img->Some_0.1;
+            assert forall|j: (int, u64)| #[trigger] pg.dom().contains(j)
+                implies n.data.dom().contains(pg[j]) && n.want.dom().contains(j) && n.data[pg[j]] == n.want[j] by {
+                assert(s.live.dom().contains(j));
+            }
+        },
+        ImgStep::Thaw(base) => {
+            let pg = s.img->Some_0.1;
+            assert forall|j: (int, u64)| #[trigger] n.live.dom().contains(j) implies n.data.dom().contains(n.live[j]) by {
+                if !s.live.dom().contains(j) {
+                    let w = choose|w: (int, u64)| pg.dom().contains(w) && (w.0 + base, w.1) == j;
+                    assert((j.0 - base, j.1) == w);
+                }
+            }
+        },
+        ImgStep::Regs(_, _) => {},
+    }
+}
+
+/// Any interleaving keeps the image intact.
+pub proof fn lemma_img_trace(s: ImgSt, steps: Seq<ImgStep>) -> (t: Option<ImgSt>)
+    requires img_inv(s),
+    ensures t is Some ==> img_inv(t->Some_0)
+        && (s.img is Some ==> t->Some_0.img == s.img && t->Some_0.want == s.want),
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        Some(s)
+    } else {
+        match img_next(s, steps[0]) {
+            Some(n) => {
+                lemma_img_step(s, steps[0]);
+                lemma_img_trace(n, steps.drop_first())
+            },
+            None => None,
+        }
+    }
+}
+
+/// Thaw reproduces the captured image: slot `t`'s clone `base + t` resumes
+/// from the captured register frame of `t`, and each of its pages maps a
+/// frame holding exactly the contents captured for that page.
+pub proof fn lemma_thaw_image(s: ImgSt, base: int)
+    requires img_inv(s), img_next(s, ImgStep::Thaw(base)) is Some,
+    ensures ({
+        let n = img_next(s, ImgStep::Thaw(base))->Some_0;
+        let (r, pg) = s.img->Some_0;
+        &&& forall|t: int| #[trigger] r.dom().contains(t) ==> n.regs.dom().contains(base + t) && n.regs[base + t] == r[t]
+        &&& forall|k: (int, u64)| #[trigger] pg.dom().contains(k) ==> ({
+                let c = (base + k.0, k.1);
+                n.live.dom().contains(c) && n.data.dom().contains(n.live[c]) && n.data[n.live[c]] == s.want[k]
+            })
+        &&& img_inv(n)
+    }),
+{
+    let n = img_next(s, ImgStep::Thaw(base))->Some_0;
+    let pg = s.img->Some_0.1;
+    let r = s.img->Some_0.0;
+    assert forall|t: int| #[trigger] r.dom().contains(t) implies n.regs.dom().contains(base + t) && n.regs[base + t] == r[t] by {
+        assert(base + t - base == t);
+        assert(r.dom().map(|t: int| t + base).contains(base + t));
+    }
+    assert forall|k: (int, u64)| #[trigger] pg.dom().contains(k) implies ({
+        let c = (base + k.0, k.1);
+        n.live.dom().contains(c) && n.data.dom().contains(n.live[c]) && n.data[n.live[c]] == s.want[k]
+    }) by {
+        let c = (base + k.0, k.1);
+        assert((c.0 - base, c.1) == k);
+        assert(pg.dom().map(|k: (int, u64)| (k.0 + base, k.1)).contains(c));
+        assert(!s.live.dom().contains(c));
+    }
+    lemma_img_step(s, ImgStep::Thaw(base));
+}
+
+/// The register frames production resumes from (`thaw_frames`) are the
+/// image's: slot `i` of `[root, members..]` gets captured frame `i`.
+pub open spec fn frames_image<R>(root: R, members: Seq<(R, usize)>, out: Seq<(R, usize)>) -> bool {
+    &&& out.len() == members.len() + 1
+    &&& out[0] == (root, usize::MAX)
+    &&& forall|i: int| 0 <= i < members.len() ==> #[trigger] out[i + 1] == members[i]
+}
+
+} // verus!
+
+/// Slot of `parent` among the tree slots captured so far (`[root,
+/// members..]`): the first match, so a member's parent slot is always below
+/// its own slot (tree order, which `thaw` relies on to wire `tree[parent]`).
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Some(j) => j < index.len() && index@[j as int] == parent
+                && forall|a: int| 0 <= a < j ==> index@[a] != parent,
+            None => !index@.contains(parent),
+        },
+))]
+pub fn parent_slot(index: &[i64], parent: i64) -> Option<usize> {
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant j <= index.len(), forall|a: int| 0 <= a < j ==> index@[a] != parent,
+        decreases index.len() - j,
+    ))]
+    while j < index.len() {
+        if index[j] == parent {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Register frames and parent slots a thaw resumes, in tree slot order: the
+/// root's frame first (no parent), then each member's captured frame. With
+/// every member's parent slot below its own (`parent_slot`), every output
+/// slot `i > 0` has its parent below `i`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        members.len() < usize::MAX,
+    ensures
+        frames_image(root, members@, r@),
+        (forall|i: int| 0 <= i < members.len() ==> #[trigger] members@[i].1 <= i)
+            ==> forall|i: int| 0 < i < r@.len() ==> #[trigger] r@[i].1 < i,
+))]
+pub fn thaw_frames<R: Copy>(root: R, members: &[(R, usize)]) -> alloc::vec::Vec<(R, usize)> {
+    let mut out = alloc::vec::Vec::new();
+    out.push((root, usize::MAX));
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= members.len(),
+            out@.len() == i + 1,
+            out@[0] == (root, usize::MAX),
+            forall|a: int| 0 <= a < i ==> #[trigger] out@[a + 1] == members@[a],
+        decreases members.len() - i,
+    ))]
+    while i < members.len() {
+        out.push(members[i]);
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if forall|a: int| 0 <= a < members.len() ==> #[trigger] members@[a].1 <= a {
+            assert forall|a: int| 0 < a < out@.len() implies #[trigger] out@[a].1 < a by {
+                assert(out@[(a - 1) + 1] == members@[a - 1]);
+            }
+        }
+    }
+    out
+}
+
 // For these immediate cases, even asking the parked iterator for a single
 // element is a verification failure. The parked graph need not be modeled.
 #[cfg(kani)]
@@ -433,6 +714,16 @@ fn prove_freeze_immediate_skips_parked() {
 #[cfg(test)]
 mod tests {
     use super::running_in_tree;
+
+    #[test]
+    fn thaw_frames_keep_slot_order_and_parent_slots() {
+        use super::{parent_slot, thaw_frames};
+        let index = [10, 11, 12, 11];
+        assert_eq!(parent_slot(&index, 11), Some(1));
+        assert_eq!(parent_slot(&index, 99), None);
+        let f = thaw_frames(7u8, &[(8, 0), (9, 1)]);
+        assert_eq!(f, [(7, usize::MAX), (8, 0), (9, 1)]);
+    }
 
     #[test]
     fn immediate_verdict_does_not_scan_parked_tasks() {
