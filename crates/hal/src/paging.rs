@@ -46,7 +46,7 @@ pub const fn cow_mark_entry(e: u64) -> u64 {
     } else {
         0
     };
-    let generation = (e & COW_GEN_MASK).wrapping_add(COW_GEN_ONE) & COW_GEN_MASK;
+    let generation = e & COW_GEN_MASK; // MUTANT
     (e & !(FLAG_WRITABLE | COW_SOFT)) | FLAG_COW | w | generation
 }
 
@@ -4525,6 +4525,90 @@ mod mapping_proofs {
         let m: u64 = kani::any();
         if cow_candidate(m) {
             assert!(!is_alias_leaf(cow_mark_entry(m)));
+        }
+    }
+
+    /// @proves_module:paging
+    /// CoW break racing a fork of the same root, at single-step
+    /// granularity (no lock assumed between the breaker's leaf read, its
+    /// lock-free `cowref::is_shared` read and its compare-exchange install).
+    /// Production order: fork takes the `cowref` reference BEFORE it
+    /// compare-exchanges the leaf to `cow_mark_entry` (which bumps the CoW
+    /// generation), and `cow_fault` installs only by compare-exchange on the
+    /// exact word it decided on. For every interleaving, initial leaf and
+    /// reference counts: once fork aliases a frame into the child, the
+    /// parent never maps that same frame writable. A stale "sole owner"
+    /// decision always loses its compare-exchange (the generation moved).
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_cow_break_vs_fork_race_never_writable_shared() {
+        const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+        let e0: u64 = kani::any();
+        kani::assume(cow_candidate(e0));
+        let f0 = e0 & ADDR;
+        let f1: u64 = kani::any::<u64>() & ADDR; // the breaker's fresh frame
+        kani::assume(f1 != f0);
+        let mut leaf = e0;
+        // Extra-mapping counts (`cowref`, nonzero = shared) of f0 and f1.
+        let mut cnt: [u8; 2] = [kani::any(), 0];
+        kani::assume(cnt[0] < 3);
+        let ix = |f: u64| usize::from(f != f0);
+        let (mut b_pc, mut b_e, mut b_shared, mut b_done) = (0u8, 0u64, false, false);
+        let (mut f_pc, mut f_e, mut f_done) = (0u8, 0u64, false);
+        let mut child: Option<u64> = None;
+        for _ in 0..11 {
+            if b_done && f_done {
+                break;
+            }
+            let fork_turn = !f_done && (b_done || kani::any());
+            if fork_turn {
+                if f_pc == 0 {
+                    f_e = leaf;
+                    if !cow_candidate(f_e) {
+                        f_done = true;
+                    } else {
+                        cnt[ix(f_e & ADDR)] += 1; // cow_share, before the mark
+                        f_pc = 1;
+                    }
+                } else if leaf == f_e {
+                    leaf = cow_mark_entry(f_e);
+                    child = Some(f_e & ADDR);
+                    f_done = true;
+                } else {
+                    let c = &mut cnt[ix(f_e & ADDR)];
+                    *c = c.saturating_sub(1); // lost the CAS: drop the reference
+                    f_pc = 0;
+                }
+            } else if b_pc == 0 {
+                b_e = leaf;
+                b_pc = 1;
+            } else if b_pc == 1 {
+                b_shared = b_e & FLAG_COW != 0 && cnt[ix(b_e & ADDR)] != 0;
+                b_pc = 2;
+            } else {
+                let ne = match cow_break_step(b_e, b_shared) {
+                    CowStep::AlreadyWritable | CowStep::NotCow => {
+                        b_done = true;
+                        continue;
+                    }
+                    CowStep::InPlace(ne) => ne,
+                    CowStep::Copy => cow_break_entry(b_e, f1),
+                };
+                if leaf == b_e {
+                    leaf = ne;
+                    if ne & ADDR != b_e & ADDR {
+                        let c = &mut cnt[ix(b_e & ADDR)];
+                        *c = c.saturating_sub(1); // cow_break_commit
+                    }
+                    b_done = true;
+                } else {
+                    b_pc = 0; // compare-exchange failed: re-fault
+                }
+            }
+            // Invariant at every step: no parent writable alias of a child frame.
+            if let Some(c) = child {
+                assert!(!(leaf & FLAG_WRITABLE != 0 && leaf & ADDR == c));
+            }
         }
     }
 
