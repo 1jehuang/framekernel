@@ -128,12 +128,16 @@ impl TenantArena {
 /// Host-wide registry of active tenant arenas for O(1) whole-tenant lookup and teardown.
 pub struct ArenaTable {
     arenas: BTreeMap<TenantId, TenantArena>,
+    /// Mount-time C2 check: tenant workspace roots carved from a shared
+    /// backing tree are pairwise disjoint subtrees (`tenant_roots`, Verus).
+    roots: crate::tenant_roots::TenantRoots,
 }
 
 impl ArenaTable {
     pub fn new() -> Self {
         Self {
             arenas: BTreeMap::new(),
+            roots: crate::tenant_roots::TenantRoots::new(),
         }
     }
 
@@ -147,6 +151,31 @@ impl ArenaTable {
             .or_insert_with(|| TenantArena::new(tenant, max_frames, vfs))
     }
 
+    /// Create `tenant`'s arena with its workspace mounted at `root` of the
+    /// shared backing tree. The root is admitted first
+    /// ([`crate::tenant_roots::TenantRoots::admit`]): `/`, an unnormalized
+    /// path, a second root for the tenant, or a root nested under (or
+    /// covering) another tenant's root fails with `EINVAL`/`EBUSY` and
+    /// creates nothing.
+    pub fn create_rooted(
+        &mut self,
+        tenant: TenantId,
+        max_frames: usize,
+        vfs: CowVfs,
+        root: &str,
+    ) -> Result<&mut TenantArena, i64> {
+        if self.arenas.contains_key(&tenant) {
+            return Err(-crate::tenant_roots::EBUSY);
+        }
+        self.roots.admit(tenant.0, root.as_bytes().to_vec())?;
+        Ok(self.create(tenant, max_frames, vfs))
+    }
+
+    /// The workspace root admitted for `tenant`.
+    pub fn root_of(&self, tenant: TenantId) -> Option<&[u8]> {
+        self.roots.root_of(tenant.0)
+    }
+
     pub fn get(&self, tenant: TenantId) -> Option<&TenantArena> {
         self.arenas.get(&tenant)
     }
@@ -158,6 +187,7 @@ impl ArenaTable {
     /// Bulk-teardown `tenant`, reclaiming all its physical frames and dropping its VFS overlay.
     pub fn teardown(&mut self, tenant: TenantId) -> Result<TeardownStats, i64> {
         let arena = self.arenas.remove(&tenant).ok_or(-ENOENT)?;
+        self.roots.release(tenant.0);
         Ok(arena.teardown())
     }
 
@@ -171,6 +201,7 @@ impl ArenaTable {
         F: FnMut(Vec<PhysFrame>) -> usize,
     {
         let arena = self.arenas.remove(&tenant).ok_or(-ENOENT)?;
+        self.roots.release(tenant.0);
         Ok(arena.teardown_with(bulk_dealloc))
     }
 }
@@ -256,5 +287,37 @@ mod tests {
             table.teardown_with(t1, |frames| fa.dealloc_frames(frames)),
             Err(-ENOENT)
         );
+    }
+
+    /// C2 at mount time: overlapping tenant roots are refused, and teardown
+    /// frees the root for a later tenant.
+    #[test]
+    fn rooted_arenas_have_disjoint_roots() {
+        use crate::tenant_roots::{EBUSY, EINVAL};
+        let mut t = ArenaTable::new();
+        let v = || CowVfs::new(4096);
+        assert!(t.create_rooted(TenantId(1), 4, v(), "/ws/a").is_ok());
+        assert_eq!(
+            t.create_rooted(TenantId(2), 4, v(), "/").err(),
+            Some(-EINVAL)
+        );
+        assert_eq!(
+            t.create_rooted(TenantId(2), 4, v(), "/ws").err(),
+            Some(-EBUSY)
+        );
+        assert_eq!(
+            t.create_rooted(TenantId(2), 4, v(), "/ws/a/b").err(),
+            Some(-EBUSY)
+        );
+        assert_eq!(
+            t.create_rooted(TenantId(1), 4, v(), "/ws/z").err(),
+            Some(-EBUSY)
+        );
+        assert_eq!(t.active_tenants(), 1);
+        assert!(t.create_rooted(TenantId(2), 4, v(), "/ws/ab").is_ok());
+        assert_eq!(t.root_of(TenantId(2)), Some(&b"/ws/ab"[..]));
+        t.teardown_with(TenantId(1), |f| f.len()).unwrap();
+        assert_eq!(t.root_of(TenantId(1)), None);
+        assert!(t.create_rooted(TenantId(3), 4, v(), "/ws/a/b").is_ok());
     }
 }

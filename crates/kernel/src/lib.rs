@@ -42,6 +42,7 @@ pub mod overlay_step;
 pub mod ownership;
 pub mod pathwalk;
 pub mod pid_space;
+pub mod tenant_roots;
 pub mod proc;
 pub mod proc_target;
 pub mod procmaps;
