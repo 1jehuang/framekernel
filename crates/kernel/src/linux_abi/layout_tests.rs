@@ -59,3 +59,76 @@ fn hardcoded_statx_and_epoll_offsets_match_linux() {
     // Packed on x86_64: events(u32) then data(u64), 12 bytes.
     assert_eq!(size_of::<libc::epoll_event>(), 12);
 }
+
+fn ne<const N: usize>(b: &[u8], off: usize) -> [u8; N] {
+    b[off..off + N].try_into().unwrap()
+}
+
+/// Decode what `sys_statx` actually copies out (its shared encoder and its
+/// general VFS path) at glibc's `struct statx` offsets: moving any offset in
+/// `statx_buf` breaks this test, not just a literal table.
+#[test]
+fn sys_statx_writer_matches_linux_struct_statx() {
+    use libc::statx as S;
+    let mut p = ProcessContext::new(9, CowVfs::new(1 << 20));
+    p.vfs.mkdir("/", "/d").unwrap();
+    p.vfs.write_file("/", "/d/f", b"hello world").unwrap();
+    p.vfs.chmod("/", "/d/f", 0o640).unwrap();
+    p.vfs.link("/", "/d/f", "/d/h", false).unwrap();
+    let raw = statx_buf(0o100640, 3, 0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff01, 7);
+    let mut seen = [false; 256];
+    let mut mark = |off: usize, w: usize| seen[off..off + w].iter_mut().for_each(|b| *b = true);
+    for (stx, mode, nlink, ino, size, minor) in [
+        (
+            raw,
+            0o100640u16,
+            3u32,
+            0x1122_3344_5566_7788u64,
+            0x99aa_bbcc_ddee_ff01u64,
+            7u32,
+        ),
+        (
+            p.statx_vfs("/d/f", false, 11),
+            0o100640,
+            2,
+            p.vfs.ino("/d/f"),
+            11,
+            1,
+        ),
+    ] {
+        assert_eq!(
+            u32::from_le_bytes(ne(&stx, offset_of!(S, stx_mask))),
+            libc::STATX_BASIC_STATS
+        );
+        assert_eq!(u16::from_le_bytes(ne(&stx, offset_of!(S, stx_mode))), mode);
+        assert_eq!(
+            u32::from_le_bytes(ne(&stx, offset_of!(S, stx_nlink))),
+            nlink
+        );
+        assert_eq!(u64::from_le_bytes(ne(&stx, offset_of!(S, stx_ino))), ino);
+        assert_eq!(u64::from_le_bytes(ne(&stx, offset_of!(S, stx_size))), size);
+        assert_eq!(
+            u32::from_le_bytes(ne(&stx, offset_of!(S, stx_dev_minor))),
+            minor
+        );
+    }
+    // Every nonzero byte of the encoder output lies inside a decoded field.
+    mark(offset_of!(S, stx_mask), 4);
+    mark(offset_of!(S, stx_mode), 2);
+    mark(offset_of!(S, stx_nlink), 4);
+    mark(offset_of!(S, stx_ino), 8);
+    mark(offset_of!(S, stx_size), 8);
+    mark(offset_of!(S, stx_dev_minor), 4);
+    for (i, b) in raw.iter().enumerate() {
+        assert!(
+            *b == 0 || seen[i],
+            "statx byte {i} written outside a known field"
+        );
+    }
+    let d = p.statx_vfs("/d", true, 4096);
+    assert_eq!(
+        u16::from_le_bytes(ne(&d, offset_of!(S, stx_mode))) as u32 & 0o170000,
+        0o040000
+    );
+    assert_eq!(u32::from_le_bytes(ne(&d, offset_of!(S, stx_nlink))), 2);
+}
