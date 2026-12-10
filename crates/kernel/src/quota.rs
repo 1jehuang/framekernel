@@ -617,6 +617,32 @@ mod disk_delta_paths {
     }
 
     #[test]
+    /// Open-but-unlinked files stay charged, a fork from a snapshot
+    /// re-charges the orphans it adopts (`with_orphans_of`), and the
+    /// last close refunds them (settled on the next would-be denial).
+    #[test]
+    fn orphans_stay_charged_and_refund_on_last_close() {
+        let mut vfs = CowVfs::new(1000);
+        let base = vfs.delta_bytes();
+        vfs.write_file("/workspace", "a", &[1u8; 300]).unwrap();
+        vfs.write_file("/workspace", "b", &[2u8; 200]).unwrap();
+        let (_ka, ta) = vfs.open_handle("/workspace/a").unwrap();
+        let (_kb, tb) = vfs.open_handle("/workspace/b").unwrap();
+        vfs.unlink("/workspace", "a").unwrap();
+        vfs.unlink("/workspace", "b").unwrap();
+        assert_eq!(vfs.delta_bytes(), base + 500, "orphans keep their charge");
+        assert!(vfs.write_file("/workspace", "c", &[0u8; 600]).is_err());
+        let snap = vfs.snapshot();
+        let child = vfs.fork_from(&snap);
+        assert_eq!(child.delta_bytes(), 500, "fork re-charges adopted orphans");
+        drop(child);
+        drop((ta, tb));
+        vfs.write_file("/workspace", "c", &[0u8; 600]).unwrap();
+        assert_eq!(vfs.delta_bytes(), base + 600, "last close refunded");
+        vfs.unlink("/workspace", "c").unwrap();
+        assert_eq!(vfs.delta_bytes(), base);
+    }
+
     fn delta_matches_model_on_every_path() {
         const QUOTA: usize = 600;
         const NAMES: [&str; 4] = ["a", "b", "c", "d"];
