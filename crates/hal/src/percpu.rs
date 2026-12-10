@@ -250,6 +250,10 @@ pub fn resched_selftest() -> usize {
 // and CR3 switch on the return paths goes through these functions.
 
 pub use crate::coresched::{HOLDERS, MAX_TENANT, core_claim, core_owner, core_release};
+/// Inductive 2-sibling proof over the production gate steps (unbounded).
+#[cfg(kani)]
+#[path = "coresched_induct.rs"]
+mod coresched_induct;
 #[cfg(kani)]
 const HOLDER_MASK: u64 = HOLDERS - 1;
 /// Tenant of kernel boot selftests (before any `begin_session`).
