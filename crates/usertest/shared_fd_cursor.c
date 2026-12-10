@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 /* dup and fork share one regular-file offset, without O_APPEND. */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,6 +110,15 @@ int main(void) {
     unsigned char same_inode[14];
     CHECK(pread(out, same_inode, sizeof same_inode, 0) == 13);
     CHECK(!memcmp(same_inode, appended, 9) && !memcmp(same_inode + 9, appended + 2, 4));
+    /* Refused overlapping copy must leave both offset forms and data intact. */
+    CHECK(lseek(out_alias, 4, SEEK_SET) == 4);
+    src_pos = 2;
+    errno = 0;
+    CHECK(copy_file_range(out, &src_pos, out_alias, NULL, 4, 0) == -1 && errno == EINVAL);
+    CHECK(src_pos == 2 && lseek(out, 0, SEEK_CUR) == 4 && lseek(out_alias, 0, SEEK_CUR) == 4);
+    unsigned char after_refusal[14];
+    CHECK(pread(out, after_refusal, sizeof after_refusal, 0) == 13);
+    CHECK(!memcmp(after_refusal, same_inode, 13));
     CHECK(ftruncate(out, 0) == 0 && lseek(out, 0, SEEK_SET) == 0);
     CHECK(pipe(gate) == 0);
     child = fork();
