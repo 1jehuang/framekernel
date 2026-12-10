@@ -201,11 +201,11 @@ pub open spec fn destroy_from(s: St, t: u64, lv: nat, i: nat, dec: spec_fn(nat, 
         let s1 = write(s, t, i as int, 0);
         let s2 = match dec(lv, i as int, e) {
             Teardown::Skip => s1,
-            Teardown::Unshare(_) => s1,
-            Teardown::Private(a) => destroy_from(s1, a, (lv - 1) as nat, 0, dec),
-            Teardown::PutLink(a) => match put_model((s1.cnt)(a)) {
-                Some(n) => setc(s1, a, n),
-                None => destroy_from(s1, a, (lv - 1) as nat, 0, dec),
+            Teardown::Unshare(_b) => s1,
+            Teardown::Private(b) => destroy_from(s1, b, (lv - 1) as nat, 0, dec),
+            Teardown::PutLink(b) => match put_model((s1.cnt)(b)) {
+                Some(c) => setc(s1, b, c),
+                None => destroy_from(s1, b, (lv - 1) as nat, 0, dec),
             },
         };
         destroy_from(s2, t, lv, i + 1, dec)
