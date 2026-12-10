@@ -541,127 +541,125 @@ pub(in crate::linux_abi) fn thaw(id: u64, bind: Option<(u32, u32)>) -> SyscallAc
             .iter()
             .map(|m| extra_threads(&m.proc))
             .sum::<u64>();
-    if s.pids.spawn(ntasks).is_err() {
-        return SyscallAction::Return(-EAGAIN);
-    }
-    // Ids for every thawed process and frozen zombie, reserved up front.
-    let nids = 1 + snap.members.len() as u64 + snap.zombies.len() as u64;
-    let mut next_id = match s.life.ids.alloc_n(nids).ok_or(-EAGAIN) {
-        Ok(p) => p,
-        Err(e) => {
-            s.pids.abort_spawn(ntasks);
-            return SyscallAction::Return(e);
-        }
-    };
-    let mut take_id = || {
-        let p = next_id;
-        next_id += 1;
-        p
-    };
-    let mut spaces: Vec<u64> = Vec::with_capacity(1 + snap.members.len());
-    for m4 in core::iter::once(snap.pml4).chain(snap.members.iter().map(|m| m.pml4)) {
-        match clone_space(m4, true) {
-            Some(c) => spaces.push(c),
-            None => {
-                for c in spaces {
-                    let _ = paging::destroy_user_pml4(c);
-                }
-                s.pids.abort_spawn(ntasks);
-                return SyscallAction::Return(-ENOMEM);
-            }
-        }
-    }
-    store
-        .thaw_pml4_ns
-        .store(now_ns().saturating_sub(tp), Ordering::Relaxed);
-    // Clocks (Linux suspend semantics, timens style): the frozen interval
-    // is excluded from the clones' CLOCK_MONOTONIC, so they resume at the
-    // value they had at freeze and never go backward; BOOTTIME and REALTIME
-    // include it. A live (same-boot) thaw keeps REALTIME: it is the same
-    // TSC-anchored wall clock, and a CMOS read cost ~0.57 ms per thaw. Only
-    // an IMPORT (possibly cross-boot) calls `resync_realtime`. `mono_lag` is
-    // wrapping: an imported clone on a younger boot leads instead of lags.
-    let thaw_now = now_ns();
-    // Its own filesystem namespace, starting at the frozen files (O(1)),
-    // shared by the whole thawed tree.
-    let vfs = cur.vfs.fork_from(&snap.vfs);
-    let srcs = core::iter::once((&snap.proc, snap.regs, usize::MAX))
-        .chain(snap.members.iter().map(|m| (&m.proc, m.regs, m.parent)));
-    let mut tree: Vec<(ProcessContext, UserRegs)> = Vec::with_capacity(spaces.len());
-    // Neither the restorer's nor the captured process's grants authorize a clone.
-    let inet_ns = inet_sys::new_namespace();
-    for ((src, regs, parent), pml4) in srcs.zip(spaces) {
-        let pid = take_id();
-        let mut child = capture_for_thaw(src, pid, inet_ns.clone(), cur);
-        // Proved to resume at the frozen CLOCK_MONOTONIC on every path
-        // (clock::kani_proofs::prove_thaw_clock_resumes_exactly_and_never_goes_back).
-        child.mono_lag = crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);
-        // Sibling timeouts exclude the frozen interval, like CLOCK_MONOTONIC.
-        let shift = |d: &mut Option<u64>| {
-            *d = crate::clock::rebase_wait_deadline(*d, snap.frozen_mono_ns, thaw_now);
-        };
-        for t in child.runnable.iter_mut() {
-            shift(&mut t.wait_deadline);
-        }
-        for (_, d, t) in child.futex_parked.iter_mut() {
-            shift(d);
-            shift(&mut t.wait_deadline);
-        }
-        child.task.parent = if parent == usize::MAX {
-            cur.pid
-        } else {
-            tree[parent].0.pid
-        };
-        child.task.pml4 = pml4;
-        child.task.owns_pml4 = true;
-        child.task.ns = ns;
-        child.vfs = vfs.share();
-        tree.push((child, regs));
-    }
-    let result = finish_thaw(
-        &mut s,
-        tree,
+    // pids.max: one n-task charge, refunded by `attempt` on every failure.
+    let result = crate::quota::TaskLedger::attempt(
+        &mut *s,
+        |s| &mut s.pids,
         ntasks,
-        |tree| {
-            // Object snapshots can fail after cloning some members. The tree is
-            // private until every shared mapping is ready.
-            snapshot_shm(tree.iter_mut().map(|t| &mut t.0))?;
-            for (pi, vi, key) in &snap.file_shm {
-                let o = super::super::shm_file::get_or_create(&vfs, key);
-                if let Some(v) = tree[*pi].0.mm().vmas.find_mut(*vi) {
-                    v.shm = o;
-                }
-            }
-            // Pipes/sockets reaching live processes outside the tree are cut; those
-            // between its members are copied and stay connected.
-            {
-                let mut procs: Vec<&mut ProcessContext> =
-                    tree.iter_mut().map(|t| &mut t.0).collect();
-                ProcessContext::sever_external_fds(&mut procs);
-                if let Some((r, w)) = pipes {
-                    let worker = &mut procs[1];
-                    *worker.fds.entry_mut(0).expect("validated worker stdin") =
-                        FdEntry::PipeRead(r);
-                    let out = worker.fds.entry_mut(1).expect("validated worker stdout");
-                    if let FdEntry::PipeWrite(old) = out {
-                        let mut p = old.lock();
-                        p.writers = p.writers.saturating_sub(1);
+        |s| {
+            // Ids for every thawed process and frozen zombie, reserved up front.
+            let nids = 1 + snap.members.len() as u64 + snap.zombies.len() as u64;
+            let mut next_id = s.life.ids.alloc_n(nids).ok_or(-EAGAIN)?;
+            let mut take_id = || {
+                let p = next_id;
+                next_id += 1;
+                p
+            };
+            let mut spaces: Vec<u64> = Vec::with_capacity(1 + snap.members.len());
+            for m4 in core::iter::once(snap.pml4).chain(snap.members.iter().map(|m| m.pml4)) {
+                match clone_space(m4, true) {
+                    Some(c) => spaces.push(c),
+                    None => {
+                        for c in spaces {
+                            let _ = paging::destroy_user_pml4(c);
+                        }
+                        return Err(-ENOMEM);
                     }
-                    w.lock().writers += 1;
-                    *out = FdEntry::PipeWrite(w);
                 }
             }
-            Some(())
-        },
-        |tree, s| {
-            // Frozen zombies stay waitable by their (cloned) parents.
-            for &(parent, vpid, status) in &snap.zombies {
-                let zp = tree[parent].0.pid;
-                s.zombies.push((zp, take_id(), status, vpid));
+            store
+                .thaw_pml4_ns
+                .store(now_ns().saturating_sub(tp), Ordering::Relaxed);
+            // Clocks (Linux suspend semantics, timens style): the frozen interval
+            // is excluded from the clones' CLOCK_MONOTONIC, so they resume at the
+            // value they had at freeze and never go backward; BOOTTIME and REALTIME
+            // include it. A live (same-boot) thaw keeps REALTIME: it is the same
+            // TSC-anchored wall clock, and a CMOS read cost ~0.57 ms per thaw. Only
+            // an IMPORT (possibly cross-boot) calls `resync_realtime`. `mono_lag` is
+            // wrapping: an imported clone on a younger boot leads instead of lags.
+            let thaw_now = now_ns();
+            // Its own filesystem namespace, starting at the frozen files (O(1)),
+            // shared by the whole thawed tree.
+            let vfs = cur.vfs.fork_from(&snap.vfs);
+            let srcs = core::iter::once((&snap.proc, snap.regs, usize::MAX))
+                .chain(snap.members.iter().map(|m| (&m.proc, m.regs, m.parent)));
+            let mut tree: Vec<(ProcessContext, UserRegs)> = Vec::with_capacity(spaces.len());
+            // Neither the restorer's nor the captured process's grants authorize a clone.
+            let inet_ns = inet_sys::new_namespace();
+            for ((src, regs, parent), pml4) in srcs.zip(spaces) {
+                let pid = take_id();
+                let mut child = capture_for_thaw(src, pid, inet_ns.clone(), cur);
+                // Proved to resume at the frozen CLOCK_MONOTONIC on every path
+                // (clock::kani_proofs::prove_thaw_clock_resumes_exactly_and_never_goes_back).
+                child.mono_lag =
+                    crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);
+                // Sibling timeouts exclude the frozen interval, like CLOCK_MONOTONIC.
+                let shift = |d: &mut Option<u64>| {
+                    *d = crate::clock::rebase_wait_deadline(*d, snap.frozen_mono_ns, thaw_now);
+                };
+                for t in child.runnable.iter_mut() {
+                    shift(&mut t.wait_deadline);
+                }
+                for (_, d, t) in child.futex_parked.iter_mut() {
+                    shift(d);
+                    shift(&mut t.wait_deadline);
+                }
+                child.task.parent = if parent == usize::MAX {
+                    cur.pid
+                } else {
+                    tree[parent].0.pid
+                };
+                child.task.pml4 = pml4;
+                child.task.owns_pml4 = true;
+                child.task.ns = ns;
+                child.vfs = vfs.share();
+                tree.push((child, regs));
             }
-        },
-        |space| {
-            let _ = paging::destroy_user_pml4(space);
+            finish_thaw(
+                s,
+                tree,
+                |tree| {
+                    // Object snapshots can fail after cloning some members. The tree is
+                    // private until every shared mapping is ready.
+                    snapshot_shm(tree.iter_mut().map(|t| &mut t.0))?;
+                    for (pi, vi, key) in &snap.file_shm {
+                        let o = super::super::shm_file::get_or_create(&vfs, key);
+                        if let Some(v) = tree[*pi].0.mm().vmas.find_mut(*vi) {
+                            v.shm = o;
+                        }
+                    }
+                    // Pipes/sockets reaching live processes outside the tree are cut; those
+                    // between its members are copied and stay connected.
+                    {
+                        let mut procs: Vec<&mut ProcessContext> =
+                            tree.iter_mut().map(|t| &mut t.0).collect();
+                        ProcessContext::sever_external_fds(&mut procs);
+                        if let Some((r, w)) = pipes {
+                            let worker = &mut procs[1];
+                            *worker.fds.entry_mut(0).expect("validated worker stdin") =
+                                FdEntry::PipeRead(r);
+                            let out = worker.fds.entry_mut(1).expect("validated worker stdout");
+                            if let FdEntry::PipeWrite(old) = out {
+                                let mut p = old.lock();
+                                p.writers = p.writers.saturating_sub(1);
+                            }
+                            w.lock().writers += 1;
+                            *out = FdEntry::PipeWrite(w);
+                        }
+                    }
+                    Some(())
+                },
+                |tree, s| {
+                    // Frozen zombies stay waitable by their (cloned) parents.
+                    for &(parent, vpid, status) in &snap.zombies {
+                        let zp = tree[parent].0.pid;
+                        s.zombies.push((zp, take_id(), status, vpid));
+                    }
+                },
+                |space| {
+                    let _ = paging::destroy_user_pml4(space);
+                },
+            )
         },
     );
     drop(snaps);
@@ -680,7 +678,6 @@ type ThawTree = Vec<(ProcessContext, UserRegs)>;
 fn finish_thaw(
     s: &mut Sched,
     mut tree: ThawTree,
-    ntasks: u64,
     prepare: impl FnOnce(&mut ThawTree) -> Option<()>,
     publish_zombies: impl FnOnce(&ThawTree, &mut Sched),
     mut destroy_space: impl FnMut(u64),
@@ -689,7 +686,6 @@ fn finish_thaw(
         for (proc, _) in tree {
             destroy_space(proc.task.pml4);
         }
-        s.pids.abort_spawn(ntasks);
         return Err(-ENOMEM);
     }
     // Fallible preparation has no access to the live scheduler.
@@ -952,23 +948,26 @@ mod thaw_tests {
         };
         s.zombies.push((1, 7, 42, 3));
         // Two live processes, but four pid charges (threads/zombies included).
-        s.pids.spawn(4).unwrap();
         let mut destroyed = Vec::new();
         assert_eq!(
-            finish_thaw(
+            crate::quota::TaskLedger::attempt(
                 &mut s,
-                tree(),
+                |s| &mut s.pids,
                 4,
-                |t| {
-                    // Simulate rejection after preparing the first private member.
-                    t[0].0
-                        .vfs
-                        .write_file("/workspace", "prepared", b"x")
-                        .unwrap();
-                    None
-                },
-                |_, _| panic!("published zombies for rejected tree"),
-                |p| destroyed.push(p)
+                |s| finish_thaw(
+                    s,
+                    tree(),
+                    |t| {
+                        // Simulate rejection after preparing the first private member.
+                        t[0].0
+                            .vfs
+                            .write_file("/workspace", "prepared", b"x")
+                            .unwrap();
+                        None
+                    },
+                    |_, _| panic!("published zombies for rejected tree"),
+                    |p| destroyed.push(p)
+                )
             ),
             Err(-ENOMEM)
         );
@@ -980,15 +979,18 @@ mod thaw_tests {
         assert!(s.parked.is_empty());
         assert_eq!(s.rq.runnable(), 0);
 
-        s.pids.spawn(4).unwrap();
         assert_eq!(
-            finish_thaw(
+            crate::quota::TaskLedger::attempt(
                 &mut s,
-                tree(),
+                |s| &mut s.pids,
                 4,
-                |t| snapshot_shm(t.iter_mut().map(|p| &mut p.0)),
-                |t, s| s.zombies.push((t[0].0.pid, 22, 0, 4)),
-                |_| panic!("destroyed published space")
+                |s| finish_thaw(
+                    s,
+                    tree(),
+                    |t| snapshot_shm(t.iter_mut().map(|p| &mut p.0)),
+                    |t, s| s.zombies.push((t[0].0.pid, 22, 0, 4)),
+                    |_| panic!("destroyed published space")
+                )
             ),
             Ok(20)
         );

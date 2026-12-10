@@ -523,7 +523,7 @@ mod frame_sites {
 }
 
 /// Every direct `pids` charge/refund outside [`TaskLedger::attempt`]
-/// (fork, vfork, `CLONE_VM` and `CLONE_THREAD` creation all go through
+/// (fork, vfork, `CLONE_VM`, `CLONE_THREAD` and thaw all go through
 /// `attempt`, whose single refund point is Kani-proved). Counts are
 /// `pids.spawn(` plus `abort_spawn(` occurrences per file;
 /// `pid_charge_sites_are_registered` fails on any new hand-written site.
@@ -536,9 +536,8 @@ const DIRECT_PID_CHARGE_SITES: &[(&str, usize, &str)] = &[
     ),
     (
         "linux_abi/tasks/live_snapshot.rs",
-        7,
-        "thaw: one n-task charge, three refunds (id exhaustion, page-table clone, late failure; \
-         covered by the thaw late-failure regression), three test seeds",
+        1,
+        "unit test seeding the restorer's own task",
     ),
 ];
 
