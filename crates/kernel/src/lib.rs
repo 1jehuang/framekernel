@@ -1595,6 +1595,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     );
     kprintln!("[rust-kernel] Ring 3 ELF64 exited cleanly with status {exit_code}");
     assert_eq!(exit_code, 42, "expected Ring 3 ELF64 exit status 42");
+    // Its fd slots are charged to the tenant ledger: release them now (kmain
+    // never returns, so a live local would hold them for the whole boot).
+    drop(proc);
 
     // M3i: Execute real rustc-compiled x86_64-unknown-linux-musl ELF64 in Ring 3
     // Exercises getrandom(2), CoW VFS openat/write/lseek/read/close, pipe2(2), and brk(2).
@@ -3243,6 +3246,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         "[rust-kernel] P1 tenant destruction: {kobjs} kernel objects still charged after every session ended"
     );
     assert_eq!(kobjs, 0, "kernel-object charge survived tenant teardown");
+    let fds = linux_abi::FDS.used();
+    kprintln!(
+        "[rust-kernel] P1 tenant destruction: {fds} fd slots still charged after every session ended"
+    );
+    assert_eq!(fds, 0, "fd-slot charge survived tenant teardown");
     let (nmis, user_nmis) = hal::trap::nmi_counts();
     kprintln!("[rust-kernel] P0.5 NMI totals: {nmis} taken, {user_nmis} in Ring 3");
     let (win, at_entry, bad, none) = hal::trap::nmi_gs_counts();
