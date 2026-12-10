@@ -12,7 +12,7 @@
 //! - a non-present leaf was never cached (SDM 4.10.2.3) and needs no ack.
 //!
 //! - [`reclaim_leaf`] hands back (owned or shared) only the frame of a
-//!   present leaf whose shootdown was acknowledged, else leaks;
+//!   live (present or PROT_NONE) leaf whose shootdown was acknowledged, else leaks;
 //! - [`may_retire`] retires a stale (no-shootdown) leaf only on an
 //!   acknowledged flush of the same root that began after the leaf was
 //!   cleared.
@@ -46,6 +46,13 @@ pub fn may_release(was_present: bool, acked: bool) -> bool {
 pub(crate) const FLAG_PRESENT: u64 = 1 << 0;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const FLAG_SHARED: u64 = 1 << 9;
+/// Software bit of a non-present PROT_NONE leaf that still owns its frame
+/// (`pt_core::FLAG_PROT_NONE`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const FLAG_PROT_NONE: u64 = 1 << 10;
+/// A leaf holding a frame: present, or PROT_NONE (`pt_core::leaf_live`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const LEAF_LIVE: u64 = FLAG_PRESENT | FLAG_PROT_NONE;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const LEAF_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -65,16 +72,18 @@ pub(crate) enum Reclaim {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         match r {
-            Reclaim::Leak => !acked || entry & FLAG_PRESENT == 0,
-            Reclaim::Owned(a) => acked && entry & FLAG_PRESENT != 0
+            Reclaim::Leak => !acked || entry & LEAF_LIVE == 0,
+            Reclaim::Owned(a) => acked && entry & LEAF_LIVE != 0
                 && entry & FLAG_SHARED == 0 && a == entry & LEAF_ADDR_MASK,
-            Reclaim::Shared(a) => acked && entry & FLAG_PRESENT != 0
+            Reclaim::Shared(a) => acked && entry & LEAF_LIVE != 0
                 && entry & FLAG_SHARED != 0 && a == entry & LEAF_ADDR_MASK,
         },
 ))]
 #[inline]
 pub(crate) fn reclaim_leaf(entry: u64, acked: bool) -> Reclaim {
-    if !acked || entry & FLAG_PRESENT == 0 {
+    // A PROT_NONE leaf still owns its frame: treating it as dead leaked
+    // the frame (and its tenant charge) on munmap of a PROT_NONE page.
+    if !acked || entry & LEAF_LIVE == 0 {
         Reclaim::Leak
     } else if entry & FLAG_SHARED != 0 {
         Reclaim::Shared(entry & LEAF_ADDR_MASK)
@@ -98,4 +107,19 @@ pub(crate) fn may_retire(
     ok: bool,
 ) -> bool {
     ok && leaf_root == ack_root && leaf_seq < ack_seq
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (domain-3 frame leak): munmap of a PROT_NONE leaf must
+    /// release its frame after an acknowledged flush, never leak it.
+    #[test]
+    fn prot_none_leaf_is_reclaimed() {
+        let e = 0x8000_0000_3492_6000 | FLAG_PROT_NONE | 0x4;
+        assert_eq!(reclaim_leaf(e, true), Reclaim::Owned(0x3492_6000));
+        assert_eq!(reclaim_leaf(e, false), Reclaim::Leak);
+        assert_eq!(reclaim_leaf(0x3492_6004, true), Reclaim::Leak);
+    }
 }

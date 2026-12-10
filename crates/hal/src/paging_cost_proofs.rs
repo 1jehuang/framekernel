@@ -457,7 +457,7 @@ fn cost_retire_stale_releases_at_most_one() {
     );
     let acked = may_retire(seq, root, aseq, aroot, ok);
     match reclaim_leaf(entry, acked) {
-        Reclaim::Leak => assert!(!acked || entry & FLAG_PRESENT == 0),
+        Reclaim::Leak => assert!(!acked || entry & (FLAG_PRESENT | (1 << 10)) == 0),
         Reclaim::Owned(a) | Reclaim::Shared(a) => {
             assert!(ok && root == aroot && seq < aseq);
             assert_eq!(a, entry & ADDR);
