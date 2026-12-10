@@ -15,8 +15,10 @@ fi
 ticks=${BASH_REMATCH[1]} overlap=${BASH_REMATCH[2]}
 # No missed kick into tickless idle: an AP's cross-process FUTEX_WAKE of
 # the halted BSP root must IPI it (median wake latency < 2 ms).
-if ! grep -Fq 'idle kick: AP futex wake of the halted BSP root status=0' "$LOG"; then
-  echo "FAIL: BSP missed the AP futex wake kick (see sched_probe xwake)" >&2
+mapfile -t wakes < <(grep -aF '[rust-kernel] idle kick: AP futex wake of the halted BSP root' "$LOG")
+wake_pattern='^\[rust-kernel\] idle kick: AP futex wake of the halted BSP root status=0 masked_halts=[0-9]+$'
+if [[ ${#wakes[@]} != 1 || ! ${wakes[0]%$'\r'} =~ $wake_pattern ]]; then
+  echo 'FAIL: expected one complete successful AP futex wake receipt' >&2
   exit 1
 fi
 grep -F 'sched_probe xwake' "$LOG" | tail -n1 || true
