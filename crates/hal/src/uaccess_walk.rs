@@ -86,6 +86,22 @@ pub open spec fn level(shift: u64) -> bool {
         } else {
             Step::Descend { table: entry & 0x000f_ffff_ffff_f000u64, via_shared: false }
         },
+        write ==> r == if !pu(entry) {
+            Step::Deny
+        } else if shift == 12 {
+            if entry & 2u64 != 0 {
+                if via_shared { Step::CowShared } else { Step::Allow }
+            } else if entry & 0x0010_0000_0000_0800u64 == 0x0010_0000_0000_0800u64 {
+                Step::CowShared
+            } else { Step::Deny }
+        } else if entry & 0x80u64 != 0 {
+            if shift == 39 || entry & 2u64 == 0 { Step::Deny }
+            else if via_shared { Step::CowShared } else { Step::Allow }
+        } else if entry & 0x000f_ffff_ffff_f000u64 == 0 || (entry & 2u64 == 0 && !shared_link(entry)) {
+            Step::Deny
+        } else {
+            Step::Descend { table: entry & 0x000f_ffff_ffff_f000u64, via_shared: via_shared || shared_link(entry) }
+        },
         r == Step::Allow ==> (!write || (entry & 2u64 != 0 && !via_shared)),
         r == Step::Allow || r == Step::CowShared ==> (shift == 12 || ((shift == 30 || shift == 21) && entry & 0x80u64 != 0)),
         r == Step::CowShared ==> write && (via_shared || (shift == 12 && entry & 0x0010_0000_0000_0800u64 == 0x0010_0000_0000_0800u64)),
@@ -105,6 +121,7 @@ pub fn walk_step(shift: u64, entry: u64, write: bool, via_shared: bool) -> Step 
             && COW_W == 0x0010_0000_0000_0000u64) by (bit_vector);
         assert(P | U == 5u64 && P | U | W == 7u64 && COW | COW_W == 0x0010_0000_0000_0800u64) by (bit_vector);
         assert((entry & 7u64 == 7u64) ==> (entry & 1u64 != 0 && entry & 4u64 != 0 && entry & 2u64 != 0)) by (bit_vector);
+        assert((pu(entry) && entry & 2u64 != 0) ==> entry & 7u64 == 7u64) by (bit_vector);
         assert(pu(entry) ==> entry & 5u64 == 5u64) by (bit_vector);
         assert((entry & 5u64 == 5u64) ==> (entry & 1u64 != 0 && entry & 4u64 != 0)) by (bit_vector);
         assert((entry & 7u64 & !2u64) == (entry & 5u64)) by (bit_vector);
