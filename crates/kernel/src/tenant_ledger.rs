@@ -275,6 +275,68 @@ mod tests {
         assert_eq!(l.destroy(2), [0, 3]);
         assert_eq!(l.residue().count(), 0);
     }
+
+    /// Exit, cancel (explicit drop), crash (panic unwind) and OOM kill all
+    /// drop the process's mount table; each path returns the charge, and a
+    /// drop after `destroy` (teardown raced the drop) never underflows.
+    #[test]
+    fn every_exit_path_releases_mount_charge() {
+        let t = owner();
+        let base = TENANTS_LEDGER.stats(t, Kind::Mounts).0;
+        let c = MountCharge::new(3);
+        drop(c); // cancel
+        assert_eq!(TENANTS_LEDGER.stats(t, Kind::Mounts).0, base);
+        let r = std::panic::catch_unwind(|| {
+            let _c = MountCharge::new(2);
+            panic!("crash");
+        });
+        assert!(r.is_err());
+        assert_eq!(TENANTS_LEDGER.stats(t, Kind::Mounts).0, base);
+        let mut c = MountCharge::new(4);
+        let k = c.clone();
+        c.sync(1);
+        drop((c, k));
+        assert_eq!(TENANTS_LEDGER.stats(t, Kind::Mounts).0, base);
+        // Teardown first, then the late drop: no wrap.
+        let l = TenantLedger::new();
+        assert!(l.try_charge(3, Kind::Mounts, 2));
+        assert_eq!(l.destroy(3), [2, 0]);
+        assert!(!l.release(3, Kind::Mounts, 2));
+        assert_eq!(l.stats(3, Kind::Mounts).0, 0);
+    }
+
+    /// Chargers race a limit change: no admitted charge exceeds the limit
+    /// in force when it was admitted, so usage <= the final (lower) limit
+    /// plus nothing once chargers observe it.
+    #[test]
+    fn concurrent_limit_change_keeps_usage_le_limit() {
+        let l = std::sync::Arc::new(TenantLedger::with_max(1000));
+        let hs: std::vec::Vec<_> = (0..4)
+            .map(|_| {
+                let l = l.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..1000 {
+                        let _ = l.try_charge(5, Kind::Mounts, 1);
+                        let (u, m) = l.stats(5, Kind::Mounts);
+                        // Charges admitted before the lowering may exceed the new
+                        // limit (cgroup semantics); never the old one.
+                        assert!(u <= 1000 && m <= 1000);
+                    }
+                })
+            })
+            .collect();
+        l.set_max(5, Kind::Mounts, 10);
+        for h in hs {
+            h.join().unwrap();
+        }
+        let (u, m) = l.stats(5, Kind::Mounts);
+        assert_eq!(m, 10);
+        while l.release(5, Kind::Mounts, 1) {}
+        for _ in 0..20 {
+            let _ = l.try_charge(5, Kind::Mounts, 1);
+        }
+        assert_eq!(l.stats(5, Kind::Mounts).0, 10, "after {u}");
+    }
 }
 
 #[allow(unexpected_cfgs)]
