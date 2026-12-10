@@ -65,18 +65,23 @@ static off_t offset(int fd) {
 }
 
 int main(int argc, char **argv) {
+    bool strict = argc > 1 && strcmp(argv[argc - 1], "--strict") == 0;
+    if (strict) --argc;
     enum mode mode = shared_output;
     if (argc == 2 && strcmp(argv[1], "--shared-input") == 0) mode = shared_input;
     else if (argc == 2 && strcmp(argv[1], "--both-implicit") == 0) mode = both_implicit;
     else if (argc == 2 && strcmp(argv[1], "--sendfile-positioned") == 0) mode = sendfile_positioned;
     else if (argc == 2 && strcmp(argv[1], "--sendfile-implicit") == 0) mode = sendfile_implicit;
-    else if (argc != 1) errx(1, "usage: %s [--shared-input|--both-implicit|--sendfile-positioned|--sendfile-implicit]", argv[0]);
+    else if (argc != 1) errx(1, "usage: %s [--shared-input|--both-implicit|--sendfile-positioned|--sendfile-implicit] [--strict]", argv[0]);
     int src = scratch(), dst = scratch(), gate[2];
     for (uint32_t id = 0; id < total; ++id) {
         record r = {id, ~id};
         send_exact(src, r, sizeof r);
     }
-    if (mode != shared_output && mode != sendfile_positioned && lseek(src, 0, SEEK_SET) < 0) err(1, "rewind source");
+    bool explicit_src = mode == shared_output || mode == sendfile_positioned;
+    /* Distinguish an untouched explicit source cursor from the final offset. */
+    off_t start = explicit_src ? 7 : 0;
+    if (lseek(src, start, SEEK_SET) != start) err(1, "set source position");
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate) < 0) err(1, "socketpair");
     pid_t pid = fork();
     if (pid < 0) err(1, "fork");
@@ -129,5 +134,15 @@ int main(int argc, char **argv) {
                prefix, (intmax_t)child_pos.dst);
     }
     putchar('\n');
+    if (strict) {
+        off_t bytes = (off_t)total * sizeof(record);
+        off_t src_end = explicit_src ? start : bytes;
+        off_t dst_end = mode == shared_input ? 0 : bytes;
+        if (st.st_size != bytes || valid != total || unique != total || torn ||
+            parent_pos.src != src_end || child_pos.src != src_end ||
+            parent_pos.dst != dst_end || child_pos.dst != dst_end)
+            errx(1, "strict transfer check failed: expected source=%jd destination=%jd",
+                 (intmax_t)src_end, (intmax_t)dst_end);
+    }
     return 0;
 }
