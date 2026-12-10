@@ -39,6 +39,8 @@ pub mod cost_profile;
 pub mod cowref;
 pub mod cowref_step;
 pub mod debugreg;
+pub mod dev_retire;
+pub mod dma_isolation;
 pub mod dma_ledger;
 pub mod dmaguard;
 pub mod dmaguard_step;
@@ -128,6 +130,9 @@ pub(crate) mod tlb_retire;
 pub mod trap;
 pub mod uaccess;
 pub mod uaccess_walk;
+/// SMAP/result model of the usercopy wrappers; Verus root and asm-text tests only.
+#[cfg(test)]
+mod usercopy_ac;
 pub mod uart_tx;
 pub mod xstate;
 pub mod xstate_plan;
