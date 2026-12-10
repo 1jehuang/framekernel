@@ -116,6 +116,11 @@ int main(void) {
     errno = 0;
     CHECK(copy_file_range(out, &src_pos, out_alias, NULL, 4, 0) == -1 && errno == EINVAL);
     CHECK(src_pos == 2 && lseek(out, 0, SEEK_CUR) == 4 && lseek(out_alias, 0, SEEK_CUR) == 4);
+    /* Both implicit positions name one open description; rejection must
+       neither deadlock trying to lock it twice nor advance the cursor. */
+    errno = 0;
+    CHECK(copy_file_range(out, NULL, out_alias, NULL, 4, 0) == -1 && errno == EINVAL);
+    CHECK(lseek(out, 0, SEEK_CUR) == 4 && lseek(out_alias, 0, SEEK_CUR) == 4);
     unsigned char after_refusal[14];
     CHECK(pread(out, after_refusal, sizeof after_refusal, 0) == 13);
     CHECK(!memcmp(after_refusal, same_inode, 13));
