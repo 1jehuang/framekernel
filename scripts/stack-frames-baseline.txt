@@ -1,0 +1,4 @@
+# check-stack-frames.py --pin: whole-graph worst chain per root (debug image).
+# Ratchet only: chains through WATCH fns must fit the real budget regardless.
+hal::syscall::x86_64::dispatch_syscall 143456
+through:kernel::linux_abi::tasks::switch_out_body 118512
