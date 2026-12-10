@@ -17,6 +17,8 @@ HAL=(
   idle_timer::cost_proofs::cost_bsp_idle_zero_ticks_deadline_met
   prove_cow_break_never_exposes_shared_frame
   prove_mem_quota_only_from_boot_only_variable
+  prove_coresched_inv_boot
+  prove_coresched_inv_step
 )
 rc=0
 run() { # crate harness...
