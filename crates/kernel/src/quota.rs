@@ -589,6 +589,136 @@ mod pid_sites {
     }
 }
 
+/// Disk-delta conservation on every path of the private VFS write/remove
+/// API, including quota refusals: a reference model of file sizes predicts
+/// `delta_bytes` exactly after each operation, a refused operation changes
+/// neither the bytes nor the charge, and rollback restores the captured
+/// charge. Hard links are excluded (their charge moves are Verus-proved in
+/// `link_charge`).
+#[cfg(test)]
+mod disk_delta_paths {
+    extern crate std;
+    use crate::vfs::CowVfs;
+    use std::collections::BTreeMap;
+    use std::vec::Vec;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn model_sum(m: &BTreeMap<&str, Vec<u8>>) -> usize {
+        m.values().map(Vec::len).sum()
+    }
+
+    #[test]
+    fn delta_matches_model_on_every_path() {
+        const QUOTA: usize = 600;
+        const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+        for seed in 1..=40u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut vfs = CowVfs::new(QUOTA);
+            let base = vfs.delta_bytes();
+            let mut m: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+            let mut saved: Option<(crate::vfs::VfsSnapshot, BTreeMap<&str, Vec<u8>>)> = None;
+            let (mut refused, mut accepted) = (0u32, 0u32);
+            let mut log: Vec<std::string::String> = Vec::new();
+            for _ in 0..300 {
+                let n = NAMES[(rng.next() % 4) as usize];
+                let len = (rng.next() % 260) as usize;
+                let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let before = vfs.delta_bytes();
+                let op = rng.next() % 6;
+                let ok = match op {
+                    0 => vfs.write_file("/workspace", n, &data).is_ok().then(|| {
+                        m.insert(n, data.clone());
+                    }),
+                    1 => {
+                        let off = (rng.next() % 200) as usize;
+                        let exists = m.contains_key(n);
+                        let r = vfs.write_range("/workspace", n, off, &data).is_ok();
+                        (r && (exists || vfs.read_file("/workspace", n).is_ok())).then(|| {
+                            let f = m.entry(n).or_default();
+                            // A zero-length pwrite does not extend (Linux).
+                            if len > 0 && f.len() < off + len {
+                                f.resize(off + len, 0);
+                            }
+                            if len > 0 {
+                                f[off..off + len].copy_from_slice(&data);
+                            }
+                        })
+                    }
+                    // An empty append publishes nothing (no file is created).
+                    2 => vfs.append_range("/workspace", n, &data).is_ok().then(|| {
+                        if len > 0 || m.contains_key(n) {
+                            m.entry(n).or_default().extend_from_slice(&data);
+                        }
+                    }),
+                    3 => vfs.unlink("/workspace", n).is_ok().then(|| {
+                        m.remove(n);
+                    }),
+                    4 => {
+                        let to = NAMES[(rng.next() % 4) as usize];
+                        vfs.rename("/workspace", n, to, false).is_ok().then(|| {
+                            if n != to {
+                                let v = m.remove(n).unwrap();
+                                m.insert(to, v);
+                            }
+                        })
+                    }
+                    _ => {
+                        if rng.next() % 2 == 0 {
+                            saved = Some((vfs.snapshot(), m.clone()));
+                            Some(())
+                        } else if let Some((snap, sm)) = &saved {
+                            vfs.rollback(snap);
+                            m = sm.clone();
+                            Some(())
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if ok.is_some() {
+                    accepted += 1;
+                } else {
+                    refused += 1;
+                    assert_eq!(vfs.delta_bytes(), before, "refused op moved the charge");
+                }
+                log.push(std::format!(
+                    "op{op} {n} len{len} ok={} delta={} model={:?}",
+                    ok.is_some(),
+                    vfs.delta_bytes(),
+                    m.iter().map(|(k, v)| (*k, v.len())).collect::<Vec<_>>()
+                ));
+                assert_eq!(
+                    vfs.delta_bytes(),
+                    base + model_sum(&m),
+                    "seed {seed}: {:#?}",
+                    &log[log.len().saturating_sub(6)..]
+                );
+                assert!(vfs.delta_bytes() <= QUOTA);
+                for (k, v) in &m {
+                    let got = vfs.read_file("/workspace", k).unwrap_or_else(|e| {
+                        panic!("{k}: {e:?} {:#?}", &log[log.len().saturating_sub(4)..])
+                    });
+                    assert_eq!(&*got, &v[..]);
+                }
+            }
+            assert!(refused > 0 && accepted > 0);
+            for n in NAMES {
+                let _ = vfs.unlink("/workspace", n);
+            }
+            assert_eq!(vfs.delta_bytes(), base, "teardown left a charge");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
