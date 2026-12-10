@@ -83,6 +83,8 @@ pub mod nvme;
 pub mod pagebuf;
 pub mod pagebuf_view;
 pub mod paging;
+#[cfg(kani)]
+mod cow_fork_race;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)
