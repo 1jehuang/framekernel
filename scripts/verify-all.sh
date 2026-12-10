@@ -53,6 +53,7 @@ GATES=(
   "verify-clone-resync|light|python3 scripts/verify-clone-resync.py --selftest|snapshot"
   "verify-snapshot-randomness|light|python3 scripts/verify-snapshot-randomness.py --selftest|snapshot"
   "verify-egress-sites|light|python3 scripts/verify-egress-sites.py --selftest|isolation"
+  "verify-destroy-complete|light|python3 scripts/verify-destroy-complete.py --selftest|tenancy"
   "verify-hal-shells|light|python3 scripts/verify-hal-shells.py|asm-unsafe"
   "check-no-double-zero|light|python3 scripts/check-no-double-zero.py|frame-alloc"
   "check-frame-mints|light|bash scripts/check-frame-mints.sh|frame-alloc"

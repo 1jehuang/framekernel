@@ -114,16 +114,12 @@ pub fn tenant_domains() -> impl Iterator<Item = u8> {
     (0..TENANTS as u8).filter(|&d| is_tenant_domain(d))
 }
 
-/// Non-memory resource kinds attributed per tenant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// Entries in mount tables owned by the tenant.
-    Mounts = 0,
-    /// Frames the tenant's devices may DMA to (IOMMU grants).
-    DmaGrants = 1,
-}
-
-pub const KINDS: usize = 2;
+/// Kinds, their row cells and the destruction order (Verus-verified:
+/// `plan()` lists every kind once, `first_residue` is `None` iff a row is
+/// all zero).
+#[path = "destroy_plan.rs"]
+pub mod destroy_plan;
+pub use destroy_plan::{KINDS, Kind};
 
 pub use tenant_cell::{
     CellOp, charge_step, destroy_step, forced_step, pack, release_step, set_max_step, unpack,
@@ -185,7 +181,9 @@ impl TenantLedger {
         if t == 0 {
             return None;
         }
-        self.cells.get(t as usize).map(|c| &c[k as usize])
+        self.cells
+            .get(t as usize)
+            .map(|c| &c[destroy_plan::index(k)])
     }
 
     fn commit(&self, t: u8, k: Kind, op: CellOp) -> bool {
@@ -222,10 +220,10 @@ impl TenantLedger {
     /// The single teardown entry for exit, cancel, OOM kill and crash.
     pub fn destroy(&self, t: u8) -> [u32; KINDS] {
         let mut out = [0; KINDS];
-        for (i, k) in [Kind::Mounts, Kind::DmaGrants].into_iter().enumerate() {
+        for k in destroy_plan::plan() {
             if let Some(c) = self.cell(t, k) {
                 let old = c.commit(CellOp::Destroy).unwrap_or(0);
-                out[i] = unpack(old).0;
+                out[destroy_plan::index(k)] = unpack(old).0;
             }
         }
         out
@@ -234,11 +232,11 @@ impl TenantLedger {
     /// Tenants still holding any non-memory resource (for the QEMU audit).
     pub fn residue(&self) -> impl Iterator<Item = (u8, [u32; KINDS])> + '_ {
         (1..TENANTS as u8).filter_map(|t| {
-            let r = [
-                self.stats(t, Kind::Mounts).0,
-                self.stats(t, Kind::DmaGrants).0,
-            ];
-            (r != [0; KINDS]).then_some((t, r))
+            let mut r = [0; KINDS];
+            for k in destroy_plan::plan() {
+                r[destroy_plan::index(k)] = self.stats(t, k).0;
+            }
+            destroy_plan::first_residue(&r).map(|_| (t, r))
         })
     }
 }
