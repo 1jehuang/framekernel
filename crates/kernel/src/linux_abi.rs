@@ -6208,6 +6208,19 @@ impl ProcessContext {
         if self.append_destination(out_fd) {
             return -EBADF;
         }
+        // A positioned source never consumes its open-description cursor. With
+        // an implicit regular destination, serialize overlap validation, byte
+        // publication and the destination offset update with reads/writes/seeks.
+        // Only one lock is needed even when both fds share this description.
+        let dst_cursor = if in_off.is_some() && out_off.is_none() {
+            match self.fd_entry(out_fd) {
+                Some(FdEntry::File { offset, .. }) => Some(offset.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let _dst_position = dst_cursor.as_ref().map(|c| c.0.write_lock.lock());
         let paths = (self.fd_path(in_fd), self.fd_path(out_fd));
         if let (Some(a), Some(b)) = &paths {
             if a == b {
