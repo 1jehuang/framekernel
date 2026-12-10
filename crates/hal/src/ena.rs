@@ -778,8 +778,8 @@ fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
 }
 
 // One external ENA is supported per boot. Even a failed IOMMU attach or
-// partial queue setup may leave device-visible state. Neither an error nor
-// dropping the owner proves quiescence, so there is no release operation.
+// partial queue setup may leave device-visible state. `Drop` reclaims DMA
+// frames only after a reset ack, but re-admission is still not offered.
 struct InitAdmission(core::sync::atomic::AtomicBool);
 
 impl InitAdmission {
@@ -814,9 +814,11 @@ static INIT_ADMISSION: InitAdmission = InitAdmission::new();
 
 /// Live polled ENA NIC with one TX and one RX host-placement queue.
 ///
-/// DMA frames are intentionally never returned to the allocator: there is no
-/// device-quiesce proof yet, so freeing could let the device DMA into memory
-/// reissued to another tenant (P0.6). `Ena` is not `Clone`, so frames have one owner.
+/// DMA frames return to the allocator only through `Drop`, after the device
+/// acknowledged reset and each frame's IOMMU revocation completed (the
+/// `dev_retire` order, gated by the Verus-proved `slots::retire_reclaims`).
+/// Without a reset ack every frame and pin is retained (P0.6). `Ena` is not
+/// `Clone`, so frames have one owner.
 pub struct Ena {
     bar0: u64,
     mac: [u8; 6],
@@ -862,6 +864,59 @@ pub struct Ena {
 impl Ena {
     const SPIN_LIMIT: u32 = 50_000_000;
 
+    /// Return a DMA frame to the pool: a device-reachable (pinned) frame is
+    /// freed only after its IOMMU revocation completed; otherwise it stays
+    /// pinned forever rather than become reusable.
+    fn release_frame(dev: &PciDevice, f: PhysFrame) {
+        if !crate::mm::is_dma_pinned(f.addr()) || crate::iommu::unmap_dma(dev, &f) {
+            crate::mm::dealloc_frame(f);
+        }
+    }
+
+    /// ena_com_dev_reset: true iff the device acknowledged the reset in time.
+    fn reset_device(&mut self) -> bool {
+        self.wr(REG_DEV_CTL, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
+        let started = self.wait_sts(DEV_STS_RESET_IN_PROGRESS, true).is_ok();
+        self.wr(REG_DEV_CTL, 0);
+        started && self.wait_sts(DEV_STS_RESET_IN_PROGRESS, false).is_ok()
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+impl Drop for Ena {
+    /// Retirement order (Verus-proved in `dev_retire`): `&mut self` closes
+    /// submission, the reset ack is the H1 premise that voids every
+    /// outstanding descriptor, and per-frame IOMMU invalidation then gates
+    /// each unpin in `release_frame`. A timed-out reset retains everything.
+    fn drop(&mut self) {
+        let acked = self.reset_device();
+        if !slots::retire_reclaims(acked) {
+            crate::kprintln!("ENA reset timeout: retaining NIC DMA frames");
+            return;
+        }
+        let dev = self.dev;
+        let z = PhysFrame::placeholder;
+        for f in [
+            core::mem::replace(&mut self.aq, z()),
+            core::mem::replace(&mut self.acq, z()),
+            core::mem::replace(&mut self.aenq, z()),
+            core::mem::replace(&mut self.tx_sq, z()),
+            core::mem::replace(&mut self.tx_cq, z()),
+            core::mem::replace(&mut self.rx_sq, z()),
+            core::mem::replace(&mut self.rx_cq, z()),
+            core::mem::replace(&mut self.mmio_resp, z()),
+        ] {
+            Self::release_frame(&dev, f);
+        }
+        for i in 0..BUF_FRAMES {
+            Self::release_frame(&dev, core::mem::replace(&mut self.tx_bufs[i], z()));
+            Self::release_frame(&dev, core::mem::replace(&mut self.rx_bufs[i], z()));
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+impl Ena {
     #[inline]
     fn wr(&self, reg: usize, v: u32) {
         mmio_write32(self.bar0, reg, v)
@@ -2265,7 +2320,10 @@ mod proofs {
         let refused: bool = kani::any();
         let faults: usize = kani::any();
         let result = stale_probe_verdict(admitted, refused, faults).ok();
-        assert_eq!(result, (admitted && refused && faults != 0).then_some(faults));
+        assert_eq!(
+            result,
+            (admitted && refused && faults != 0).then_some(faults)
+        );
     }
 
     /// @proves_module:ena
@@ -2313,7 +2371,10 @@ mod proofs {
     #[kani::proof]
     fn prove_ena_io_cursor_wrap() {
         let counter: u16 = kani::any();
-        let mut cursor = RingCursor { counter, depth: ENA_RING_DEPTH as u16 };
+        let mut cursor = RingCursor {
+            counter,
+            depth: ENA_RING_DEPTH as u16,
+        };
         let slot = usize::from(counter) % ENA_RING_DEPTH;
         let phase = (usize::from(counter) / ENA_RING_DEPTH) % 2 == 0;
         assert_eq!(cursor.slot(), slot);
@@ -2349,7 +2410,10 @@ mod proofs {
     #[kani::proof]
     fn prove_ena_rx_completion_phase_and_fields() {
         let bytes: [u8; RX_CDESC_SIZE] = kani::any();
-        let cursor = RingCursor { counter: kani::any(), depth: ENA_RING_DEPTH as u16 };
+        let cursor = RingCursor {
+            counter: kani::any(),
+            depth: ENA_RING_DEPTH as u16,
+        };
         let decoded = decode_rx_cdesc(&bytes, cursor.phase());
         let matching = ((bytes[3] & 1) != 0) == cursor.phase();
         assert_eq!(decoded.is_some(), matching);
@@ -2376,12 +2440,19 @@ mod proofs {
         assert_eq!(owned, id < ENA_RING_DEPTH && before[word] & mask != 0);
         let witness: usize = kani::any();
         kani::assume(witness < before.len());
-        assert_eq!(after[witness], if witness == word { before[witness] & !mask } else { before[witness] });
+        assert_eq!(
+            after[witness],
+            if witness == word {
+                before[witness] & !mask
+            } else {
+                before[witness]
+            }
+        );
         assert!(!own_take(&mut after, req_id)); // no intervening repost
         let accepted = slots::rx_accept(first, last, req_id, len, cap, owned);
         let n = len as usize;
-        let expected = first && last && owned && id < ENA_RING_DEPTH
-            && n != 0 && n <= BUF_SIZE && n <= cap;
+        let expected =
+            first && last && owned && id < ENA_RING_DEPTH && n != 0 && n <= BUF_SIZE && n <= cap;
         assert_eq!(accepted, expected.then_some(n));
         if let Some(count) = accepted {
             assert!(id / BUFS_PER_FRAME < BUF_FRAMES);

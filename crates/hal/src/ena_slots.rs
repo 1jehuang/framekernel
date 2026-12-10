@@ -22,6 +22,21 @@ pub(crate) fn probe_tx_drained(slot_owned: bool, inflight: usize) -> bool {
     !slot_owned && inflight == 0
 }
 
+/// Retirement gate for `Ena::drop`: the driver closes submission (`&mut self`)
+/// and DMA frames may be revoked and returned only if the device acknowledged
+/// reset (H1, `dev_retire`). Otherwise every frame and pin is retained.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r ==> reset_ok))]
+pub(crate) fn retire_reclaims(reset_ok: bool) -> bool {
+    use crate::dev_retire::{Ev, Phase, Retire, may_invalidate, step};
+    let live = Retire {
+        phase: Phase::Live,
+        outstanding: 0,
+    };
+    let r = step(step(live, Ev::Stop), Ev::ResetAck { ok: reset_ok });
+    may_invalidate(r)
+}
+
 /// Admin queue geometry (64-byte entries).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const ADMIN_ENTRY_SIZE: usize = 64;
