@@ -908,3 +908,31 @@ mod region_table_proofs {
         }
     }
 }
+
+/// Firmware quota variable: the operator-only provenance check is total.
+#[cfg(kani)]
+mod mem_quota_kani {
+    use super::*;
+
+    /// Proof: for every attribute word and every value up to 9 bytes,
+    /// [`parse_mem_quota`] never panics; it yields a quota only for a
+    /// boot-services-only, exactly 8-byte value, and that quota is the
+    /// nonzero whole-frame floor of the byte count (never rounded up).
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn prove_mem_quota_only_from_boot_only_variable() {
+        let attrs: u32 = kani::any();
+        let buf: [u8; 9] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 9);
+        if let MemQuotaSource::Firmware(frames) = parse_mem_quota(attrs, &buf[..len]) {
+            assert!(attrs & EFI_VARIABLE_RUNTIME_ACCESS == 0);
+            assert!(attrs & EFI_VARIABLE_BOOTSERVICE_ACCESS != 0);
+            assert!(len == 8);
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&buf[..8]);
+            let bytes = u64::from_le_bytes(b);
+            assert!(frames >= 1 && frames * PAGE_SIZE <= bytes && bytes - frames * PAGE_SIZE < PAGE_SIZE);
+        }
+    }
+}
