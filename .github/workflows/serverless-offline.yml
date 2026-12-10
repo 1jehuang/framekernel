@@ -12,6 +12,10 @@ jobs:
           persist-credentials: false
           # The checklist cites historical commits, not just the tip.
           fetch-depth: 0
+      - name: Check native Linux shared file offsets and short transfers
+        run: |
+          cc -O2 -Wall -Wextra -Werror crates/usertest/shared_fd_cursor.c -o "$RUNNER_TEMP/shared_fd_cursor"
+          timeout 20s "$RUNNER_TEMP/shared_fd_cursor"
       - name: Test Lean axiom transcript acceptance without fetching dependencies
         run: python3 -B scripts/test-lean-audit-output.py -v
       - name: Check generated billing and HAL cost models against Rust sources
