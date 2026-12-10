@@ -17,7 +17,17 @@ Neither operation has a competing transfer. In particular, *overlapping byte
 ranges within one call* and *two calls competing for the same offset* are
 different cases.
 
-## Proposed guest guarantee (not implemented or signed off)
+## Implemented subset: positioned source, implicit destination
+
+At `42694c8d`, `copy_file_range` takes the destination open-description lock
+before overlap validation and holds it through successful cursor update when
+the source has an explicit offset and the destination uses its shared cursor.
+The earlier guest retained only 4,215 of 8,192 distinct records. Two fresh
+two-vCPU boots of the fixed EFI each retained all 8,192 records, none torn;
+both final cursors were 65,536. A third boot passed the existing short-copy,
+EOF, duplicate-fd and overlap-refusal fixture. These are sampled executions.
+
+## Remaining proposed guest guarantee
 
 For regular-file transfers using an implicit position, serialize selection and
 successful advancement with other operations on the same open description.
@@ -39,4 +49,4 @@ If adopted, test the following separately:
 
 Do not extend regular-file locking mechanically to the pipe/socket branch of
 `splice_file`: it calls `write_fd` and has different progress and short-write
-semantics. The production change and concurrency evidence are still outstanding.
+semantics. Other offset combinations and `sendfile` still require separate work.
