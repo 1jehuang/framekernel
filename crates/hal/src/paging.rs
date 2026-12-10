@@ -58,6 +58,37 @@ pub const fn cow_break_entry(e: u64, frame: u64) -> u64 {
     (e & !(ADDR | COW_SOFT)) | (frame & ADDR) | FLAG_WRITABLE
 }
 
+/// What a CoW write fault does with leaf `e` whose frame is (`shared`) or
+/// is not referenced by another mapping. Pure: decided before any copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CowStep {
+    /// Already a writable user leaf (broken by another CPU): flush, retry.
+    AlreadyWritable,
+    /// Not a writable CoW leaf: a genuine protection fault.
+    NotCow,
+    /// Sole mapping left: this entry (same frame, W set) is installed.
+    InPlace(u64),
+    /// Still shared: copy into a fresh private frame, then install.
+    Copy,
+}
+
+/// The decision `cow_fault` takes for leaf `e` (`prove_cow_break_never_exposes_shared_frame`).
+#[inline]
+pub const fn cow_break_step(e: u64, shared: bool) -> CowStep {
+    if e & (FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER) == FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER {
+        return CowStep::AlreadyWritable;
+    }
+    if e & (FLAG_PRESENT | FLAG_USER | FLAG_COW | FLAG_COW_W)
+        != FLAG_PRESENT | FLAG_USER | FLAG_COW | FLAG_COW_W
+    {
+        return CowStep::NotCow;
+    }
+    if !shared {
+        return CowStep::InPlace(cow_break_entry(e, e & 0x000F_FFFF_FFFF_F000));
+    }
+    CowStep::Copy
+}
+
 /// Outcome of [`cow_fault`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CowFault {
@@ -1834,29 +1865,28 @@ mod x86_64 {
         };
         loop {
             let e = slot.load(Ordering::Acquire);
-            if e & (FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER)
-                == FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER
-            {
-                // Already broken by another CPU: a stale read-only TLB entry.
-                flush_local(va);
-                return CowFault::Resolved;
-            }
-            if e & (FLAG_PRESENT | FLAG_USER | FLAG_COW | FLAG_COW_W)
-                != FLAG_PRESENT | FLAG_USER | FLAG_COW | FLAG_COW_W
-            {
-                return CowFault::NotCow;
-            }
             let old = e & ADDR_MASK;
-            if !crate::cowref::is_shared(old) {
-                // Sole mapping left: re-enable W in place. Upgrading needs only
-                // a local invalidation (other CPUs refault and see W).
-                match install(e, cow_break_entry(e, old)) {
-                    Some(true) => {
-                        flush_local(va);
-                        return CowFault::Resolved;
+            // `cowref::is_shared` is read only for CoW leaves (as before).
+            let shared = e & FLAG_COW != 0 && crate::cowref::is_shared(old);
+            match cow_break_step(e, shared) {
+                CowStep::AlreadyWritable => {
+                    // Already broken by another CPU: a stale read-only TLB entry.
+                    flush_local(va);
+                    return CowFault::Resolved;
+                }
+                CowStep::NotCow => return CowFault::NotCow,
+                CowStep::Copy => {}
+                CowStep::InPlace(ne) => {
+                    // Sole mapping left: re-enable W in place. Upgrading needs only
+                    // a local invalidation (other CPUs refault and see W).
+                    match install(e, ne) {
+                        Some(true) => {
+                            flush_local(va);
+                            return CowFault::Resolved;
+                        }
+                        Some(false) => continue,
+                        None => return CowFault::Resolved,
                     }
-                    Some(false) => continue,
-                    None => return CowFault::Resolved,
                 }
             }
             // A timed-out shootdown (fork downgrade) may have left another
@@ -4430,6 +4460,40 @@ mod mapping_proofs {
     /// (PML4[256..511]), so Ring 3 can never reach a kernel mapping through
     /// it, and the user half 0..255 starts empty (no kernel entry leaks in).
     /// Kernel-half entries are otherwise shared bit-for-bit.
+    /// @proves_module:paging
+    /// Production `cow_break_step` (every CoW write fault): W is granted on
+    /// the existing frame only when no other mapping references it; a shared
+    /// frame is always copied first. No step makes a CAS/alias leaf (or any
+    /// leaf without logical write permission `FLAG_COW_W`) writable, and an
+    /// in-place break keeps the frame, USER, NX and `FLAG_SHARED` bits.
+    #[kani::proof]
+    fn prove_cow_break_never_exposes_shared_frame() {
+        let (e, shared): (u64, bool) = (kani::any(), kani::any());
+        match cow_break_step(e, shared) {
+            CowStep::InPlace(ne) => {
+                assert!(!shared);
+                assert!(e & FLAG_COW_W != 0 && e & FLAG_WRITABLE == 0);
+                assert!(ne & 0x000F_FFFF_FFFF_F000 == e & 0x000F_FFFF_FFFF_F000);
+                assert!(ne & FLAG_WRITABLE != 0);
+                let keep = FLAG_PRESENT | FLAG_USER | FLAG_SHARED | FLAG_NO_EXECUTE;
+                assert!(ne & keep == e & keep);
+            }
+            CowStep::Copy => {
+                assert!(shared && e & FLAG_COW_W != 0 && e & FLAG_WRITABLE == 0);
+                let ne = cow_break_entry(e, kani::any());
+                assert!(ne & FLAG_SHARED == e & FLAG_SHARED);
+            }
+            CowStep::AlreadyWritable => assert!(e & FLAG_WRITABLE != 0),
+            CowStep::NotCow => {}
+        }
+        // A CoW-marked leaf is never an alias (CAS/shm) leaf, so no break
+        // targets a cross-tenant shared frame.
+        let m: u64 = kani::any();
+        if cow_candidate(m) {
+            assert!(!is_alias_leaf(cow_mark_entry(m)));
+        }
+    }
+
     /// @proves_module:paging
     /// MAP_SHARED (`FLAG_SHM`) leaves: live fork never CoW-marks an alias
     /// leaf (it aliases it with W kept), and the soft-bit admission keeps
