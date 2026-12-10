@@ -278,3 +278,55 @@ fn last_close_racing_rename_never_loses_a_name_or_double_charges() {
         assert_eq!(&*parent.read_file("/tmp", "dst").unwrap(), b"base");
     }
 }
+
+#[test]
+fn sweep_refunds_only_orphans_with_no_surviving_open() {
+    // Distinct sizes make every subset's refund distinguishable. Two real
+    // opens per file exercise dead/live tokens in either insertion order.
+    for live in 0u8..64 {
+        let mut v = CowVfs::new(7);
+        let mut held = Vec::new();
+        let mut keys = Vec::new();
+        let mut retained = 0;
+        for (i, path) in ["/tmp/a", "/tmp/b", "/tmp/c"].into_iter().enumerate() {
+            let n = 1 << i;
+            v.write_file("/", path, &vec![i as u8; n]).unwrap();
+            let (key, first) = v.open_handle(path).unwrap();
+            let (other, second) = v.open_handle(path).unwrap();
+            assert_eq!(key, other);
+            v.unlink("/", path).unwrap();
+            keys.push(key);
+            held.push((first, second));
+        }
+        let mut survivors = Vec::new();
+        for (i, (first, second)) in held.into_iter().enumerate() {
+            let mask = (live >> (2 * i)) & 3;
+            if mask != 0 {
+                retained += 1 << i;
+            }
+            if mask & 1 != 0 {
+                survivors.push(first);
+            }
+            if mask & 2 != 0 {
+                survivors.push(second);
+            }
+        }
+        let free = 7 - retained;
+        assert_eq!(
+            v.write_file("/tmp", "new", &vec![0; free + 1]),
+            Err(VfsError::QuotaExceeded)
+        );
+        v.write_file("/tmp", "new", &vec![0; free]).unwrap();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(
+                v.orphan_payload(key).is_some(),
+                (live >> (2 * i)) & 3 != 0,
+                "mask {live}, orphan {i}"
+            );
+        }
+        assert_eq!(v.usage().bytes, 7);
+        drop(survivors);
+        v.write_file("/tmp", "new", b"1234567").unwrap();
+        assert_eq!(v.usage().inodes, 1);
+    }
+}
