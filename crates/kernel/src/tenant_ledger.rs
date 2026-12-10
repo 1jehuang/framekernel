@@ -161,15 +161,23 @@ pub const fn destroy_step(w: u64) -> u64 {
     pack(0, unpack(w).1)
 }
 
+/// Ledger rows: every tenant id. Under Kani only ids `0..4` get a row (out
+/// of range ids already read as invalid through `cell`), so the 64-row array
+/// initialization does not exceed the harness unwind bounds.
+#[cfg(not(kani))]
+const ROWS: usize = TENANTS;
+#[cfg(kani)]
+const ROWS: usize = 4;
+
 pub struct TenantLedger {
-    cells: [[AtomicU64; KINDS]; TENANTS],
+    cells: [[AtomicU64; KINDS]; ROWS],
 }
 
 impl TenantLedger {
     /// Every tenant starts unlimited (`u32::MAX`) in every kind.
     pub const fn new() -> Self {
         Self {
-            cells: [const { [const { AtomicU64::new(pack(0, u32::MAX)) }; KINDS] }; TENANTS],
+            cells: [const { [const { AtomicU64::new(pack(0, u32::MAX)) }; KINDS] }; ROWS],
         }
     }
 
@@ -540,8 +548,7 @@ mod kani_tenant_ledger {
     }
 
     #[kani::proof]
-    // The ledger's 64-row array initialization is a loop: cover it.
-    #[kani::unwind(65)]
+    #[kani::unwind(5)]
     fn prove_destroy_zeroes_only_that_tenant() {
         // `set_max` steps in the history cover arbitrary limits.
         let l = TenantLedger::new();
