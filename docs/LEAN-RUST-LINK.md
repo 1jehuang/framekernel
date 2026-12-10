@@ -203,3 +203,21 @@ are not Lean hypotheses:
   * `switch_pml4`'s extracted may-set now includes local TLB flushes. The
     PCID path reaches `tlb::exec`, so `RustHalLink.switchRoot_only_cr3` was
     restated.
+
+### When the hosted build cannot fetch `form-lang`
+
+At `e2d38b65`, `lean-proofs` run `48436010807` stopped in `lake build`
+while Git requested credentials. The axiom audit, Rust link, vDSO and BIOS
+steps did not run. Record this as **dependency unavailable**, not a failed
+theorem or a green proof run. The separate offline regression job does not
+substitute for those steps.
+
+For a retry, use the exact `rev` in `proofs/lean/lake-manifest.json` (at
+that revision: `58115ce8d67c17b3428b8b5e21242b5830a50daf`). Do not update
+the lockfile just to make CI pass. Before granting access, review both the
+`pull_request` trigger and the `proofs/lean/.lake` cache in
+`.github/workflows/lean.yml`: keep private dependency source and credentials
+out of caches and jobs accessible to untrusted changes. An authorized runner
+with a clean checkout and an approved source for the pinned dependency can
+then run the workflow from a cold cache. Record the candidate SHA, dependency
+SHA and verdict of each named step; a local cached replay is separate evidence.
