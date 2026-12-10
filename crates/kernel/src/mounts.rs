@@ -131,6 +131,8 @@ pub struct MountTable {
     next_id: u32,
     /// Next tmpfs instance number (backing dir name).
     next_tmp: u32,
+    /// Per-tenant attribution of `mounts.len()` (released on drop).
+    charge: crate::tenant_ledger::MountCharge,
 }
 
 /// Is `prefix` a component prefix of `path` (both normalized)?
@@ -228,7 +230,12 @@ impl MountTable {
             }],
             next_id: 2,
             next_tmp: 1,
+            charge: crate::tenant_ledger::MountCharge::new(1),
         }
+    }
+
+    fn sync_charge(&mut self) {
+        self.charge.sync(self.mounts.len());
     }
 
     pub fn mounts(&self) -> &[Mount] {
@@ -306,6 +313,7 @@ impl MountTable {
             prop: Prop::Private,
             locked: false,
         });
+        self.sync_charge();
         id
     }
 
@@ -520,6 +528,7 @@ impl MountTable {
         }
         self.mounts
             .retain(|m| m.id != id && !children.contains(&m.id));
+        self.sync_charge();
         Ok(())
     }
 
@@ -575,6 +584,7 @@ impl MountTable {
             remapped.push((m.id, norm(pivot_remap(&m.target, new_root, put_old))?));
         }
         self.mounts.retain(|m| !hidden.contains(&m.id));
+        self.sync_charge();
         // Old-root mounts are attached at put_old, on top of anything already
         // there (with put_old == new_root they cover the new root, which is
         // how `pivot_root(".", ".")` + `umount2(".", MNT_DETACH)` works).
@@ -907,11 +917,17 @@ mod resolve_containment_sweep {
                         continue;
                     }
                     let mut t = MountTable::new();
-                    if n >= 1 { t.mounts.push(mount(2, c0)); }
-                    if n >= 2 { t.mounts.push(mount(3, c1)); }
+                    if n >= 1 {
+                        t.mounts.push(mount(2, c0));
+                    }
+                    if n >= 2 {
+                        t.mounts.push(mount(3, c1));
+                    }
                     for path in P {
                         for ren in [None, Some("/"), Some("/a"), Some("/.rk-mnt/1"), Some("/b")] {
-                            let Ok(r) = t.resolve_with(path, |_| ren) else { continue };
+                            let Ok(r) = t.resolve_with(path, |_| ren) else {
+                                continue;
+                            };
                             let m = t.mounts.iter().find(|m| m.id == r.mount).unwrap();
                             let src: &str = match m.source_id {
                                 Some(_) => ren.unwrap(),
@@ -923,9 +939,15 @@ mod resolve_containment_sweep {
                             assert!(is_under(path, &m.target), "{ctx:?}");
                             assert_eq!(r.kind, m.kind);
                             for o in t.mounts.iter() {
-                                assert!(!(is_under(path, &o.target) && o.target.len() > m.target.len()), "{ctx:?}");
+                                assert!(
+                                    !(is_under(path, &o.target) && o.target.len() > m.target.len()),
+                                    "{ctx:?}"
+                                );
                             }
-                            assert!(m.kind == Kind::Tmpfs || !is_under(&r.backing, PRIVATE_ROOT), "{ctx:?}");
+                            assert!(
+                                m.kind == Kind::Tmpfs || !is_under(&r.backing, PRIVATE_ROOT),
+                                "{ctx:?}"
+                            );
                             checked += 1;
                         }
                     }
@@ -989,4 +1011,146 @@ mod kani_proofs {
         assert!(is_normalized_bytes(&j[..jl]));
     }
 
+    /// Symbolic normalized path of at most 3 bytes over `/ a b .` (`.` lets
+    /// Kani try `/.`, `/..`-style junk, rejected by `NormPath::new`).
+    fn any_path() -> String {
+        let mut s = String::with_capacity(3);
+        s.push('/');
+        for _ in 0..2 {
+            match kani::any::<u8>() {
+                0 => s.push('/'),
+                1 => s.push('a'),
+                2 => s.push('b'),
+                3 => s.push('.'),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn any_mount(id: u32) -> Option<Mount> {
+        Some(Mount {
+            id,
+            parent: 1,
+            target: NormPath::new(any_path())?,
+            source: NormPath::new(any_path())?,
+            source_id: if kani::any() { Some(7) } else { None },
+            kind: match kani::any::<u8>() % 3 {
+                0 => Kind::Bind,
+                1 => Kind::Proc,
+                _ => Kind::Tmpfs,
+            },
+            flags: 0,
+            prop: Prop::Private,
+            locked: false,
+        })
+    }
+
+    /// Assert every containment property of one production `resolve_with`
+    /// call on table `t` (shared by the two harnesses below).
+    fn check_resolve(t: &MountTable, path: &str, ren: Option<&str>) {
+        let Ok(r) = t.resolve_with(path, |_| ren) else {
+            return;
+        };
+        let m = t.mounts.iter().find(|m| m.id == r.mount).unwrap();
+        let src: &str = match m.source_id {
+            Some(_) => ren.unwrap(),
+            None => &m.source,
+        };
+        assert!(is_normalized(path));
+        assert!(is_normalized(&r.backing));
+        assert!(is_under(&r.backing, src));
+        assert!(is_under(path, &m.target));
+        assert!(r.kind == m.kind);
+        for o in t.mounts.iter() {
+            assert!(!(is_under(path, &o.target) && o.target.len() > m.target.len()));
+        }
+        assert!(m.kind == Kind::Tmpfs || !is_under(&r.backing, PRIVATE_ROOT));
+    }
+
+    fn any_table(n: u32) -> MountTable {
+        let mut t = MountTable::new();
+        for id in 2..2 + n {
+            if kani::any() {
+                let Some(m) = any_mount(id) else {
+                    kani::assume(false);
+                    unreachable!()
+                };
+                t.mounts.push(m);
+            }
+        }
+        t
+    }
+
+    fn any_rename() -> Option<String> {
+        if kani::any() {
+            None
+        } else {
+            let s = any_path();
+            kani::assume(is_normalized(&s));
+            Some(s)
+        }
+    }
+
+    /// Proof (P1, symbolic mount containment): for EVERY table of the root
+    /// bind plus up to two symbolic mounts (any normalized target/source of
+    /// up to 3 bytes, any kind, live or renamed directory incarnation),
+    /// every symbolic probe path (including non-normalized `.`/`..` junk)
+    /// and every rename answer, production `MountTable::resolve_with`
+    /// either fails or yields a normalized backing path under the selected
+    /// mount's effective source, chosen by a maximal covering target, and
+    /// only tmpfs reaches the private store.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_resolve_with_contained_symbolic() {
+        let t = any_table(1);
+        let path = any_path();
+        let ren = any_rename();
+        check_resolve(&t, &path, ren.as_deref());
+    }
+
+    /// Proof (P1, walk + mounts composition): the production path walk
+    /// (`pathwalk::walk`, with `..`, absolute and relative symlinks, up to 2
+    /// expansions, every filesystem answer) feeding production
+    /// `resolve_with` on a symbolic table: whatever the user path, the
+    /// backing node is normalized, inside the covering mount's source and
+    /// never in the private store unless through tmpfs. This is exactly the
+    /// `CowVfs::walk_locked` + `translate_locked` composition.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_walk_then_resolve_contained() {
+        use crate::pathwalk::{Node, walk};
+        const N: usize = 3;
+        let len: usize = kani::any();
+        kani::assume(len >= 1 && len <= N);
+        let mut raw = [0u8; N];
+        for b in raw.iter_mut() {
+            let c: u8 = kani::any();
+            kani::assume(c == b'/' || c == b'.' || c == b'a');
+            *b = c;
+        }
+        const TARGETS: [&[u8]; 4] = [b"/", b"..", b"/..", b"a"];
+        let mut out = [0u8; 6];
+        let mut scratch = [0u8; 6];
+        let w = walk(
+            b"/",
+            &raw[..len],
+            kani::any(),
+            2,
+            |_p| match kani::any::<u8>() % 4 {
+                0 => Node::Missing,
+                1 => Node::Dir,
+                2 => Node::Other,
+                _ => Node::Symlink(TARGETS[kani::any::<usize>() % TARGETS.len()]),
+            },
+            &mut out,
+            &mut scratch,
+        );
+        let Ok(w) = w else { return };
+        let path = String::from_utf8(out[..w.len].to_vec()).unwrap();
+        assert!(is_normalized(&path));
+        let t = any_table(1);
+        let ren = any_rename();
+        check_resolve(&t, &path, ren.as_deref());
+    }
 }

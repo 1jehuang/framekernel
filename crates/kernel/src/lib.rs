@@ -77,6 +77,7 @@ pub mod snapshot_seal;
 pub mod stats;
 pub mod syscall_policy;
 pub mod tarfs;
+pub mod tenant_ledger;
 mod tenant_route;
 pub mod thread;
 pub mod timedwait;
@@ -3253,6 +3254,26 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         "[rust-kernel] P1 tenant destruction: {fds} fd slots still charged after every session ended"
     );
     assert_eq!(fds, 0, "fd-slot charge survived tenant teardown");
+    // Per-tenant attribution: after every session ended, no tenant (charge
+    // domain) still holds a frame, mount or DMA grant.
+    let mut tenant_left = 0usize;
+    // Domain DEFAULT_DOMAIN is the boot/kernel domain (self-test address
+    // spaces), not a tenant.
+    for d in (hal::mm::DEFAULT_DOMAIN + 1)..hal::mm::CHARGE_DOMAINS as u8 {
+        let frames = hal::mm::domain_stats(d).0;
+        if frames != 0 {
+            kprintln!("[rust-kernel] P1 tenant destruction: tenant {d} still holds {frames} frames");
+            tenant_left += 1;
+        }
+    }
+    for (t, [mounts, dma]) in tenant_ledger::TENANTS_LEDGER.residue() {
+        kprintln!(
+            "[rust-kernel] P1 tenant destruction: tenant {t} still holds {mounts} mounts, {dma} DMA grants"
+        );
+        tenant_left += 1;
+    }
+    kprintln!("[rust-kernel] P1 tenant destruction: {tenant_left} tenants with residue (frames/mounts/DMA)");
+    assert_eq!(tenant_left, 0, "per-tenant resource survived tenant destroy");
     let (nmis, user_nmis) = hal::trap::nmi_counts();
     kprintln!("[rust-kernel] P0.5 NMI totals: {nmis} taken, {user_nmis} in Ring 3");
     let (win, at_entry, bad, none) = hal::trap::nmi_gs_counts();
