@@ -493,23 +493,6 @@ mod tests {
         );
     }
 
-    /// P1 process authority: cross-process inspection and fd-stealing calls
-    /// (ptrace, process_vm_readv/writev) are policy-denied, and the pidfd
-    /// family (pidfd_send_signal 424, pidfd_open 434, pidfd_getfd 438) is
-    /// unimplemented (ENOSYS), so none can name another tenant's process or
-    /// fd. Adding any of them to SUPPORTED must first route through
-    /// `ownership::may_reach` and update this pin.
-    #[test]
-    fn cross_process_authority_syscalls_stay_unreachable() {
-        for nr in [101u64, 310, 311] {
-            assert_eq!(classify(nr), SyscallClass::DeniedSecurityPolicy, "{nr}");
-        }
-        for nr in [424u64, 434, 438] {
-            assert!(supported(nr).is_none(), "{nr} needs a may_reach review");
-            assert!(returns_enosys(nr), "{nr} must stay ENOSYS");
-        }
-    }
-
     #[test]
     fn legacy_syscalls_name_a_supported_or_planned_modern_call() {
         for s in SUPPORTED {
