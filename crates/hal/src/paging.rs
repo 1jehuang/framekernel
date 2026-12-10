@@ -4467,6 +4467,40 @@ mod mapping_proofs {
     /// leaf without logical write permission `FLAG_COW_W`) writable, and an
     /// in-place break keeps the frame, USER, NX and `FLAG_SHARED` bits.
     #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_cow_break_races_fork_safely() {
+        // Model of `x86_64::cow_fault` racing `share_tree` on another CPU:
+        // the break reads leaf `e0` and the share count WITHOUT the root
+        // lock, then installs with a compare-exchange UNDER it; fork, under
+        // the same lock, takes a `cowref` reference and re-marks the leaf
+        // with `cow_mark_entry` (CAS). Invariant: whatever the interleaving,
+        // a writable leaf's frame is never referenced by another mapping.
+        let mut slot: u64 = kani::any();
+        let mut count: u8 = kani::any();
+        kani::assume(count < 8);
+        kani::assume(slot & FLAG_WRITABLE == 0 || count == 0);
+        let e0 = slot;
+        let step = cow_break_step(e0, count != 0);
+        let forks: u8 = kani::any();
+        kani::assume(forks <= 2);
+        for _ in 0..forks {
+            // Fork (lock held): reference first, then CAS-mark the leaf.
+            let e = slot;
+            if cow_candidate(e) {
+                count += 1;
+                slot = cow_mark_entry(e);
+            }
+        }
+        // Break install (lock held): CAS against the value it decided on.
+        if let CowStep::InPlace(ne) = step {
+            if slot == e0 {
+                slot = ne;
+            }
+        }
+        assert!(slot & FLAG_WRITABLE == 0 || count == 0);
+    }
+
+    #[kani::proof]
     fn prove_cow_break_never_exposes_shared_frame() {
         let (e, shared): (u64, bool) = (kani::any(), kani::any());
         match cow_break_step(e, shared) {
