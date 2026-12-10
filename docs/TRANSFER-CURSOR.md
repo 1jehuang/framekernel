@@ -58,3 +58,13 @@ explicit output ranges. The `--shared-input` fixture wrote 65,536 bytes on
 both kernels. On `42694c8d`, 34 of the 8,192 distinct records were missing;
 on two boots of `c5be5762` every record appeared once and both source aliases
 ended at 65,536. File size alone did not detect the lost source advancement.
+
+## Both positions implicit
+
+`2bd17e2f` acquires the distinct open-description locks in identity order
+and acquires a duplicated description only once. On a two-vCPU guest,
+`--both-implicit` copied 8,192 distinct records without loss or tearing;
+all four observed positions ended at 65,536. Both one-implicit modes and
+the single-call cursor fixture passed on the same EFI. This run used
+distinct source and destination files in one direction; it does not test
+opposite-direction acquisition or establish `sendfile` behavior.
