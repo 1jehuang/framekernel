@@ -50,8 +50,12 @@ def locate(efi, pdb):
     calls = [k for k, (_, t) in enumerate(tim) if t.split()[0] == 'call']
     (ir,) = [k for k, (_, t) in enumerate(tim) if t.split() == ['iretq']][:1]
     timer = (tim[0][0], tim[calls[0]+1][0], tim[calls[1]+1][0], tim[ir][0] + 2)
-    global TIMER
+    global TIMER, PF
     TIMER = timer
+    pf = entry['load_functions'](efi, pdb)['isr_page_fault']
+    pc = [k for k, (_, t) in enumerate(pf) if t.split()[0] == 'call']
+    (pr,) = [k for k, (_, t) in enumerate(pf) if t.split() == ['iretq']][:1]
+    PF = (pf[0][0], pf[pc[0]+1][0], pf[pr][0] + 2)
     return fileoff - va, start, mid, end, istart, iend
 
 
@@ -65,7 +69,10 @@ def certify(efi, pdb, tmp):
     alts15 = '|'.join(['⟨rfl, -⟩'] * 15)
     t0, t1, t2, t3 = TIMER
     tent, tmid, texit = (list(data[base+a:base+b]) for a, b in ((t0, t1), (t1, t2), (t2, t3)))
-    N = ("BitVec.add_assoc, sub_sub', sub_add_le, sub_add_ge, add_sub_le, add_sub_ge, "
+    p0, p1, p2 = PF
+    pent, pexit = list(data[base+p0:base+p1]), list(data[base+p1:base+p2])
+    alts16 = '|'.join(['⟨rfl, -⟩'] * 16)
+    N = ("sub_eq_self, BitVec.add_assoc, sub_sub', sub_add_le, sub_add_ge, add_sub_le, add_sub_ge, "
          "sub_eq_sub, sub_eq_add, add_eq_sub")
     fields = [regs.index(f) for f in entry['FRAME']]
     simp = 'simp [runP, runP.jumpTo, exec, St.read, readLog, Regs.get, Regs.set, Regs.ofFn, rsp, setRsp, h, frameLog, ' \
@@ -77,17 +84,17 @@ set_option linter.unusedSimpArgs false
 set_option maxRecDepth 8192 in
 theorem linked_entry : entryContract {pre} {fields} := by
   refine ⟨_, rfl, ?_⟩
-  intro g ugs kgs cr3 zf df ifl ac glob mem
+  intro g ugs kgs cr3 zf df ifl ac glob fx fxc mem
   by_cases h : mem (kgs + 48) = 0 <;> {simp}
 set_option maxRecDepth 8192 in
 theorem linked_exit : exitContract {post} {fields} := by
   refine ⟨_, rfl, ?_⟩
-  intro g kgs ugs cr3 zf df ifl ac glob mem
+  intro g kgs ugs cr3 zf df ifl ac glob fx fxc mem
   by_cases h : mem (kgs + 56) = 0 <;> {simp}
 set_option maxRecDepth 16384 in
 theorem linked_iret : iretContract {iret} {fields} := by
   refine ⟨_, rfl, ?_⟩
-  intro g gs kgs cr3 zf df ifl ac glob mem img e h1 h2 h3
+  intro g gs kgs cr3 zf df ifl ac glob fx fxc mem img e h1 h2 h3
   simp only [img, e] at *
   simp only [runP, runP.jumpTo, exec, disp32, Regs.get, Regs.set, Nat.reduceAdd, Nat.reduceMul, Nat.reduceDiv,
     Nat.reduceMod, Nat.reduceSub, Nat.reducePow, BitVec.toNat_ofNat, Bool.false_eq_true, ite_false]
@@ -102,7 +109,7 @@ theorem linked_iret : iretContract {iret} {fields} := by
 set_option maxRecDepth 16384 in
 theorem timer_entry : trapEntryContract {tent} {fields} := by
   refine ⟨_, rfl, ?_⟩
-  intro g gs kgs cr3 zf df ifl ac glob mem T kcr3 hcs h1 h2
+  intro g gs kgs cr3 zf df ifl ac glob fx fxc mem T kcr3 hcs h1 h2
   simp only [T, kcr3] at *
   simp only [Nat.reduceAdd, Nat.reduceDiv, Nat.reduceMod, Nat.reduceSub, Nat.reduceMul, disp32]
   have hcs' : ¬ (mem (g.r4 + 8#64) &&& 3#64 = 0#64) := hcs
@@ -117,13 +124,36 @@ theorem timer_mid : trapMidContract {tmid} := by
 set_option maxRecDepth 16384 in
 theorem timer_exit : trapExitContract {texit} {fields} := by
   refine ⟨_, rfl, ?_⟩
-  intro g gs kgs cr3 zf df ifl ac glob mem f T h1
+  intro g gs kgs cr3 zf df ifl ac glob fx fxc mem f T h1
   simp only [f, T] at *
   simp only [Nat.reduceAdd, Nat.reduceDiv, Nat.reduceMod, Nat.reduceSub, Nat.reduceMul, disp32]
   simp [runP, runP.jumpTo, exec, St.read, readLog, Regs.get, Regs.set, rsp, setRsp, {N}]
   split
   · simp_all [readLog, {N}]
   · split <;> simp_all [readLog, {N}]
+set_option maxRecDepth 16384 in
+theorem pf_entry : userTrapEntryContract {pent} {fields} 14 := by
+  refine ⟨_, rfl, ?_⟩
+  intro g gs kgs cr3 zf df ifl ac glob fx fxc mem T kcr3 f hcs h1 h2
+  simp only [T, kcr3, f] at *
+  simp only [Nat.reduceAdd, Nat.reduceDiv, Nat.reduceMod, Nat.reduceSub, Nat.reduceMul, disp32]
+  have hcs' : ¬ (mem (g.r4 + 16#64) &&& 3#64 = 0#64) := hcs
+  simp [runP, runP.jumpTo, exec, St.read, readLog, Regs.get, Regs.set, rsp, setRsp, hcs', {N}]
+  all_goals (split <;> split <;> simp_all [readLog, {N}])
+  all_goals refine ⟨⟨_, rfl⟩, ?_⟩
+  all_goals intro a b hab
+  all_goals rcases hab with {alts16}
+  all_goals bv_omega
+set_option maxRecDepth 16384 in
+theorem pf_exit : userTrapExitContract {pexit} {fields} := by
+  refine ⟨_, rfl, ?_⟩
+  intro g gs kgs cr3 zf df ifl ac glob fx L fxc mem f T h1
+  simp only [f, T] at *
+  simp only [Nat.reduceAdd, Nat.reduceDiv, Nat.reduceMod, Nat.reduceSub, Nat.reduceMul, disp32]
+  simp [runP, runP.jumpTo, exec, St.read, readLog, Regs.get, Regs.set, rsp, setRsp, {N}]
+  all_goals (split <;> (try split) <;> (try split) <;> simp_all [readLog, {N}])
+#print axioms pf_entry
+#print axioms pf_exit
 #print axioms linked_entry
 #print axioms linked_exit
 #print axioms linked_iret
@@ -134,7 +164,7 @@ theorem timer_exit : trapExitContract {texit} {fields} := by
     p = subprocess.run(['lean', '-DwarningAsError=true', witness], cwd=lean,
                        env=dict(os.environ, PATH=f"{Path.home()}/.elan/bin:{os.environ['PATH']}"),
                        capture_output=True, text=True)
-    ok = p.returncode == 0 and all(re.search(f"'{n}' {AXIOMS}", p.stdout) for n in ('linked_entry', 'linked_exit', 'linked_iret', 'timer_entry', 'timer_mid', 'timer_exit'))
+    ok = p.returncode == 0 and all(re.search(f"'{n}' {AXIOMS}", p.stdout) for n in ('linked_entry', 'linked_exit', 'linked_iret', 'timer_entry', 'timer_mid', 'timer_exit', 'pf_entry', 'pf_exit'))
     return ok, p, base, start, mid, end, istart, iend
 
 
@@ -176,11 +206,15 @@ if __name__ == '__main__':
             'timer: kernel CR3 from user slot': [(base + TIMER[0] + 12, 0x30, 0x38)],
             'timer: pop r14 for r15': [(base + TIMER[2] + 4, 0x5f, 0x5e)],
             'timer: user CR3 from kernel slot': [(base + TIMER[3] - 12, 0x38, 0x30)],
+            '#PF: kernel CR3 from user slot': [(base + PF[0] + 12, 0x38, 0x40)],
+            '#PF: vector 13': [(data.index(bytes([0xbe, 0x0e, 0, 0, 0]), base + PF[0]) + 1, 0x0e, 0x0d)],
+            '#PF: exit FXSAVE instead of FXRSTOR': [(data.index(bytes([0x48, 0x0f, 0xae, 0x0c, 0x24]), base + PF[1]) + 3, 0x0c, 0x04)],
         }
         for name, edits in controls.items():
             bad, *_ = certify(mutate(efi, tmp, edits), pdb, tmp)
             if bad:
                 sys.exit(f'mutant not rejected: {name}')
         print(f'PASS syscall_entry [{start:#x},{mid:#x}) entry, [{mid:#x},{end:#x}) sysret exit, '
-              f'iret_resume [{istart:#x},{iend:#x}), isr_lapic_timer [{TIMER[0]:#x},{TIMER[3]:#x}); '
+              f'iret_resume [{istart:#x},{iend:#x}), isr_lapic_timer [{TIMER[0]:#x},{TIMER[3]:#x}), '
+              f'isr_page_fault user path [{PF[0]:#x},{PF[2]:#x}); '
               f'{len(controls)} byte mutants rejected')

@@ -60,6 +60,9 @@ structure St where
   ifl : Bool          -- RFLAGS.IF
   ac : Bool           -- RFLAGS.AC (SMAP override)
   glob : Nat → Bool   -- `cmp byte ptr [rip + d], 0` is zero (unknown kernel flags)
+  fx : BitVec 64      -- abstract x87/SSE register state
+  fxlog : List (BitVec 64 × BitVec 64)  -- FXSAVE areas written (address, state), newest first
+  fxc : Nat → BitVec 64  -- FX image at `[rip + d]` (constant kernel reset image)
   mem : BitVec 64 → BitVec 64
   wr : List (BitVec 64 × BitVec 64)
 
@@ -84,6 +87,7 @@ inductive I where
   | repMovsq | iret
   | testMem (d imm : Nat) | loadSp (dst d : Nat) | readCr3 (r : Nat) | testEaxImm (imm : Nat)
   | jnz (rel : Nat) | jmp (rel : Nat) | cmpRip0 (d : Nat) | clac
+  | xchgRaxSp | subRsp (imm : Nat) | fxsaveSp | fxrstorSp | fxrstorRip (d : Nat) | testEax
   deriving DecidableEq, Repr
 
 def disp32 (a b c d : Nat) : Nat := a + 256 * b + 65536 * c + 16777216 * d
@@ -110,7 +114,15 @@ def decode1 : List Nat → Option (I × Nat)
   | 0x48 :: 0xCF :: _ => some (.iret, 2)
   | 0xF3 :: 0x48 :: 0xA5 :: _ => some (.repMovsq, 3)
   | 0xB9 :: a :: b :: c :: d :: _ => some (.movImm32 1 (disp32 a b c d), 5)
+  | 0xBE :: a :: b :: c :: d :: _ => some (.movImm32 6 (disp32 a b c d), 5)
   | 0xFA :: _ => some (.cli, 1)
+  | 0x48 :: 0x87 :: 0x04 :: 0x24 :: _ => some (.xchgRaxSp, 4)
+  | 0x48 :: 0x81 :: 0xEC :: a :: b :: c :: d :: _ => if d < 128 then some (.subRsp (disp32 a b c d), 7) else none
+  | 0x48 :: 0x0F :: 0xAE :: 0x04 :: 0x24 :: _ => some (.fxsaveSp, 5)
+  | 0x48 :: 0x0F :: 0xAE :: 0x0C :: 0x24 :: _ => some (.fxrstorSp, 5)
+  | 0x48 :: 0x0F :: 0xAE :: 0x0D :: a :: b :: c :: d :: _ => some (.fxrstorRip (disp32 a b c d), 8)
+  | 0x85 :: 0xC0 :: _ => some (.testEax, 2)
+  | 0x75 :: r :: _ => if r < 128 then some (.jnz r, 2) else none
   | 0xF6 :: 0x44 :: 0x24 :: d :: imm :: _ =>
       if d % 8 = 0 ∧ d < 128 then some (.testMem d imm, 5) else none
   | 0x48 :: 0xF7 :: 0x44 :: 0x24 :: d :: a :: b :: c :: e :: _ =>
@@ -119,6 +131,7 @@ def decode1 : List Nat → Option (I × Nat)
       if m / 64 = 3 ∧ m / 8 % 8 = 3 then some (.readCr3 (m % 8), 3) else none
   | 0xA9 :: a :: b :: c :: d :: _ => some (.testEaxImm (disp32 a b c d), 5)
   | 0x0F :: 0x85 :: a :: b :: c :: d :: _ => if d < 128 then some (.jnz (disp32 a b c d), 6) else none
+  | 0x0F :: 0x84 :: a :: b :: c :: d :: _ => if d < 128 then some (.jz (disp32 a b c d), 6) else none
   | 0xEB :: r :: _ => if r < 128 then some (.jmp r, 2) else none
   | 0x80 :: 0x3D :: a :: b :: c :: d :: 0 :: _ => some (.cmpRip0 (disp32 a b c d), 7)
   | 0x0F :: 0x01 :: 0xCA :: _ => some (.clac, 3)
@@ -186,11 +199,11 @@ def bulk (n : Nat) (s : St) : St :=
                      (s.regs.get 7 + BitVec.ofNat 64 (8 * n))).set 1 0 }
 
 theorem movsq_bulk : ∀ (n : Nat) (s : St), Disj (s.regs.get 6) (s.regs.get 7) n → movsq n s = bulk n s
-  | 0, ⟨⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩, _, _, _, _, _, _, _, _, _, _⟩, _ => by
+  | 0, ⟨⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩, _, _, _, _, _, _, _, _, _, _, _, _, _⟩, _ => by
     simp [movsq, bulk, bulkLog, Regs.get, Regs.set]
   | n + 1, s, hd => by
     obtain ⟨⟨r0, r1, r2, r3, r4, r5, S, D, r8, r9, r10, r11, r12, r13, r14, r15⟩,
-      gs, kgs, cr3, zf, df, ifl, ac, glob, mem, wr⟩ := s
+      gs, kgs, cr3, zf, df, ifl, ac, glob, fx, fxl, fxc, mem, wr⟩ := s
     simp only [Regs.get] at hd
     obtain ⟨hs, hdn, hor⟩ := hd
     have hS8 : (S + 8).toNat = S.toNat + 8 := by simp [BitVec.toNat_add]; omega
@@ -241,6 +254,12 @@ def exec (s : St) : I → St ⊕ Stop
   | .jmp _ => .inl s
   | .cmpRip0 d => .inl { s with zf := s.glob d }
   | .clac => .inl { s with ac := false }
+  | .xchgRaxSp => .inl { s with regs := s.regs.set 0 (s.read (rsp s)), wr := (rsp s, s.regs.get 0) :: s.wr }
+  | .subRsp imm => .inl (setRsp s (rsp s - BitVec.ofNat 64 imm))
+  | .fxsaveSp => .inl { s with fxlog := (rsp s, s.fx) :: s.fxlog }
+  | .fxrstorSp => .inl { s with fx := readLog s.fxlog (fun _ => 0) (rsp s) }
+  | .fxrstorRip d => .inl { s with fx := s.fxc d }
+  | .testEax => .inl { s with zf := decide (s.regs.get 0 &&& 0xFFFFFFFF#64 = 0) }
   | .lea d b disp => .inl { s with regs := s.regs.set d (s.regs.get b + BitVec.ofNat 64 disp) }
   | .load d b disp => .inl { s with regs := s.regs.set d (s.read (s.regs.get b + BitVec.ofNat 64 disp)) }
   | .movImm32 d imm => .inl { s with regs := s.regs.set d (BitVec.ofNat 64 imm) }
@@ -285,6 +304,7 @@ theorem add_sub_ge (k a b : BitVec 64) (_h : a ≤ b) : k + a - b = k - (b - a) 
 theorem sub_eq_sub (k a b : BitVec 64) : (k - a = k - b) ↔ a = b := by constructor <;> intro h <;> bv_omega
 theorem sub_eq_add (k a b : BitVec 64) : (k - a = k + b) ↔ a + b = 0 := by constructor <;> intro h <;> bv_omega
 theorem add_eq_sub (k a b : BitVec 64) : (k + a = k - b) ↔ a + b = 0 := by constructor <;> intro h <;> bv_omega
+theorem sub_eq_self (k a : BitVec 64) : (k - a = k) ↔ a = 0 := by constructor <;> intro h <;> bv_omega
 
 /-- Index of register `r` in the frame field list. -/
 def slotOf : List Nat → Nat → Option Nat
@@ -305,13 +325,13 @@ CR3 = `gs:[48]` unless 0, RBP = RDI = f, RSP = f rounded down to 16, DF = 0.
 All other registers keep their user values. -/
 def entryContract (code fields : List Nat) : Prop :=
   ∃ prog, decodeAll 200 code 0 = some prog ∧
-  ∀ (g : Regs) (ugs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (mem : BitVec 64 → BitVec 64),
+  ∀ (g : Regs) (ugs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (fx : BitVec 64) (fxc : Nat → BitVec 64) (mem : BitVec 64 → BitVec 64),
     let f := mem kgs - 120
     let kcr3 := mem (kgs + 48)
-    runP 200 prog ⟨g, ugs, kgs, cr3, zf, df, ifl, ac, glob, mem, []⟩ =
+    runP 200 prog ⟨g, ugs, kgs, cr3, zf, df, ifl, ac, glob, fx, [], fxc, mem, []⟩ =
       some (.call,
         ⟨((g.set 4 (f &&& 0xFFFFFFFFFFFFFFF0#64)).set 5 f).set 7 f,
-         kgs, ugs, (if kcr3 = 0 then cr3 else kcr3), decide (kcr3 = 0), false, ifl, ac, glob, mem,
+         kgs, ugs, (if kcr3 = 0 then cr3 else kcr3), decide (kcr3 = 0), false, ifl, ac, glob, fx, [], fxc, mem,
          frameLog f fields g ++ [(kgs + 8, g.r4)]⟩)
 
 /-- Return-path contract over the linked bytes `code` (after the call ..
@@ -322,17 +342,17 @@ but RSP from its named slot, RSP = `gs:[8]`, CR3 = `gs:[56]` unless 0, the
 GS pair swapped back, DF untouched, and no memory write. -/
 def exitContract (code fields : List Nat) : Prop :=
   ∃ prog, decodeAll 200 code 0 = some prog ∧
-  ∀ (g : Regs) (kgs ugs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (mem : BitVec 64 → BitVec 64),
+  ∀ (g : Regs) (kgs ugs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (fx : BitVec 64) (fxc : Nat → BitVec 64) (mem : BitVec 64 → BitVec 64),
     let f := g.r5
     let ucr3 := mem (kgs + 56)
-    runP 200 prog ⟨g, kgs, ugs, cr3, zf, df, ifl, ac, glob, mem, []⟩ =
+    runP 200 prog ⟨g, kgs, ugs, cr3, zf, df, ifl, ac, glob, fx, [], fxc, mem, []⟩ =
       some (.sysret,
         ⟨Regs.ofFn (fun r =>
             if r = 0 then g.r0 else if r = 4 then mem (kgs + 8)
             else match slotOf fields r with
               | some k => mem (f + BitVec.ofNat 64 (8 * k))
               | none => g.get r),
-         ugs, kgs, (if ucr3 = 0 then cr3 else ucr3), decide (ucr3 = 0), df, ifl, ac, glob, mem, []⟩)
+         ugs, kgs, (if ucr3 = 0 then cr3 else ucr3), decide (ucr3 = 0), df, ifl, ac, glob, fx, [], fxc, mem, []⟩)
 
 /-- `iret_resume(img, e)` contract over its linked bytes. RDI = `img` (a
 `PreemptFrame`: 15 GPR words in `fields` order, then the 5-word iret frame),
@@ -343,12 +363,12 @@ untouched, CR3 = `e.ucr3` (`[e+56]`) unless 0, every GPR but RSP equal to its
 `img`'s, and every memory write inside `e.exit`. -/
 def iretContract (code fields : List Nat) : Prop :=
   ∃ prog, decodeAll 200 code 0 = some prog ∧
-  ∀ (g : Regs) (gs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (mem : BitVec 64 → BitVec 64),
+  ∀ (g : Regs) (gs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (fx : BitVec 64) (fxc : Nat → BitVec 64) (mem : BitVec 64 → BitVec 64),
     let img := g.r7
     let e := g.r6
     img.toNat + 160 < 2 ^ 64 → e.toNat + 224 < 2 ^ 64 →
     (img.toNat + 160 ≤ e.toNat + 64 ∨ e.toNat + 224 ≤ img.toNat) →
-    ∃ s, runP 200 prog ⟨g, gs, kgs, cr3, zf, df, ifl, ac, glob, mem, []⟩ = some (.iret, s) ∧
+    ∃ s, runP 200 prog ⟨g, gs, kgs, cr3, zf, df, ifl, ac, glob, fx, [], fxc, mem, []⟩ = some (.iret, s) ∧
       s.ifl = false ∧ s.gs = gs ∧ s.kgs = kgs ∧
       s.cr3 = (if mem (e + 56) = 0 then cr3 else mem (e + 56)) ∧
       rsp s = e + 184 ∧
@@ -365,12 +385,12 @@ If the saved CS has RPL ≠ 0: CR3 := `[T+40]` unless 0, every GPR saved in its
 kept, GS/IF untouched, every other GPR unchanged, and all writes below `T`. -/
 def trapEntryContract (code fields : List Nat) : Prop :=
   ∃ prog, decodeAll 200 code 0 = some prog ∧
-  ∀ (g : Regs) (gs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool)
+  ∀ (g : Regs) (gs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (fx : BitVec 64) (fxc : Nat → BitVec 64)
     (mem : BitVec 64 → BitVec 64),
     let T := g.r4
     let kcr3 := mem (T + 40)
     mem (T + 8) &&& 3 ≠ 0 → 128 ≤ T.toNat → T.toNat + 64 < 2 ^ 64 →
-    ∃ s, runP 200 prog ⟨g, gs, kgs, cr3, zf, df, ifl, ac, glob, mem, []⟩ = some (.call, s) ∧
+    ∃ s, runP 200 prog ⟨g, gs, kgs, cr3, zf, df, ifl, ac, glob, fx, [], fxc, mem, []⟩ = some (.call, s) ∧
       s.cr3 = (if kcr3 = 0 then cr3 else kcr3) ∧ s.df = false ∧ (s.ac = ac ∨ s.ac = false) ∧
       s.gs = gs ∧ s.kgs = kgs ∧ s.ifl = ifl ∧ s.mem = mem ∧
       rsp s = (T - 120) &&& 0xFFFFFFFFFFFFFFF0#64 ∧ s.regs.get 5 = T - 120 ∧
@@ -390,12 +410,60 @@ nonzero, flags/GS untouched, ending in `iretq`; the only write is the
 scratch push at `f + 112` (the dead RAX slot). -/
 def trapExitContract (code fields : List Nat) : Prop :=
   ∃ prog, decodeAll 200 code 0 = some prog ∧
-  ∀ (g : Regs) (gs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool)
+  ∀ (g : Regs) (gs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (fx : BitVec 64) (fxc : Nat → BitVec 64)
     (mem : BitVec 64 → BitVec 64),
     let f := g.r5
     let T := f + 120
     f.toNat + 184 < 2 ^ 64 →
-    ∃ s, runP 200 prog ⟨g, gs, kgs, cr3, zf, df, ifl, ac, glob, mem, []⟩ = some (.iret, s) ∧
+    ∃ s, runP 200 prog ⟨g, gs, kgs, cr3, zf, df, ifl, ac, glob, fx, [], fxc, mem, []⟩ = some (.iret, s) ∧
+      s.cr3 = (if mem (T + 8) &&& 3 ≠ 0 ∧ mem (T + 48) ≠ 0 then mem (T + 48) else cr3) ∧
+      s.df = df ∧ s.ac = ac ∧ s.gs = gs ∧ s.kgs = kgs ∧ s.ifl = ifl ∧ rsp s = T ∧
+      (∀ k ∈ fields.zipIdx, s.regs.get k.1 = mem (f + BitVec.ofNat 64 (8 * k.2))) ∧
+      (∀ k ∈ [0, 1, 2, 3, 4], s.read (T + BitVec.ofNat 64 (8 * k)) = mem (T + BitVec.ofNat 64 (8 * k))) ∧
+      (∀ w ∈ s.wr, w.1 = f + 112)
+
+/-- `user_trap_asm!(err)` entry (exception with error code, e.g. #PF) from
+Ring 3, up to the `call user_trap`. RSP = `T` points at the error code; the
+hardware frame is at `T + 8` (CS at `T + 16`), KPTI slots at `T + 48/56`.
+CR3 := `[T+48]` unless 0; the user RAX replaces the error code and all 15 GPRs
+form the frame at `f = T - 112`; RDI = RBP = f, RDX = RAX = error code,
+RSI = vector, RCX = RSP = 16-aligned f minus 512 (the FXSAVE area), where the
+user FX state is saved; FX = the kernel reset image; DF = 0; GS/IF untouched;
+writes only inside the frame. -/
+def userTrapEntryContract (code fields : List Nat) (vec : Nat) : Prop :=
+  ∃ prog, decodeAll 300 code 0 = some prog ∧
+  ∀ (g : Regs) (gs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (fx : BitVec 64)
+    (fxc : Nat → BitVec 64) (mem : BitVec 64 → BitVec 64),
+    let T := g.r4
+    let kcr3 := mem (T + 48)
+    let f := T - 112
+    mem (T + 16) &&& 3 ≠ 0 → 1024 ≤ T.toNat → T.toNat + 64 < 2 ^ 64 →
+    ∃ s, runP 300 prog ⟨g, gs, kgs, cr3, zf, df, ifl, ac, glob, fx, [], fxc, mem, []⟩ = some (.call, s) ∧
+      s.cr3 = (if kcr3 = 0 then cr3 else kcr3) ∧ s.df = false ∧ (s.ac = ac ∨ s.ac = false) ∧
+      s.gs = gs ∧ s.kgs = kgs ∧ s.ifl = ifl ∧ s.mem = mem ∧
+      s.regs.get 5 = f ∧ s.regs.get 7 = f ∧ s.regs.get 0 = mem T ∧ s.regs.get 2 = mem T ∧
+      s.regs.get 6 = BitVec.ofNat 64 vec ∧
+      rsp s = (f &&& 0xFFFFFFFFFFFFFFF0#64) - 512 ∧ s.regs.get 1 = rsp s ∧
+      (∃ d, s.fx = fxc d) ∧ s.fxlog = [(rsp s, fx)] ∧
+      (∀ r ∈ [3, 8, 9, 10, 11, 12, 13, 14, 15], s.regs.get r = g.get r) ∧
+      (∀ k ∈ fields.zipIdx, s.read (f + BitVec.ofNat 64 (8 * k.2)) = g.get k.1) ∧
+      (∀ w ∈ s.wr, (w.1 - f).toNat < 120)
+
+/-- `user_trap_asm!` exit after `call user_trap` (RBP = frame `f`, RSP = the
+FXSAVE area, FXSAVE log `L` as the callee left it): if the call returned 0 in
+EAX the FX state is reloaded from the area, otherwise (a new image installed by
+Rust) kept; every GPR is reloaded from its slot, RSP = `f + 120` at the
+hardware frame, CR3 := `[f+168]` iff that frame's CS is Ring 3 and the slot is
+nonzero; only the dead RAX slot is written; ends in `iretq`. -/
+def userTrapExitContract (code fields : List Nat) : Prop :=
+  ∃ prog, decodeAll 300 code 0 = some prog ∧
+  ∀ (g : Regs) (gs kgs cr3 : BitVec 64) (zf df ifl ac : Bool) (glob : Nat → Bool) (fx : BitVec 64)
+    (L : List (BitVec 64 × BitVec 64)) (fxc : Nat → BitVec 64) (mem : BitVec 64 → BitVec 64),
+    let f := g.r5
+    let T := f + 120
+    f.toNat + 184 < 2 ^ 64 →
+    ∃ s, runP 300 prog ⟨g, gs, kgs, cr3, zf, df, ifl, ac, glob, fx, L, fxc, mem, []⟩ = some (.iret, s) ∧
+      s.fx = (if g.r0 &&& 0xFFFFFFFF#64 = 0 then readLog L (fun _ => 0) g.r4 else fx) ∧
       s.cr3 = (if mem (T + 8) &&& 3 ≠ 0 ∧ mem (T + 48) ≠ 0 then mem (T + 48) else cr3) ∧
       s.df = df ∧ s.ac = ac ∧ s.gs = gs ∧ s.kgs = kgs ∧ s.ifl = ifl ∧ rsp s = T ∧
       (∀ k ∈ fields.zipIdx, s.regs.get k.1 = mem (f + BitVec.ofNat 64 (8 * k.2))) ∧
