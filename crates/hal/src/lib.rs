@@ -39,8 +39,6 @@ pub mod cost_profile;
 pub mod cowref;
 pub mod cowref_step;
 pub mod debugreg;
-pub mod dev_retire;
-pub mod dma_isolation;
 pub mod dma_ledger;
 pub mod dmaguard;
 pub mod dmaguard_step;
