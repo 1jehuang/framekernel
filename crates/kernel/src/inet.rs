@@ -425,24 +425,24 @@ impl Stack {
     /// Returns the destination and whether it is external.
     fn route(&self, kind: Kind, ep: IpEndpoint) -> Result<(IpEndpoint, bool), i64> {
         let IpAddress::Ipv4(ip) = ep.addr;
-        use crate::tenant_route::{Route, classify};
+        use crate::tenant_route::{Route, admit, classify};
         let host = self
             .ext
             .as_ref()
             .map(|e| u32::from_be_bytes(e.addr.octets()));
-        match classify(
+        let route = classify(
             u32::from_be_bytes(ip.octets()),
             host,
             self.ext.as_ref().and_then(|e| e.broadcast),
-        ) {
-            Route::Local => Ok((
+        );
+        // Only an External route consults the grant set (Verus: `admit`).
+        let granted = route == Route::External && self.policy.permits(kind, ep);
+        match admit(route, granted)? {
+            true => Ok((ep, true)),
+            false => Ok((
                 IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
                 false,
             )),
-            Route::External if !self.policy.permits(kind, ep) => Err(EACCES),
-            Route::External => Ok((ep, true)),
-            Route::Denied => Err(EACCES),
-            Route::Unreachable => Err(ENETUNREACH),
         }
     }
 
@@ -1632,5 +1632,38 @@ mod tests {
             ),
             Err(ENETUNREACH)
         );
+    }
+}
+
+/// Malformed-input proofs for the user `sockaddr_in` decoder.
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proof: for every byte string of every length up to 20 (callers pass
+    /// at most 16), [`parse_sockaddr`] never panics, returns `Ok` exactly for
+    /// AF_INET with at least 16 bytes, rejects the rest with `EINVAL` (short)
+    /// or `EAFNOSUPPORT` (other family), and round-trips [`encode_sockaddr`].
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn prove_parse_sockaddr_total_and_exact() {
+        let buf: [u8; 20] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 20);
+        let raw = &buf[..len];
+        let fam_ok = len >= 2 && u16::from_le_bytes([buf[0], buf[1]]) == AF_INET;
+        match parse_sockaddr(raw) {
+            Ok(ep) => {
+                assert!(fam_ok && len >= 16);
+                assert_eq!(ep.port, u16::from_be_bytes([buf[2], buf[3]]));
+                assert_eq!(parse_sockaddr(&encode_sockaddr(ep)), Ok(ep));
+            }
+            Err(e) if e == EINVAL => assert!(len < 2 || (fam_ok && len < 16)),
+            Err(e) => {
+                assert_eq!(e, EAFNOSUPPORT);
+                assert!(len >= 2 && !fam_ok);
+            }
+        }
     }
 }

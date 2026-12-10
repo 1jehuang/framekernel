@@ -671,6 +671,38 @@ mod kani_proofs {
         }
         assert_ne!(abstract_key(ns1, na), inode_key(id));
     }
+
+    /// Proof: [`super::parse_name`] never panics on any `sockaddr_un` of up
+    /// to 8 bytes, accepts only AF_UNIX, and its copies stay within the
+    /// user's `sun_path` (bounded allocation). Path names contain no NUL
+    /// and are a prefix of `sun_path`; abstract names are all of it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_parse_sockaddr_un_total_and_bounded() {
+        use super::{AF_UNIX, SunName, parse_name};
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let raw = &buf[..len];
+        match parse_name(raw) {
+            Err(e) => assert_eq!(e, -super::EINVAL),
+            Ok(r) => {
+                assert!(len >= 2 && u16::from_le_bytes([buf[0], buf[1]]) == AF_UNIX);
+                let path = &raw[2..];
+                match r {
+                    None => assert!(path.is_empty()),
+                    Some((SunName::Abstract(n), b)) => {
+                        assert!(n == path && b == path && path[0] == 0)
+                    }
+                    Some((SunName::Path(p), b)) => {
+                        assert!(!b.is_empty() && b.len() <= path.len());
+                        assert!(p.as_bytes() == &b[..] && path.starts_with(&b));
+                        assert!(!b.contains(&0));
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ProcessContext {
