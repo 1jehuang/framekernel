@@ -797,6 +797,10 @@ impl CowVfs {
             links: self.links.clone(),
         }
     }
+    /// Still in the initial user namespace (never `unshare(CLONE_NEWUSER)`)?
+    pub fn in_initial_userns(&self) -> bool {
+        self.userns.is_none()
+    }
     /// `unshare(CLONE_NEWUSER)`: a fresh, unmapped user namespace.
     pub fn unshare_user(&mut self) {
         self.userns = Some(Arc::new(SpinLock::new(crate::userns::UserNs::new())));

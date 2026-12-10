@@ -97,6 +97,15 @@ static int tenant_b(pid_t a, volatile int *shared, int pipe_r, int pipe_w) {
         if (++seen > 4) break;
     }
     EXPECT(aliases <= 1, "at most one self alias (B's session id)");
+    /* drop_caches sweeps the cross-tenant shared cache: host only. */
+    {
+        int dc = open("/proc/sys/vm/drop_caches", O_WRONLY);
+        errno = 0;
+        long w = dc < 0 ? -1 : write(dc, "3", 1);
+        EXPECT(w < 0 && (errno == EPERM || errno == EACCES || dc < 0),
+               "B cannot write drop_caches (EPERM)");
+        if (dc >= 0) close(dc);
+    }
     pid_t other = me == 2 ? 3 : 2;
     DENIED(kill(other, SIGKILL), ESRCH, "kill(other, SIGKILL)");
     DENIED(kill(-other, SIGKILL), ESRCH, "kill(-pgrp other, SIGKILL)");
