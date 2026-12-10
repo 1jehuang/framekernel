@@ -43,6 +43,7 @@ GATES=(
   "verify-secret-flow|light|python3 scripts/verify-secret-flow.py|tenancy"
   "verify-pid-reach|light|python3 scripts/verify-pid-reach.py|tenancy"
   "verify-ring3-gate|light|python3 scripts/verify-ring3-gate.py|ring3"
+  "verify-ap-trampoline|light|python3 scripts/verify-ap-trampoline.py --mutants|asm-unsafe"
   "verify-clone-resync|light|python3 scripts/verify-clone-resync.py --selftest|snapshot"
   "verify-hal-shells|light|python3 scripts/verify-hal-shells.py|asm-unsafe"
   "check-no-double-zero|light|python3 scripts/check-no-double-zero.py|frame-alloc"
