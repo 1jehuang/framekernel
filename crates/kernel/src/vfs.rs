@@ -4614,8 +4614,10 @@ pub(crate) use rooted::DirectoryMutation;
 pub use rooted::DirectoryPin;
 
 /// K-b3 cost contract of the production `VfsState::rollback_counted`,
-/// lifted from the host test to Kani.
-#[cfg(kani)]
+/// lifted from the host test to Kani. Gated on `rk_kani_long`: CBMC runs
+/// out of memory (24 GiB) on the full `VfsState` maps even for a
+/// two-file workspace, so this is not yet a discharged proof.
+#[cfg(all(kani, rk_kani_long))]
 mod kani_rollback_cost {
     use super::VfsState;
 
