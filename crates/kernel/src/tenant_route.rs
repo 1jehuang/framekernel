@@ -39,3 +39,26 @@ pub(crate) fn classify(dst: u32, host: Option<u32>, broadcast: Option<u32>) -> R
         _ => Route::Unreachable,
     }
 }
+
+/// Final egress admission for one destination, given its [`Route`] and whether
+/// the namespace holds the exact (protocol, address, port) grant. `Ok(true)`
+/// selects the external NIC; `Ok(false)` rewrites to loopback. The only way to
+/// reach the external NIC is an `External` route with a held grant, and the
+/// grant cannot widen any other route. Errors are negated Linux errno.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (r == Ok::<bool, i64>(true)) == (route == Route::External && granted),
+    (r == Ok::<bool, i64>(false)) == (route == Route::Local),
+    (r == Err::<bool, i64>(-101i64)) == (route == Route::Unreachable),
+    (r == Err::<bool, i64>(-13i64)) == (route == Route::Denied ||
+        (route == Route::External && !granted)),
+))]
+pub(crate) fn admit(route: Route, granted: bool) -> Result<bool, i64> {
+    match route {
+        Route::Local => Ok(false),
+        Route::External if granted => Ok(true),
+        Route::External => Err(-13),
+        Route::Denied => Err(-13),
+        Route::Unreachable => Err(-101),
+    }
+}
