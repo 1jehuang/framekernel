@@ -10,11 +10,15 @@ def passed(rc, lines, required_cases=(), inventory=None):
         return False
     counts = Counter()
     cases = set()
+    saw_header = False
     summary = None
     for line in lines:
         if summary is not None:
             return False
         if line.startswith('LTP xfail-list '):
+            if saw_header or cases or not re.fullmatch(r'LTP xfail-list .+ fd=[0-9]+ bytes=[0-9]+ errno=0', line):
+                return False
+            saw_header = True
             continue
         match = re.fullmatch(r'LTP summary pass=(\d+) fail=(\d+) xfail=(\d+) xpass=(\d+) total=(\d+)', line)
         if match:
