@@ -5,10 +5,10 @@
 //! or rolling back a destructive command is O(1) with zero file copying.
 
 use crate::overlay_move::{plan, under};
-use crate::overlay_step::{Slot, Source, visible};
+use crate::overlay_step::{visible, Slot, Source};
 use crate::vfs_errno::{
-    Anc, Fail, Kind, RenameAct, RenameFacts, link_decide, rename_decide, rmdir_decide,
-    unlink_decide,
+    link_decide, rename_decide, rmdir_decide, unlink_decide, Anc, Fail, Kind, RenameAct,
+    RenameFacts,
 };
 
 /// The `VfsError` of a proved errno decision.
@@ -634,7 +634,7 @@ impl CowVfs {
         raw: &str,
         follow: bool,
     ) -> Result<String, VfsError> {
-        use crate::pathwalk::{MAXSYMLINKS, Node, PATH_MAX, WalkError, walk};
+        use crate::pathwalk::{walk, Node, WalkError, MAXSYMLINKS, PATH_MAX};
         if raw.is_empty() {
             return Err(VfsError::NotFound);
         }
@@ -1513,7 +1513,7 @@ impl VfsState {
     /// a whiteout hides older layers. Cost grows with layer depth.
     #[cfg(test)]
     fn lookup_walk<'a>(mut cur: Option<&'a VfsLayer>, path: &str) -> Option<&'a OverlayEntry> {
-        use crate::vfs_index_merge::{WalkStep, walk_step};
+        use crate::vfs_index_merge::{walk_step, WalkStep};
         while let Some(layer) = cur {
             let e = layer.entries.get(path);
             match walk_step(e.is_some(), matches!(e, Some(OverlayEntry::Whiteout))) {
@@ -1556,7 +1556,7 @@ impl VfsState {
             let mut index = parent.as_ref().map(|p| p.index.clone()).unwrap_or_default();
             // Verus `vfs_index_merge::lemma_index_refines_walk`: folding
             // `index_edit` over layers equals the walk, for any depth.
-            use crate::vfs_index_merge::{IndexEdit, index_edit};
+            use crate::vfs_index_merge::{index_edit, IndexEdit};
             for (k, e) in &entries {
                 match index_edit(matches!(e, OverlayEntry::Whiteout)) {
                     IndexEdit::Remove => index.remove(k),
@@ -1723,7 +1723,7 @@ impl VfsState {
     /// |by_path^-1(ino)|)`, i.e. O(open fds + snapshot orphans), with no
     /// term in workspace bytes, files, layers or renamed-path count.
     fn rollback_counted(&mut self, snap: &VfsSnapshot) -> usize {
-        let mut work = 0usize;
+        let mut work = Tally::new();
         self.sweep();
         // Every open inode's payload as it is now: an fd whose inode the
         // rollback takes away keeps it (as an unlinked file would).
@@ -1754,7 +1754,7 @@ impl VfsState {
         self.delta_bytes = snap.delta_bytes;
         // The snapshot's orphans are its own keys: O(orphans), never a scan.
         for k in snap.open.orphans.keys() {
-            work += 1;
+            work.step();
             self.delta_bytes -= self.charges.remove(k).unwrap_or(0);
         }
         self.diff_baseline = Some(snap.without_open());
@@ -1781,16 +1781,22 @@ impl VfsState {
                         Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..))
                     )
             };
-            let mut visit = |v: &Self, n: &str| {
-                work += 1;
-                is_it(v, n)
-            };
             let t = &self.inos;
             let linked = t.names.get(&ino).into_iter().flatten().map(String::as_str);
             // Reverse index: O(log n + hits), not a table scan (K-b3).
             let renamed = t.by_path.paths_of(ino).map(String::as_str);
-            let found = rehome_search(&name, &born, linked.chain(renamed), |n| visit(self, n))
-                .map(String::from);
+            // Probe order: current name, birth name, then the inode's own
+            // names. Work and bound are charged by the Verus-proved `Tally`.
+            let cands: Vec<&str> = [name.as_str(), born.as_str()]
+                .into_iter()
+                .chain(linked)
+                .chain(renamed)
+                .collect();
+            let v: &Self = self;
+            let mut probe = FnProbe(|i: usize| is_it(v, cands[i]));
+            let found = work
+                .rehome(cands.len(), &mut probe)
+                .map(|i| String::from(cands[i]));
             if let Some(n) = found {
                 Arc::make_mut(&mut self.open)
                     .opens
@@ -1822,7 +1828,7 @@ impl VfsState {
             self.charges.insert(key, len);
             self.delta_bytes += len;
         }
-        work
+        work.work()
     }
 
     /// `st_ino` of the normalized path `norm`.
@@ -3301,10 +3307,9 @@ mod tests {
     fn failed_writeback_does_not_seal_overlay() {
         let mut v = CowVfs::new(4096);
         v.write_file("/", "/tmp/m", b"pending").unwrap();
-        assert!(
-            v.snapshot_with_writeback([true, false].into_iter())
-                .is_none()
-        );
+        assert!(v
+            .snapshot_with_writeback([true, false].into_iter())
+            .is_none());
         assert!(!v.inner.lock().overlay.is_empty());
         assert!(v.try_snapshot().is_some());
         assert!(v.inner.lock().overlay.is_empty());
@@ -4354,12 +4359,11 @@ mod tests {
         v.write_file("/", &orphan, b"x").unwrap();
         assert_eq!(v.read_file("/", &orphan).unwrap().len(), 1);
         assert_eq!(v.handle_name(&key), Some((String::from("/tmp/b"), true)));
-        assert!(
-            v.list_dir("/", "/")
-                .unwrap()
-                .iter()
-                .all(|n| !n.contains('\0'))
-        );
+        assert!(v
+            .list_dir("/", "/")
+            .unwrap()
+            .iter()
+            .all(|n| !n.contains('\0')));
         let snap = v.snapshot();
         assert!(v.diff_since(&snap).is_empty());
         v.write_file("/", &orphan, &[1u8; 8192]).unwrap();
@@ -4397,12 +4401,11 @@ mod tests {
         ] {
             assert!(v.read_file(cwd, &raw).is_err(), "{cwd} {raw:?}");
         }
-        assert!(
-            v.list_dir("/", "/")
-                .unwrap()
-                .iter()
-                .all(|n| !n.contains('\0'))
-        );
+        assert!(v
+            .list_dir("/", "/")
+            .unwrap()
+            .iter()
+            .all(|n| !n.contains('\0')));
     }
 
     #[test]
@@ -4658,7 +4661,7 @@ fn push_components(
 /// harness. Both call the production `VfsState::normalize_path`.
 #[cfg(any(test, kani))]
 mod proof_support {
-    use super::{NAME_MAX, VfsState};
+    use super::{VfsState, NAME_MAX};
 
     /// Postconditions of `normalize_path(base, raw)` for a canonical `base`
     /// (a cwd or a dirfd's path):
@@ -4723,7 +4726,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(14)]
     fn prove_wired_walk_contained() {
-        use super::{OverlayEntry, walk_node};
+        use super::{walk_node, OverlayEntry};
         use crate::pathwalk::walk;
         use alloc::sync::Arc;
         const N: usize = 3;
@@ -4847,17 +4850,17 @@ mod rooted;
 pub(crate) use rooted::DirectoryMutation;
 pub use rooted::DirectoryPin;
 
-/// Rollback fd re-homing search (K-b3): try the fd's current name, then
-/// its birth name, then each candidate, stopping at the first `hit`. Each
-/// probe costs one `hit` call, so the work is `<= 2 + |candidates|`; the
-/// caller passes only the inode's own names (hard links + reverse index).
-fn rehome_search<'a>(
-    name: &'a str,
-    born: &'a str,
-    candidates: impl Iterator<Item = &'a str>,
-    mut hit: impl FnMut(&str) -> bool,
-) -> Option<&'a str> {
-    [name, born].into_iter().chain(candidates).find(|n| hit(n))
+#[path = "rollback_cost.rs"]
+mod rollback_cost;
+use rollback_cost::{Probe, Tally};
+
+/// [`Probe`] over a closure (rollback re-homing: is candidate `i` the fd's
+/// inode in the restored tree?).
+struct FnProbe<F>(F);
+impl<F: FnMut(usize) -> bool> Probe for FnProbe<F> {
+    fn probe(&mut self, i: usize) -> bool {
+        (self.0)(i)
+    }
 }
 
 /// K-b3 cost contract of the production `VfsState::rollback_counted`,
@@ -4897,30 +4900,5 @@ mod kani_rollback_cost {
         let links = t.names.get(&ino).map_or(0, |s| s.len());
         let hits = t.by_path.paths_of(ino).count();
         assert!(work <= snap.open.orphans.len() + 2 + links + hits);
-    }
-}
-
-/// Bounded proof of the re-homing search `rollback_counted` uses.
-#[cfg(kani)]
-mod kani_rehome_cost {
-    /// For any 0..=4 candidates and any hit pattern: at most
-    /// `2 + |candidates|` probes, the result is the first hit in order
-    /// (name, born, candidates), and `None` only if nothing hit.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn prove_rehome_search_work_and_first_hit() {
-        const NAMES: [&str; 6] = ["n", "b", "c0", "c1", "c2", "c3"];
-        let k: usize = kani::any();
-        kani::assume(k <= 4);
-        let hits: [bool; 6] = kani::any();
-        let mut probes = 0usize;
-        let r = super::rehome_search(NAMES[0], NAMES[1], NAMES[2..2 + k].iter().copied(), |n| {
-            probes += 1;
-            let i = NAMES.iter().position(|x| *x == n).unwrap();
-            hits[i]
-        });
-        assert!(probes <= 2 + k);
-        let first = (0..2 + k).find(|&i| hits[i]);
-        assert_eq!(r, first.map(|i| NAMES[i]));
     }
 }

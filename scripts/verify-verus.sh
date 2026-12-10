@@ -57,6 +57,11 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|            let hit = p.probe(i);|            let _ = p.probe(i); let hit = p.probe(i);|K-b3 rollback re-homing probes a candidate twice (uncharged work)"
+  "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|                return Some(i);|                i += 0;|K-b3 rollback re-homing keeps probing past the first hit"
+  "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|                self.work = self.work + 1;|                self.work = self.work + 2;|K-b3 rollback ghost counter drifts from the probes made"
+  "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|{ self.bound + n }|{ self.bound + n + 1 }|K-b3 rollback bound grows past the candidate count"
+  "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|            self.work += 1;|            self.work += 2;|K-b3 snapshot orphan charged twice (work exceeds bound)"
   "crates/kernel/verus/seal_frame.rs|crates/kernel/src/seal_frame.rs|    Some((tag_start - OWNER, tag_start))|    Some((tag_start, tag_start))|open returns the owner field as tenant body"
   "crates/kernel/verus/seal_frame.rs|crates/kernel/src/seal_frame.rs|    let tag_start = len - TAG;|    let tag_start = len - TAG + 1;|open hands one tag (key-dependent trailer) byte to the tenant"
   "crates/kernel/verus/seal_frame.rs|crates/kernel/src/seal_frame.rs|        Some(n) if n <= limit => Some(n),|        Some(n) => Some(n),|seal ignores the image size limit"
