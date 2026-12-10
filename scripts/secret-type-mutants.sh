@@ -19,9 +19,13 @@ fresh() {
 check() {
   local mode=$3 out
   if [ "$mode" = lib ]; then
-    (cd "$SCRATCH/src" && justrust check -p kernel --lib --tests) >"$SCRATCH/out" 2>&1 && out=pass || out=fail
+    (cd "$SCRATCH/src" && justrust check -p kernel --lib) >"$SCRATCH/out" 2>&1 && out=pass || out=fail
   else
     (cd "$SCRATCH/src" && justrust test -p kernel --doc SealKey) >"$SCRATCH/out" 2>&1 && out=pass || out=fail
+  fi
+  # A kill only counts if the compiler names the marker, not an unrelated break.
+  if [ "$out" = fail ] && [ "$2" = fail ] && ! grep -qE 'AmbiguousIfImpl|SealKey|compile_fail|private field' "$SCRATCH/out"; then
+    out=fail-unrelated
   fi
   if [ "$out" = "$2" ]; then
     echo "[secret-type] $1: $out (expected)"
