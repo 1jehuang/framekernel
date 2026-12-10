@@ -61,6 +61,28 @@ class PressureEvidence(unittest.TestCase):
             self.assertFalse(check(seq + [bad], require_post_reap=True))
             self.assertTrue(check(seq + [bad]))  # historical mode
 
+    def test_strict_archive_rejects_impossible_peer_receipts(self):
+        rows = (Path(__file__).resolve().parents[1] / 'docs/evidence' /
+                'memcg-peer-333e83f/events.txt').read_text().splitlines()
+        self.assertTrue(check(rows, True, True))
+        current = next(i for i, row in enumerate(rows) if row.startswith('MEMCG-PEER-CURRENT'))
+        weight = next(i for i, row in enumerate(rows) if row.startswith('MEMCG-PEER-WEIGHT'))
+        readback = next(i for i, row in enumerate(rows) if row.startswith('MEMCG-PEER-READBACK'))
+        for field, delta in [('before', -1), ('peak', 1), ('after', -1)]:
+            with self.subTest(field=field):
+                bad = rows.copy()
+                fields = bad[current].split()
+                for i, token in enumerate(fields):
+                    if token.startswith(field + '='):
+                        fields[i] = f'{field}={int(token.split("=")[1]) + delta}'
+                bad[current] = ' '.join(fields)
+                self.assertFalse(check(bad, True, True))
+        for other in (current, readback):
+            with self.subTest(swap=other):
+                bad = rows.copy()
+                bad[weight], bad[other] = bad[other], bad[weight]
+                self.assertFalse(check(bad, True, True))
+
     def test_invalid_measurement(self):
         for i, old, new in [(0, 'peer=2', 'peer=1'), (1, 'peer=2', 'peer=3'),
                             (1, 'used=8192', 'used=4097'), (2, 'end=12288', 'end=12000'),

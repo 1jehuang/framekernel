@@ -34,7 +34,9 @@ def check(lines, require_weights=False, require_post_reap=False):
                 before, peak, after = map(int, m.groups())
                 # Mirror the guest: page tables may survive munmap, so after
                 # need not equal before. Both deltas must cover the 4 MiB map.
-                if (peak >= 1 << 63 or min(before, after) < 4096 or
+                # This fixture exposes memory.current as frame count * PAGE_SIZE.
+                if (any(n % 4096 for n in (before, peak, after)) or
+                        peak >= 1 << 63 or min(before, after) < 4096 or
                         peak - max(before, after) < 4 * 1024 * 1024):
                     return False
                 measured = True
@@ -67,6 +69,9 @@ def check(lines, require_weights=False, require_post_reap=False):
             if (line == WEIGHTS[0] and step != 3 or
                     line != WEIGHTS[0] and phase != 2 or
                     line == WEIGHTS[2] and not all(w in weights for w in WEIGHTS[:2])):
+                return False
+            # The peer prints its weight after measuring and before readback.
+            if line == WEIGHTS[2] and require_post_reap and not (measured and receipts == 1):
                 return False
             weights.append(line)
         elif '[memcg] memory.max reached: OOM kill' in line:
