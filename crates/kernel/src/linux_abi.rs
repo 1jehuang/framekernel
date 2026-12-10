@@ -5256,7 +5256,13 @@ impl ProcessContext {
         if flags & AT_SYMLINK_NOFOLLOW != 0 && !path.is_empty() && self.vfs.has_links() {
             if let Ok(p) = self.at_path(dirfd, path.clone()) {
                 if let Some(len) = self.lstat_link(&p) {
-                    let stx = statx_buf(0o120777, 1, self.vfs.ino(&p), len as u64, 1);
+                    let mut stx = [0u8; 256];
+                    stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                    stx[16..20].copy_from_slice(&1u32.to_le_bytes());
+                    stx[28..30].copy_from_slice(&0o120777u16.to_le_bytes());
+                    stx[32..40].copy_from_slice(&self.vfs.ino(&p).to_le_bytes());
+                    stx[140..144].copy_from_slice(&1u32.to_le_bytes());
+                    stx[40..48].copy_from_slice(&(len as u64).to_le_bytes());
                     return self
                         .copy_out(statx_ptr, &stx)
                         .map(|()| 0)
@@ -5274,9 +5280,13 @@ impl ProcessContext {
                 }
                 let mut stat = [0u8; 144];
                 self.path_fd_stat(d, &mut stat);
-                let w = |o: usize| u64::from_le_bytes(stat[o..o + 8].try_into().unwrap_or([0; 8]));
-                // struct stat: st_ino @8, st_nlink @16, st_mode @24 (u32), st_size @48.
-                let stx = statx_buf(w(24) as u16, w(16) as u32, w(8), w(48), 1);
+                let mut stx = [0; 256];
+                stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                stx[16..20].copy_from_slice(&stat[16..20]);
+                stx[28..30].copy_from_slice(&stat[24..26]);
+                stx[32..40].copy_from_slice(&stat[8..16]);
+                stx[40..48].copy_from_slice(&stat[48..56]);
+                stx[140..144].copy_from_slice(&1u32.to_le_bytes());
                 return self
                     .copy_out(statx_ptr, &stx)
                     .map(|()| 0)
@@ -5290,7 +5300,11 @@ impl ProcessContext {
                 } else {
                     0o010600 // S_IFIFO
                 };
-                let stx = statx_buf(mode, 1, 0x1_0000_0000u64 + dirfd as u64, 0, 0);
+                let mut stx = [0u8; 256];
+                stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                stx[16..20].copy_from_slice(&1u32.to_le_bytes()); // stx_nlink
+                stx[28..30].copy_from_slice(&mode.to_le_bytes());
+                stx[32..40].copy_from_slice(&(0x1_0000_0000u64 + dirfd as u64).to_le_bytes());
                 return self
                     .copy_out(statx_ptr, &stx)
                     .map(|()| 0)
@@ -5312,8 +5326,14 @@ impl ProcessContext {
                 Err(e) => return e,
             };
             if let Some(v) = self.stat_fast(&path) {
+                let mut stx = [0u8; 256];
+                stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                stx[28..30].copy_from_slice(&(v.mode as u16).to_le_bytes());
                 let nlink: u32 = if v.is_dir { 2 } else { v.nlink as u32 };
-                let stx = statx_buf(v.mode as u16, nlink, v.ino, v.len, 1);
+                stx[16..20].copy_from_slice(&nlink.to_le_bytes());
+                stx[32..40].copy_from_slice(&v.ino.to_le_bytes());
+                stx[140..144].copy_from_slice(&1u32.to_le_bytes());
+                stx[40..48].copy_from_slice(&v.len.to_le_bytes());
                 return self
                     .copy_out(statx_ptr, &stx)
                     .map(|()| 0)
@@ -5330,19 +5350,23 @@ impl ProcessContext {
             };
             (d, l, path)
         };
-        let stx = self.statx_vfs(&norm, is_dir, len);
+        let mut stx = [0u8; 256];
+        stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+        let mode = node_mode(&self.vfs, "/", &norm) as u16;
+        stx[28..30].copy_from_slice(&mode.to_le_bytes());
+        // stx_nlink, as `fstat` reports it (dirs 2, files their link count).
+        let nlink: u32 = if is_dir {
+            2
+        } else {
+            self.vfs.nlink(&norm) as u32
+        };
+        stx[16..20].copy_from_slice(&nlink.to_le_bytes());
+        stx[32..40].copy_from_slice(&self.vfs.ino(&norm).to_le_bytes());
+        stx[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor (st_dev 1)
+        stx[40..48].copy_from_slice(&len.to_le_bytes());
         self.copy_out(statx_ptr, &stx)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
-    }
-
-    /// The `struct statx` `sys_statx` writes for a VFS node (the general path).
-    fn statx_vfs(&self, norm: &str, is_dir: bool, len: u64) -> [u8; 256] {
-        let mode = node_mode(&self.vfs, "/", norm) as u16;
-        // stx_nlink, as `fstat` reports it (dirs 2, files their link count).
-        let nlink: u32 = if is_dir { 2 } else { self.vfs.nlink(norm) as u32 };
-        // stx_dev_minor 1 matches st_dev 1.
-        statx_buf(mode, nlink, self.vfs.ino(norm), len, 1)
     }
 
     /// Target length if `path` (from cwd) names a symlink, unfollowed.
@@ -11019,17 +11043,4 @@ mod tests {
         assert_eq!(linux_wait_status(SIGNALED | 15), 15);
         assert!(default_terminates(15) && !default_terminates(17) && !default_terminates(20));
     }
-}
-
-/// Encode the Linux x86_64 `struct statx` (256 bytes) every `sys_statx` path
-/// copies out. Offsets are checked against glibc in `layout_tests.rs`.
-fn statx_buf(mode: u16, nlink: u32, ino: u64, size: u64, dev_minor: u32) -> [u8; 256] {
-    let mut stx = [0u8; 256];
-    stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // stx_mask = STATX_BASIC_STATS
-    stx[16..20].copy_from_slice(&nlink.to_le_bytes());
-    stx[28..30].copy_from_slice(&mode.to_le_bytes());
-    stx[32..40].copy_from_slice(&ino.to_le_bytes());
-    stx[40..48].copy_from_slice(&size.to_le_bytes());
-    stx[140..144].copy_from_slice(&dev_minor.to_le_bytes());
-    stx
 }

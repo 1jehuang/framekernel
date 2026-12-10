@@ -14,7 +14,7 @@ use hmac::{Hmac, Mac};
 
 type HmacSha256 = Hmac<sha2::Sha256>;
 
-pub const TAG: usize = 32;
+pub const TAG: usize = crate::seal_frame::TAG;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SealError {
@@ -36,9 +36,7 @@ pub(crate) fn seal_owned(
     mut body: Vec<u8>,
     limit: usize,
 ) -> Option<Vec<u8>> {
-    if body.len().checked_add(8 + TAG)? > limit {
-        return None;
-    }
+    crate::seal_frame::sealed_len(body.len(), limit)?;
     body.try_reserve_exact(8 + TAG).ok()?;
     let owner = tenant.to_le_bytes();
     let tag = hmac_sha256(key, &[&owner, &body]);
@@ -50,11 +48,12 @@ pub(crate) fn seal_owned(
 /// Verify a sealed image and return its body if it is authentic and was
 /// sealed for `tenant`.
 pub fn open<'a>(key: &[u8; 32], tenant: u64, sealed: &'a [u8]) -> Result<&'a [u8], SealError> {
-    if sealed.len() < 8 + TAG {
-        return Err(SealError::BadMac);
-    }
-    let (rest, tag) = sealed.split_at(sealed.len() - TAG);
-    let (body, t) = rest.split_at(rest.len() - 8);
+    let (body_end, tag_start) = crate::seal_frame::split(sealed.len()).ok_or(SealError::BadMac)?;
+    let (body, t, tag) = (
+        &sealed[..body_end],
+        &sealed[body_end..tag_start],
+        &sealed[tag_start..],
+    );
     let owner = t.try_into().map_or(0, u64::from_le_bytes);
     // Constant-time tag compare (`subtle` inside `verify_slice`).
     mac(key, &[t, body])
