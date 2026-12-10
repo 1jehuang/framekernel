@@ -119,6 +119,25 @@ mod cost_proofs {
         }
     }
 
+    /// QEMU calibration: each LAPIC count is 16 ns. Check register writes,
+    /// including a second arm for the sub-count remainder of a sleep.
+    #[kani::proof]
+    fn bsp_idle_qemu_deadline_registers() {
+        let ns = u64::from(kani::any::<u32>());
+        kani::assume(ns > 0);
+        let arm = |left| idle_lapic_arm(idle_timer_plan(left, 62_500), 0x20).unwrap();
+        assert_eq!(arm(None), [(0x320, 1 << 16), (0x380, 0)]);
+        let first = arm(Some(ns));
+        assert_eq!(first, [(0x320, 0x20), (0x380, ((ns >> 4) as u32).max(1))]);
+        let elapsed = u64::from(first[1].1) * 16;
+        let end = if elapsed < ns {
+            let last = arm(Some(ns - elapsed));
+            assert_eq!(last, [(0x320, 0x20), (0x380, 1)]);
+            elapsed + u64::from(last[1].1) * 16
+        } else { elapsed };
+        assert!(end >= ns && end - ns < 16);
+    }
+
     /// K-d BSP idle across a whole sleep, on the production plan and the
     /// exact LAPIC writes `trap::idle_until_deadline` performs. Time is kept
     /// in `ns * counts_per_ms` units so a one-shot of `c` counts elapses
