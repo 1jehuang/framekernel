@@ -360,6 +360,7 @@ MUTANTS=(
   "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|    supported && tries < RDRAND_TRIES|    tries < RDRAND_TRIES|RDRAND executed without CPUID support (#UD)"
   "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|    if ok { Some(val|    if true { Some(val|CF=0 (invalid) RDRAND value seeds the CSPRNG"
   "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|(tsc << 17) \| (tsc >> 47)|(tsc << 17) \| (tsc >> 46)|TSC mix is not a rotation"
+  "crates/hal/verus/uaccess_walk.rs|crates/hal/src/uaccess_walk.rs|        // At level 1 bit 7 is PAT, not a huge-page marker.|        if entry \& HUGE != 0 { return Step::Deny; }|ordinary read denied on PAT-tagged 4 KiB leaf"
   "crates/hal/verus/uaccess_walk.rs|crates/hal/src/uaccess_walk.rs|    let required = P \| U \| if write|    let required = P \| if write|usercopy walk passes a supervisor-only entry"
   "crates/hal/verus/uaccess_walk.rs|crates/hal/src/uaccess_walk.rs|entry \& required == required \&\& !via {|entry \& required == required {|write allowed through a lazily shared fork table"
   "crates/hal/verus/uaccess_walk.rs|crates/hal/src/uaccess_walk.rs|        return if shift == 39 {|        return if false {|PS bit at PML4 accepted as a leaf"
