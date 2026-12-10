@@ -284,73 +284,96 @@ struct InoTable {
 /// `path -> ino` overrides plus the reverse `ino -> paths` index, kept in
 /// step by every edit, so "which names carry inode `ino`" (rollback
 /// re-homing an open fd) is O(log n + hits), never a scan of the table
-/// (K-b3: rollback work must not grow with the workspace).
+/// (K-b3: rollback work must not grow with the workspace). Every edit goes
+/// through the Verus-proved `by_path::Rev` (reverse index == inverse of the
+/// forward map, any edit history); [`Maps`] is the trusted std-map glue.
+#[derive(Clone, Debug)]
+pub(crate) struct ByPath(Rev<Maps>);
+
+/// Storage of [`ByPath`]: `fwd` is the map, `rev` the relation `has`.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ByPath {
+pub(crate) struct Maps {
     fwd: BTreeMap<String, u64>,
     rev: BTreeMap<u64, alloc::collections::BTreeSet<String>>,
 }
 
-impl ByPath {
-    fn unlink_rev(&mut self, p: &str, ino: u64) {
+impl Store for Maps {
+    type K = String;
+    fn empty() -> Self {
+        Maps::default()
+    }
+    fn fwd_set(&mut self, k: &String, v: u64) -> Option<u64> {
+        self.fwd.insert(k.clone(), v)
+    }
+    fn rev_add(&mut self, k: &String, ino: u64) {
+        self.rev.entry(ino).or_default().insert(k.clone());
+    }
+    fn rev_del(&mut self, k: &String, ino: u64) {
         if let Some(s) = self.rev.get_mut(&ino) {
-            s.remove(p);
+            s.remove(k);
             if s.is_empty() {
                 self.rev.remove(&ino);
             }
         }
     }
+    fn rev_take(&mut self, ino: u64) -> Vec<String> {
+        self.rev.remove(&ino).map(|s| s.into_iter().collect()).unwrap_or_default()
+    }
+}
+
+struct FnIssue<F>(F);
+impl<F: FnMut() -> u64> Issue for FnIssue<F> {
+    fn next(&mut self) -> u64 {
+        (self.0)()
+    }
+}
+
+impl Default for ByPath {
+    fn default() -> Self {
+        ByPath(Rev::new())
+    }
+}
+
+impl ByPath {
     pub(crate) fn insert(&mut self, p: String, ino: u64) -> Option<u64> {
-        let old = self.fwd.insert(p.clone(), ino);
-        if let Some(o) = old {
-            self.unlink_rev(&p, o);
-        }
-        self.rev.entry(ino).or_default().insert(p);
-        old
+        self.0.insert(&p, ino)
     }
     pub(crate) fn get(&self, p: &str) -> Option<&u64> {
-        self.fwd.get(p)
+        self.0.store().fwd.get(p)
     }
     pub(crate) fn contains_key(&self, p: &str) -> bool {
-        self.fwd.contains_key(p)
+        self.0.store().fwd.contains_key(p)
     }
     pub(crate) fn len(&self) -> usize {
-        self.fwd.len()
+        self.0.store().fwd.len()
     }
     pub(crate) fn is_empty(&self) -> bool {
-        self.fwd.is_empty()
+        self.0.store().fwd.is_empty()
     }
     pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
-        self.fwd.keys()
+        self.0.store().fwd.keys()
     }
     pub(crate) fn iter(&self) -> alloc::collections::btree_map::Iter<'_, String, u64> {
-        self.fwd.iter()
+        self.0.store().fwd.iter()
     }
-    /// Names whose number is `ino`: O(log n + hits).
+    /// Names whose number is `ino` (the `has(ino, _)` row, proved equal to
+    /// `fwd^-1(ino)` by `by_path::Rev::paths_exact`): O(log n + hits).
     pub(crate) fn paths_of(&self, ino: u64) -> impl Iterator<Item = &String> {
-        self.rev.get(&ino).into_iter().flatten()
+        self.0.store().rev.get(&ino).into_iter().flatten()
     }
     /// Replace every number `from` with `f()` (portable load issuing
     /// reserved orphan numbers).
-    pub(crate) fn reissue(&mut self, from: u64, mut f: impl FnMut() -> u64) {
-        let Some(paths) = self.rev.remove(&from) else {
-            return;
-        };
-        for p in paths {
-            let n = f();
-            self.fwd.insert(p.clone(), n);
-            self.rev.entry(n).or_default().insert(p);
-        }
+    pub(crate) fn reissue(&mut self, from: u64, f: impl FnMut() -> u64) {
+        self.0.reissue(from, &mut FnIssue(f));
     }
     #[cfg(test)]
     fn consistent(&self) -> bool {
-        self.fwd
-            .iter()
-            .all(|(p, i)| self.rev.get(i).is_some_and(|s| s.contains(p)))
-            && self
-                .rev
+        let Maps { fwd, rev } = self.0.store();
+        fwd.iter()
+            .all(|(p, i)| rev.get(i).is_some_and(|s| s.contains(p)))
+            && rev
                 .iter()
-                .all(|(i, s)| !s.is_empty() && s.iter().all(|p| self.fwd.get(p) == Some(i)))
+                .all(|(i, s)| !s.is_empty() && s.iter().all(|p| fwd.get(p) == Some(i)))
     }
 }
 
@@ -358,7 +381,7 @@ impl<'a> IntoIterator for &'a ByPath {
     type Item = (&'a String, &'a u64);
     type IntoIter = alloc::collections::btree_map::Iter<'a, String, u64>;
     fn into_iter(self) -> Self::IntoIter {
-        self.fwd.iter()
+        self.0.store().fwd.iter()
     }
 }
 
@@ -4852,6 +4875,9 @@ pub use rooted::DirectoryPin;
 
 #[path = "rollback_cost.rs"]
 mod rollback_cost;
+#[path = "by_path.rs"]
+mod by_path;
+use by_path::{Issue, Rev, Store};
 use rollback_cost::{Probe, Tally};
 
 /// [`Probe`] over a closure (rollback re-homing: is candidate `i` the fd's

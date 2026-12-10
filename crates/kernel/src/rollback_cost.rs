@@ -9,9 +9,11 @@
 //! it makes (`<= n`, the index of the first hit plus one, or `n`), each
 //! probe is a distinct candidate in order, and the result is the first hit.
 //! So `work <= |snapshot orphans| + sum over held fds of n_fd`, with no
-//! term in workspace bytes or file count. What stays test-checked: that the
-//! caller's `n_fd` is `2 + |names(ino)| + |paths_of(ino)|` (the `ByPath`
-//! reverse index on std `BTreeMap`, which has no Verus spec here).
+//! term in workspace bytes or file count. The caller's `n_fd` is
+//! `2 + |names(ino)| + |paths_of(ino)|`, and `paths_of(ino)` is exactly the
+//! paths `ByPath` numbers `ino` (Verus, `by_path.rs`: the reverse index is
+//! the inverse of the forward map after any edit history; std `BTreeMap`
+//! glue trusted).
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
