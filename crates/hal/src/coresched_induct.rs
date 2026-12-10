@@ -243,4 +243,42 @@ mod proofs {
         assert!(inv(&s, p), "step breaks the core-scheduling invariant");
         assert!(safe(&s, p), "cross-tenant SMT co-run or foreign residue");
     }
+
+    /// Liveness of the claim: from ANY invariant state, the outermost
+    /// `ring3_exit` step of a CPU (in the kernel, holding a claim) drops it:
+    /// the CPU holds nothing, the core word stops counting it, and once
+    /// neither sibling holds a claim the core is free for ANY tenant
+    /// (`core_claim` succeeds), so an exited tenant can never keep a core
+    /// claimed and starve the other tenants.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_coresched_exit_releases_claim() {
+        let p = any_policy();
+        let mut s = S {
+            word: kani::any(),
+            g: [any_cpu(), any_cpu()],
+            last: kani::any(),
+            res: kani::any(),
+        };
+        kani::assume(inv(&s, p));
+        let c: usize = if kani::any() { 1 } else { 0 };
+        kani::assume(s.g[c].ph == Ph::Kern && s.g[c].held != NO_TENANT);
+        let n0 = s.word % HOLDERS;
+        step(&mut s, c, p, false, kani::any());
+        assert!(s.g[c].held == NO_TENANT, "exit kept the claim");
+        assert!(
+            s.word % HOLDERS == n0 - 1,
+            "core word still counts the exited CPU"
+        );
+        assert!(inv(&s, p));
+        if s.g[1 - c].held == NO_TENANT {
+            assert!(s.word == 0, "core not free after the last claim exits");
+            let t: u64 = kani::any();
+            kani::assume(t != NO_TENANT && t <= MAX_TENANT);
+            assert!(
+                crate::coresched::core_claim(s.word, t).is_some(),
+                "free core refuses a new tenant"
+            );
+        }
+    }
 }

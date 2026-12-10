@@ -6,7 +6,7 @@
 set -u
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 W="${JCODE_SCRATCH_DIR:-/tmp}/rk-coresched-induct"
-H=(--harness prove_coresched_inv_boot --harness prove_coresched_inv_step)
+H=(--harness prove_coresched_inv_boot --harness prove_coresched_inv_step --harness prove_coresched_exit_releases_claim)
 if command -v justrust >/dev/null 2>&1; then KANI=(justrust verify); else KANI=(cargo kani); fi
 sync() { mkdir -p "$W"; rsync -a --delete --exclude target --exclude .git "$SRC/" "$W/"; }
 run() { (cd "$W" && "${KANI[@]}" -p hal --lib "${H[@]}") >"$1" 2>&1; }
@@ -32,7 +32,10 @@ mut claim_skips_fence $C '                    ph: Ph::Fence,
                 },
                 Some(w2),'
 mut plan_no_release $C '        release: claim && held != NO_TENANT,' '        release: false,'
-# Not here: ring3_exit never releasing is liveness-only (the core stays
-# claimed for that tenant), so the safety invariant rightly survives it.
+# ring3_exit never releasing is liveness-only (the safety invariant rightly
+# survives it); `prove_coresched_exit_releases_claim` kills it.
+mut exit_never_releases $C '        Ph::Kern => {
+            if g.held != NO_TENANT {' '        Ph::Kern => {
+            if false {'
 mut fence_never_flushes crates/hal/src/mitigation_policy.rs '    if prev == next {' '    if true {'
 exit $rc

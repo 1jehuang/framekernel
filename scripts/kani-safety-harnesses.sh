@@ -19,6 +19,7 @@ HAL=(
   prove_mem_quota_only_from_boot_only_variable
   prove_coresched_inv_boot
   prove_coresched_inv_step
+  prove_coresched_exit_releases_claim
 )
 rc=0
 run() { # crate harness...
