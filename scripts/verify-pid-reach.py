@@ -137,6 +137,38 @@ def check(abi, tasks, own):
     qs = fn_body(abi, "queue_self_signal", errs)
     if "thread_blocked(t).is_none()" not in qs:
         errs.append("queue_self_signal: tid must be one of the caller's own threads")
+    # Call-site completeness: every signal sender goes through the checked
+    # target. queue_self_signal posts only the (sig, tid) that signal_target
+    # returned, and is the only syscall-driven post_signal with a caller
+    # supplied signal.
+    st = qs.find("let Some((sig, tid)) = signal_target(proc, args) else {\n        return 0;")
+    ps = qs.find("proc.post_signal(sig, tid);")
+    if st < 0 or ps < st or qs.count("post_signal(") != 1:
+        errs.append("queue_self_signal: must post exactly the signal_target result")
+    for fn in ("sys_rt_sigqueueinfo",):
+        if "post_signal(" in fn_body(abi, fn, errs):
+            errs.append(f"{fn}: must not post signals directly (route via queue_self_signal)")
+    rq = fn_body(abi, "sys_rt_sigqueueinfo", errs)
+    if not re.search(r"nr: SYS_KILL,\s*a1: tgid as u64,\s*a2: sig,", rq) \
+            or "let r = queue_self_signal(self, &kill);" not in rq \
+            or not re.search(r"if !me \{\s*return if tgid <= 0", rq) \
+            or "if r == 0 && sig != 0 && self.sig_pending != pending_before {" not in rq:
+        errs.append("rt_sigqueueinfo: self path must be kill(tgid) through queue_self_signal; others rejected")
+    # Other-process senders: kill and rt_sigqueueinfo each reach kill_other.
+    for pat in (r"if args\.a1 as i64 != me && args\.a1 as i64 != vme && \(0\.\.=64\)\.contains\(&args\.a2\) \{\s*if let Some\(r\) = tasks::kill_other\(args\.a1 as i64, args\.a2\)",
+                r"tasks::kill_other\(target, args\.a2\)\.unwrap_or\(-crate::proc::ESRCH\)"):
+        if not re.search(pat, abi):
+            errs.append("kill/rt_sigqueueinfo: other-process path must call tasks::kill_other")
+    # Every other post_signal in the syscall layer is kernel-generated with a
+    # constant signal to the caller itself (SIGPIPE, SIGALRM) or in tests.
+    body = abi[: abi.find("\nmod tests {")] if "\nmod tests {" in abi else abi
+    for m in re.finditer(r"post_signal\(([^)]*)\)", body):
+        if m.group(1) not in ("sig, tid", "SIGPIPE, Some(self.active_tid", "SIGALRM, None", "&mut self, sig: u64, tid: Option<u64>"):
+            errs.append(f"post_signal({m.group(1)}): unchecked signal-delivery call site")
+    # Unimplemented senders must stay ENOSYS (no constant, so no dispatch).
+    for name in ("SYS_RT_TGSIGQUEUEINFO", "SYS_PIDFD_SEND_SIGNAL", "SYS_PIDFD_OPEN"):
+        if re.search(r"\b" + name + r"\b", abi):
+            errs.append(f"{name}: new signal sender must be classified and routed through self_signal_target/kill_other")
     single = fn_body(tasks, "kill_other", errs)
     if not re.search(r"let pid = resolve_vpid\(&s, cur.task.ns, pid\);\s*signal_real_pid\(cur, &mut s, pid, sig\)", single):
         errs.append("kill_other: must resolve a namespace-visible PID before delivery")
@@ -183,6 +215,13 @@ MUTANTS = [
     (OWN, "if !own_thread(tid.unwrap_or(active_tid)) {", "if false {", "tkill to a foreign tid"),
     (ABI, "(proc.pid, proc.vpid, proc.active_tid),", "(proc.pid, args.a1 as i64, proc.active_tid),", "self-signal ids taken from the request"),
     (ABI, "const SYS_CAPGET: u64 = 125;", "const SYS_CAPGET: u64 = 125;\nconst SYS_PIDFD_OPEN: u64 = 434;", "unclassified pid syscall"),
+    (ABI, "    let Some((sig, tid)) = signal_target(proc, args) else {\n        return 0;\n    };", "    let (sig, tid) = (args.a2, None);", "queue_self_signal bypasses signal_target"),
+    (ABI, "        let r = queue_self_signal(self, &kill);", "        self.post_signal(sig, None);\n        let r = 0;", "rt_sigqueueinfo posts without queue_self_signal"),
+    (ABI, "                tasks::kill_other(target, args.a2).unwrap_or(-crate::proc::ESRCH)", "                { cur_proc().lock().as_mut().map(|p| p.post_signal(args.a2, None)); 0 }", "rt_sigqueueinfo to another pid bypasses kill_other"),
+    (ABI, "            if let Some(r) = tasks::kill_other(args.a1 as i64, args.a2) {", "            if let Some(r) = Some(0) {", "kill to another pid bypasses kill_other"),
+    (ABI, "        if !me {\n            return if tgid <= 0", "        if false {\n            return if tgid <= 0", "rt_sigqueueinfo self path accepts any tgid"),
+    (ABI, "        self.post_signal(SIGPIPE, Some(self.active_tid));", "        self.post_signal(SIGPIPE, Some(self.active_tid));\n        self.post_signal(self.active_tid, None);", "new unchecked post_signal call site"),
+    (ABI, "const SYS_CAPGET: u64 = 125;", "const SYS_CAPGET: u64 = 125;\nconst SYS_RT_TGSIGQUEUEINFO: u64 = 297;", "rt_tgsigqueueinfo added unrouted"),
 ]
 
 

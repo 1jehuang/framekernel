@@ -358,6 +358,36 @@ mod kani_proofs {
         }
     }
 
+    /// Proof (rt_sigqueueinfo-to-self): `sys_rt_sigqueueinfo` only queues
+    /// when `me` (tgid is the caller's pid or vpid) and then re-enters
+    /// `queue_self_signal` as `kill(tgid, sig)`, i.e. this core with
+    /// `SYS_KILL`. The composed decision delivers only to the caller's own
+    /// process, never thread-directed, with the requested signal; tgid 0 or
+    /// any other tgid is never self-delivered (those go to `kill_other`).
+    /// rt_tgsigqueueinfo and pidfd_send_signal have no dispatch (ENOSYS).
+    #[kani::proof]
+    fn prove_sigqueueinfo_self_only_reaches_caller() {
+        let (tgid, sig): (u64, u64) = (kani::any(), kani::any());
+        let (pid, vpid, active): (i64, i64, u64) = (kani::any(), kani::any(), kani::any());
+        let other_thread: u64 = kani::any();
+        let own = |t: u64| t == active || t == other_thread;
+        let t = tgid as i64 as i32 as i64;
+        let me = t == pid || t == vpid;
+        let r = if me {
+            self_signal_target(SYS_KILL, (t as u64, sig, 0), (pid, vpid, active), own)
+        } else {
+            None
+        };
+        if let Some((s, tid)) = r {
+            assert!(t == pid || t == vpid);
+            assert!(s == sig && (1..=64).contains(&s) && tid.is_none());
+        }
+        // A real signal to a self tgid is always queued (no silent drop).
+        if me && (1..=64).contains(&sig) {
+            assert!(r == Some((sig, None)));
+        }
+    }
+
     /// Proof: a process in a tenant namespace (`ns != 0`) reaches a process
     /// in a different namespace only if that process is its own child; in
     /// particular it never reaches the session (ns 0) or a sibling tenant.

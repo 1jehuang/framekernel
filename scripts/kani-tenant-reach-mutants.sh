@@ -2,7 +2,7 @@
 # Kani mutation gate for the P1 tenant-reach harnesses:
 #   mounts.rs     prove_resolve_with_contained_symbolic, prove_resolve_private_store_only_via_tmpfs
 #   unix_sys.rs   prove_names_only_reach_same_ns (AF_UNIX connect/sendto, so SCM_RIGHTS)
-#   ownership.rs  prove_self_signal_only_reaches_own_threads (kill/tkill/tgkill/rt_sigqueueinfo)
+#   ownership.rs  prove_self_signal_only_reaches_own_threads (kill/tkill/tgkill), prove_sigqueueinfo_self_only_reaches_caller (rt_sigqueueinfo)
 # Runs on a SCRATCH copy (git archive HEAD), never the shared tree. Base must pass; every mutant must be KILLED.
 # usage: scripts/kani-tenant-reach-mutants.sh   (justrust hosted)
 set -u
@@ -17,7 +17,7 @@ run() { local log=$1; shift; local a=(); for h in "$@"; do a+=(--harness "$h"); 
   "${KANI[@]}" -p kernel --lib "${a[@]}" >"$log" 2>&1; }
 MOUNT=(prove_resolve_with_contained_symbolic prove_resolve_private_store_only_via_tmpfs)
 UNIX=(prove_names_only_reach_same_ns)
-SIG=(prove_self_signal_only_reaches_own_threads)
+SIG=(prove_self_signal_only_reaches_own_threads prove_sigqueueinfo_self_only_reaches_caller)
 rc=0
 run "$S/base.log" "${MOUNT[@]}" "${UNIX[@]}" "${SIG[@]}" && echo "BASE OK" || { echo "BASE FAIL"; tail -30 "$S/base.log"; exit 1; }
 for f in "${FILES[@]}"; do cp "$S/$f" "$S/$f.orig"; done
@@ -49,4 +49,6 @@ mut kill_any_pid $O SIG '            if !(target == 0 || target as i64 == pid ||
 mut tgkill_any_tgid $O SIG '            if tgid != pid && tgid != vpid {' '            if tgid != pid && tgid == vpid {'
 mut foreign_thread $O SIG '    if !own_thread(tid.unwrap_or(active_tid)) {' '    if !own_thread(active_tid) {'
 mut sig_zero $O SIG '    if !(1..=64).contains(&sig) {' '    if sig > 64 {'
+mut kill_drops_global_pid $O SIG '            if !(target == 0 || target as i64 == pid || target as i64 == vpid) {' '            if !(target == 0 || target as i64 == vpid) {'
+mut kill_thread_directed $O SIG '            (a2, None)' '            (a2, Some(active_tid))'
 exit $rc
