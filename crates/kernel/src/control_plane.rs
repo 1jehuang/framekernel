@@ -50,7 +50,9 @@ pub fn handle_http_request(
             Ok(pid) => pid,
             Err(_) => return pid_quota_response(),
         };
-        format!("{{\"ok\":true,\"op\":\"fork\",\"pid\":{}}}", child_pid)
+        // The tenant-visible id (its own pid space), never the host handle.
+        let vpid = procs.vpid(child_pid).unwrap_or(0);
+        format!("{{\"ok\":true,\"op\":\"fork\",\"pid\":{}}}", vpid)
     } else if first_line.starts_with("POST /exec") {
         // Enforce per-tenant PID quota before spawning a Ring 3 sandbox.
         let child_pid = match procs.spawn_root(TenantId(1), vfs.fork(), SandboxRng::from_hardware())

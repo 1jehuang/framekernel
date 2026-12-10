@@ -34,7 +34,12 @@ pub enum ProcState {
 }
 
 pub struct ProcessEntry {
+    /// Host-side handle (control plane only; never shown to the tenant).
     pub pid: Pid,
+    /// The id the tenant sees (`cgroup.procs`, fork replies): allocated from
+    /// the tenant's own [`crate::pid_space::PidSpace`], so it is a function of
+    /// that tenant's own spawn/fork history only (no cross-tenant pid channel).
+    pub vpid: Pid,
     pub ppid: Pid,
     pub tenant: TenantId,
     pub state: ProcState,
@@ -51,6 +56,10 @@ pub struct ProcessTable {
     entries_per_tenant: BTreeMap<TenantId, usize>,
     procs: BTreeMap<Pid, ProcessEntry>,
     running_per_tenant: BTreeMap<TenantId, usize>,
+    /// Per-tenant visible-id spaces. A tenant's space is dropped (reset) once
+    /// it holds no entry at all (running or zombie), so no visible id that
+    /// can still be named is ever reissued.
+    vpids: BTreeMap<TenantId, crate::pid_space::PidSpace>,
 }
 
 impl ProcessTable {
@@ -67,7 +76,25 @@ impl ProcessTable {
             max_pids_per_tenant,
             procs: BTreeMap::new(),
             running_per_tenant: BTreeMap::new(),
+            vpids: BTreeMap::new(),
         }
+    }
+
+    /// Next tenant-visible id of `tenant` (from its own space only).
+    fn alloc_vpid(&mut self, tenant: TenantId) -> Result<Pid, i64> {
+        let space = self
+            .vpids
+            .entry(tenant)
+            .or_insert_with(crate::pid_space::PidSpace::new);
+        match space.alloc() {
+            Some(v) => Ok(v as Pid),
+            None => Err(-EAGAIN),
+        }
+    }
+
+    /// The id `tenant`-side observers see for host handle `pid`.
+    pub fn vpid(&self, pid: Pid) -> Option<Pid> {
+        self.procs.get(&pid).map(|p| p.vpid)
     }
 
     #[inline]
@@ -87,12 +114,14 @@ impl ProcessTable {
         {
             return Err(-EAGAIN);
         }
+        let vpid = self.alloc_vpid(tenant)?;
         let pid = self.next_pid;
         self.next_pid += 1;
         self.procs.insert(
             pid,
             ProcessEntry {
                 pid,
+                vpid,
                 ppid: 0,
                 tenant,
                 state: ProcState::Running,
@@ -118,6 +147,10 @@ impl ProcessTable {
         {
             return Err(-EAGAIN);
         }
+        if self.procs.get(&parent_pid).and_then(|p| p.live.as_ref()).is_none() {
+            return Err(-ESRCH);
+        }
+        let vpid = self.alloc_vpid(tenant)?;
         let parent = self.procs.get_mut(&parent_pid).ok_or(-ESRCH)?;
         let (vfs, rng) = parent.live.as_mut().ok_or(-ESRCH)?;
         let child_vfs = vfs.fork();
@@ -129,6 +162,7 @@ impl ProcessTable {
             pid,
             ProcessEntry {
                 pid,
+                vpid,
                 ppid: parent_pid,
                 tenant,
                 state: ProcState::Running,
@@ -178,6 +212,9 @@ impl ProcessTable {
             if *count == 0 {
                 self.entries_per_tenant.remove(&tenant);
                 self.running_per_tenant.remove(&tenant);
+                // Session end for this tenant: nothing of it can be named any
+                // more, so its next visible id restarts at PID_BASE.
+                self.vpids.remove(&tenant);
             }
             self.procs.remove(&pid);
             Ok((pid, code))
@@ -212,7 +249,7 @@ impl ProcessTable {
             .procs
             .values()
             .filter(|p| p.tenant == tenant && p.state == ProcState::Running)
-            .map(|p| format!("{}", p.pid))
+            .map(|p| format!("{}", p.vpid))
             .collect();
         if pids.is_empty() {
             String::new()
@@ -386,6 +423,65 @@ mod tests {
         assert_eq!(table.wait4(p1, -1), Err(-ECHILD));
     }
 
+    /// C3 (docs/LEAN-RUST-LINK.md): a tenant's visible ids are a function of
+    /// its own spawn/fork history. Interleaving any number of a peer's forks
+    /// changes neither its ids nor its `cgroup.procs`.
+    #[test]
+    fn visible_pids_independent_of_peer_activity() {
+        use crate::pid_space::PID_BASE;
+        fn run(peer_forks: usize) -> (Vec<Pid>, String) {
+            let mut t = ProcessTable::new(64);
+            let (me, peer) = (TenantId(1), TenantId(2));
+            let p = t
+                .spawn_root(peer, CowVfs::new(4096), SandboxRng::from_hardware())
+                .unwrap();
+            let mut seen = Vec::new();
+            let r = t
+                .spawn_root(me, CowVfs::new(4096), SandboxRng::from_hardware())
+                .unwrap();
+            seen.push(t.vpid(r).unwrap());
+            for i in 0..4 {
+                for _ in 0..peer_forks {
+                    let c = t.fork_process(p).unwrap();
+                    t.exit_process(c, 0).unwrap();
+                    t.wait4(p, c as i64).unwrap();
+                }
+                let c = t.fork_process(r).unwrap();
+                seen.push(t.vpid(c).unwrap());
+                if i % 2 == 0 {
+                    t.exit_process(c, 0).unwrap();
+                    t.wait4(r, -1).unwrap();
+                }
+            }
+            (seen, t.render_cgroup_procs(me))
+        }
+        let base = run(0);
+        assert_eq!(base.0, (0..5).map(|k| (PID_BASE as Pid) + k).collect::<Vec<_>>());
+        for n in [1, 3, 17] {
+            assert_eq!(run(n), base, "peer_forks={n}");
+        }
+    }
+
+    #[test]
+    fn visible_pid_space_resets_only_when_tenant_holds_nothing() {
+        use crate::pid_space::PID_BASE;
+        let mut t = ProcessTable::new(8);
+        let me = TenantId(3);
+        let r = t
+            .spawn_root(me, CowVfs::new(4096), SandboxRng::from_hardware())
+            .unwrap();
+        let c = t.fork_process(r).unwrap();
+        t.exit_process(r, 0).unwrap();
+        // A zombie of `me` remains nameable: no reuse of its id.
+        t.exit_process(c, 0).unwrap();
+        t.wait4(r, c as i64).unwrap();
+        let r2 = t
+            .spawn_root(me, CowVfs::new(4096), SandboxRng::from_hardware())
+            .unwrap();
+        assert_eq!(t.vpid(r2), Some(PID_BASE as Pid + 2));
+        assert_ne!(t.vpid(r2), t.vpid(r));
+    }
+
     #[test]
     fn process_table_cpu_stat_saturates_without_charging_peers() {
         let mut table = ProcessTable::new(2);
@@ -437,7 +533,8 @@ mod tests {
         assert!(stat.contains("system_usec 300\n"));
 
         let procs = table.render_cgroup_procs(TenantId(9));
-        assert_eq!(procs, "1\n2\n");
+        // Visible ids from the tenant's own space (`pid_space::PID_BASE`).
+        assert_eq!(procs, "3000\n3001\n");
     }
 }
 
