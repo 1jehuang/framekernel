@@ -26,11 +26,11 @@ assert a in s, a; s=s.replace(a,b,1); open(p,'w').write(s)
 PY
   if run /tmp/rk-fdpath-$1.log; then echo "$1 SURVIVED"; rc=1; else echo "$1 KILLED"; fi
 }
-mut pair_no_unwind '                self.take(fa);
+[ -z "${ONLY_LATE:-}" ] && mut pair_no_unwind '                self.take(fa);
                 Err(full)' '                Err(full)'
-mut take_no_refund '        self.ledger.sub(sub);
+[ -z "${ONLY_LATE:-}" ] && mut take_no_refund '        self.ledger.sub(sub);
         Some(e)' '        Some(e)'
-mut install_uncharged '        if add > 0 && self.ledger.try_add(add).is_err() {' '        if add > 1 && self.ledger.try_add(add).is_err() {'
+[ -z "${ONLY_LATE:-}" ] && mut install_uncharged '        if add > 0 && self.ledger.try_add(add).is_err() {' '        if add > 1 && self.ledger.try_add(add).is_err() {'
 mut install_leaks_on_err '            return Err(e);
         }
         self.charged = charged;' '            self.ledger.add_forced(1);
@@ -43,4 +43,4 @@ mut pair_full_flag '            Err((_, full)) => {
                 Err(full)' '            Err((_, _full)) => {
                 self.take(fa);
                 Err(false)'
-exit $rc
+exit $rc  # ONLY_LATE=1 runs only the last three mutants
