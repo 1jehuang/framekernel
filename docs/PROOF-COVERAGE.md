@@ -283,10 +283,10 @@ Workers ran these with `verify-verus.sh --roots` or local Kani only; this record
 
 | Proof | Commit | Hosted replay | Gate |
 |---|---|---|---|
-| Verus `usercopy_remap` (span stays owned under concurrent remap: pin + shootdown + may_release, 5 mutants) | d1c2dcd1 | full `verify-verus.sh`: pending | `verify-verus` (all `crates/*/verus/*.rs` roots + MUTANTS) |
-| Verus `frame_compose` (frame lifetime composes DMA pin deferral, CoW sharer count, allocator dispatch, 12 mutant rows) | c2eb5199 | same | `verify-verus` |
-| Verus `rootset_note` K-c KPTI pair / entry-exit partner CR3 / AP start; `verify-ap-trampoline.py` | 5143221b, f129aa1e | same; trampoline in light gate | `verify-verus`, `verify-ap-trampoline` |
-| Verus `dev_retire` (IO-5), `dma_isolation` (IO-6), `usercopy_ac`, egress admission | fc3d9fcd, 2a8b206c, d507c4b6 | same | `verify-verus` |
+| Verus `usercopy_remap` (span stays owned under concurrent remap: pin + shootdown + may_release, 5 mutants) | d1c2dcd1 | no completed full-gate verdict recorded for `54b03783` | `verify-verus` (all `crates/*/verus/*.rs` roots + MUTANTS) |
+| Verus `frame_compose` (frame lifetime composes DMA pin deferral, CoW sharer count, allocator dispatch, 12 mutant rows) | c2eb5199 | full gate passed at `64ea4126` | `verify-verus` |
+| Verus `rootset_note` K-c KPTI pair / entry-exit partner CR3 / AP start; `verify-ap-trampoline.py` | 5143221b, f129aa1e | no completed full-gate verdict recorded for `5143221b`; trampoline in light gate | `verify-verus`, `verify-ap-trampoline` |
+| Verus `dev_retire` (IO-5), `dma_isolation` (IO-6), `usercopy_ac`, egress admission | fc3d9fcd, 2a8b206c, d507c4b6 | full gate passed at `64ea4126` (job `20261210T113612-jeremy-473989-11483`) | `verify-verus` |
 | Kani `prove_at_random_is_drawn_entropy`, `prove_every_generator_reseeded_after_copy`, `prove_import_boottime_never_regresses`, `prove_parse_sockaddr_total_and_exact`, `prove_spawn_attempt_conserves_every_path`, `prove_le_readers_total_and_exact`, `prove_cmsg_walk_in_bounds` | e121cd99, 52b2de6b, dd14f550, dbdcb304, 37b91f6c, f61b27cc | VERIFIED (justrust hosted, 0db890f3 tree) | `kani-safety-harnesses` (new), decoders also `kani-nopanic-mutants` |
 | Kani hal `prove_cow_break_never_exposes_shared_frame`, `prove_mem_quota_only_from_boot_only_variable` | 5d121dcd, b8ae3551 | VERIFIED (hosted) | `kani-safety-harnesses` |
 | Kani `prove_parse_sockaddr_un_total_and_bounded`, `prove_rollback_work_bounded_by_fds` | dbdcb304, e100f712 | CBMC OOM on hosted (~11 GiB); rerun on mem64 runner pending | `kani-safety-harnesses` (needs mem64 runner) |
