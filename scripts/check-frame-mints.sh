@@ -86,8 +86,13 @@ for missing in sorted(f for f in ALLOWED if not (Path(root) / f).is_file()):
     bad.append(f'{missing}: registered source file missing')
 def scan_error(exc):
     bad.append(f'{exc.filename}: could not enumerate source directory')
-paths = (Path(directory) / name for directory, _, files in os.walk(root, onerror=scan_error)
-         for name in files if name.endswith('.rs'))
+paths = []
+for directory, dirs, files in os.walk(root, onerror=scan_error):
+    for name in dirs:
+        path = Path(directory) / name
+        if path.is_symlink():
+            bad.append(f'{path.relative_to(root)}: symlink directory not inventoried')
+    paths.extend(Path(directory) / name for name in files if name.endswith('.rs'))
 for path in sorted(paths):
     f = path.relative_to(root).as_posix()
     if f == 'mm.rs':

@@ -41,6 +41,16 @@ class FrameMintInventory(unittest.TestCase):
                     else:
                         path.write_bytes(original)
 
+            linked = hal / 'linked'
+            target = root / 'extra'
+            target.mkdir()
+            (target / 'module.rs').write_text('fn mint() { let _ = mm::alloc_frame(); }')
+            linked.symlink_to(target, target_is_directory=True)
+            result = run()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('linked: symlink directory not inventoried', result.stdout)
+            linked.unlink()
+
             # An unreadable subtree is not an empty subtree. Privileged
             # runners may still enumerate it despite the mode bits.
             hidden = hal / 'unreadable'
