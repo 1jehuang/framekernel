@@ -75,7 +75,17 @@ pub open spec fn level(shift: u64) -> bool {
     requires level(shift), via_shared ==> write,
     ensures
         r != Step::Deny ==> pu(entry),
-        shift == 12 && !write && pu(entry) ==> r == Step::Allow,
+        !write ==> r == if !pu(entry) {
+            Step::Deny
+        } else if shift == 12 {
+            Step::Allow
+        } else if entry & 0x80u64 != 0 {
+            if shift == 39 { Step::Deny } else { Step::Allow }
+        } else if entry & 0x000f_ffff_ffff_f000u64 == 0 {
+            Step::Deny
+        } else {
+            Step::Descend { table: entry & 0x000f_ffff_ffff_f000u64, via_shared: false }
+        },
         r == Step::Allow ==> (!write || (entry & 2u64 != 0 && !via_shared)),
         r == Step::Allow || r == Step::CowShared ==> (shift == 12 || ((shift == 30 || shift == 21) && entry & 0x80u64 != 0)),
         r == Step::CowShared ==> write && (via_shared || (shift == 12 && entry & 0x0010_0000_0000_0800u64 == 0x0010_0000_0000_0800u64)),
