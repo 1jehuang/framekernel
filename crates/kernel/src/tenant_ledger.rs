@@ -557,7 +557,7 @@ mod kani_tenant_ledger {
     }
 
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(20)]
     fn prove_destroy_zeroes_only_that_tenant() {
         // `set_max` steps in the history cover arbitrary limits.
         let l = TenantLedger::new();
