@@ -3238,6 +3238,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let pids_bad = linux_abi::PIDS_AUDIT_MISMATCH.load(core::sync::atomic::Ordering::Relaxed);
     kprintln!("[rust-kernel] P3.2 pids teardown audit: {pids_bad} mismatched sessions");
     assert_eq!(pids_bad, 0, "pids charge leaked or double-released");
+    let kobjs = linux_abi::KOBJS.used();
+    kprintln!(
+        "[rust-kernel] P1 tenant destruction: {kobjs} kernel objects still charged after every session ended"
+    );
+    assert_eq!(kobjs, 0, "kernel-object charge survived tenant teardown");
     let (nmis, user_nmis) = hal::trap::nmi_counts();
     kprintln!("[rust-kernel] P0.5 NMI totals: {nmis} taken, {user_nmis} in Ring 3");
     let (win, at_entry, bad, none) = hal::trap::nmi_gs_counts();
