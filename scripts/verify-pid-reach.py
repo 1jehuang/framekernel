@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ABI = "crates/kernel/src/linux_abi.rs"
 TASKS = "crates/kernel/src/linux_abi/tasks.rs"
 OWN = "crates/kernel/src/ownership.rs"
+REACH = None  # mutant override of reach.rs text
 
 # Linux x86_64 syscalls taking a pid/tgid/tid argument.
 PID_NRS = {
@@ -176,16 +177,26 @@ def check(abi, tasks, own):
     for guard in ("p.proc.task.ns == ns && p.proc.task.pgid == group", "pid != cur.pid && n == ns && pgid == group", "signal_real_pid(cur, s, pid, sig)"):
         if guard not in group:
             errs.append("signal_group: missing same-namespace membership or checked delivery: " + guard)
+    # Typed admission (replaces the old lookup-then-may_reach regex): every
+    # side effect on another process lives in signal_reached, whose target is
+    # an ownership::Reached token (private field, minted only by the
+    # Verus-proved reach::reach). The lint pins only that the effects stay
+    # behind the token: rustc enforces the token itself.
     ko = fn_body(tasks, "signal_real_pid", errs)
-    reach = [x.start() for x in re.finditer(r"ownership::may_reach\(", ko)]
-    # Each lookup of the target (on another CPU, or parked) must be followed
-    # by may_reach before any use of that target.
-    looks = [x.start() for x in re.finditer(r"running_elsewhere\(|s\.parked\.get\(&pid\)", ko)]
-    for pat in (r"s\.doom\[", r"remote_sig\.entry", r"\.proc\s*\n?\s*\.sigact", r"s\.parked\.get_mut"):
-        for x in re.finditer(pat, ko):
-            a = max([l for l in looks if l < x.start()], default=-1)
-            if a < 0 or not any(a < p < x.start() for p in reach):
-                errs.append(f"kill_other: `{pat}` reachable without resolve_vpid + may_reach before it")
+    sr = fn_body(tasks, "signal_reached", errs)
+    sig_line = sr[: sr.find("{")]
+    if "t: crate::ownership::Reached" not in sig_line or "i64," in sig_line.replace(") -> i64", ""):
+        errs.append("signal_reached: target must be a Reached token, no raw pid parameter")
+    if not re.search(r"\{\s*let pid = t\.pid\(\);", sr) or sr.count("t.pid()") != 1:
+        errs.append("signal_reached: the target pid must come only from the token")
+    for pat in (r"s\.doom\[", r"mail\.post_signal", r"\.sigact", r"parked\.get_mut", r"kill_parked\(", r"post_signal\("):
+        if re.search(pat, ko):
+            errs.append(f"signal_real_pid: `{pat}` outside signal_reached bypasses the Reached token")
+    if ko.count("crate::ownership::reach(us, them)") != 2:
+        errs.append("signal_real_pid: running and parked targets must each be admitted by ownership::reach")
+    rs = (ROOT / "crates/kernel/src/reach.rs").read_text() if REACH is None else REACH
+    if not re.search(r"pub struct Reached \{\s*pid: i64,\s*\}", rs) or rs.count("Reached { pid") != 1:
+        errs.append("reach.rs: Reached must keep a private field and a single constructor in reach()")
     zb = ko.find("s.zombies")
     if zb >= 0 and "may_reach_zombie(" not in ko[zb: zb + 200]:
         errs.append("kill_other: zombie lookup must be filtered by may_reach_zombie")
@@ -206,7 +217,10 @@ MUTANTS = [
     (TASKS, "pid != cur.pid && n == ns && pgid == group", "pid != cur.pid && pgid == group", "PGID hits running peer namespace"),
     (ABI, "pid != 0 && pid != self.vpid {", "false {", "setpgid changes group on foreign pid request"),
     (TASKS, "z.1 == pid && crate::ownership::may_reach_zombie(us, pid, z.0, task_ns(s, z.0))", "z.1 == pid", "kill probes any zombie"),
-    (TASKS, "if !crate::ownership::may_reach(owner(cur), owner(&p.proc)) {", "if false {", "kill skips may_reach on parked task"),
+    (TASKS, "    let Some(t) = crate::ownership::reach(us, them) else {\n        return Some(-crate::proc::ESRCH);\n    };\n    Some(signal_reached(cur, s, t, None, sig))", "    s.parked.get_mut(&pid).expect(\"x\").proc.post_signal(sig, None);\n    Some(0)", "kill delivers to a parked task without a Reached token"),
+    (TASKS, "    let pid = t.pid();\n    if let Some(c) = running {", "    let pid = cur.task.parent;\n    if let Some(c) = running {", "signal_reached targets a pid not from the token"),
+    (TASKS, "    t: crate::ownership::Reached,\n    running", "    t: crate::ownership::Reached,\n    victim: i64,\n    running", "signal_reached gains a raw pid parameter"),
+    (TASKS, "            return Some(signal_reached(cur, s, t, Some(c), sig));", "            s.doom[c] = Some(pid);\n            return Some(signal_reached(cur, s, t, Some(c), sig));", "running kill dooms outside signal_reached"),
     (TASKS, ".position(|z| z.0 == me &&", ".position(|z| true &&", "wait reaps a foreign zombie"),
     (ABI, "if args.a1 == 0 || args.a1 == self.vpid as u64 {", "if true {", "getpgid answers for any pid"),
     (ABI, "if pid != 0 && pid != self.pid as u64 && pid != self.vpid as u64 {", "if false {", "prlimit64 on another pid"),

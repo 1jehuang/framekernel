@@ -2283,60 +2283,79 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
 }
 
 /// Deliver to an already-resolved global PID while holding the scheduler lock.
+/// Lookup and admission only: every side effect on the target happens in
+/// [`signal_reached`], which needs an `ownership::Reached` token that only
+/// the Verus-proved `ownership::reach` can mint (P1.3, typed).
 fn signal_real_pid(cur: &ProcessContext, s: &mut Sched, pid: i64, sig: u64) -> Option<i64> {
+    let us = crate::ownership::Owner {
+        pid: cur.pid,
+        ns: cur.task.ns,
+        parent: cur.task.parent,
+    };
     if !s.parked.contains_key(&pid) {
-        // Current on another CPU: no syscall may ever park it (a CPU hog),
-        // so its CPU's next Ring 3 tick retires it (Linux kill is async).
         let hit = running_elsewhere(&s.running, pid, hal::percpu::cpu_id());
         if let Some((c, (_, parent, _, (ns, _)))) = hit {
             let them = crate::ownership::Owner { pid, ns, parent };
-            let us = crate::ownership::Owner {
-                pid: cur.pid,
-                ns: cur.task.ns,
-                parent: cur.task.parent,
-            };
-            if !crate::ownership::may_reach(us, them) {
+            let Some(t) = crate::ownership::reach(us, them) else {
                 return Some(-crate::proc::ESRCH);
-            }
-            if sig == SIGKILL {
-                s.doom[c] = Some(pid);
-                // Ring 3 resched IPI runs the preempt hook now; if it races
-                // this lock, the CPU's next tick retires the task.
-                hal::percpu::send_resched_ipi_charged(c);
-            } else if sig != 0 {
-                // Its disposition lives on that CPU: queue the signal for
-                // its next syscall return or park (Linux kill is async).
-                s.mail.post_signal(pid, signal::sigbit(sig));
-            }
-            return Some(0);
+            };
+            return Some(signal_reached(cur, s, t, Some(c), sig));
         }
     }
     let Some(p) = s.parked.get(&pid) else {
         // P1.3: a zombie is reachable only like a live process; its
         // namespace is its (live) parent's, and an orphan's is unknown, so
         // only namespace 0 sees it. Another tenant's zombie is ESRCH, not 0.
-        let us = crate::ownership::Owner {
-            pid: cur.pid,
-            ns: cur.task.ns,
-            parent: cur.task.parent,
-        };
         let zombie = s.zombies.iter().any(|z| {
             z.1 == pid && crate::ownership::may_reach_zombie(us, pid, z.0, task_ns(s, z.0))
         });
         return Some(if zombie { 0 } else { -crate::proc::ESRCH });
     };
     // P1.3: another tenant's processes do not exist for this caller.
-    let owner = |q: &ProcessContext| crate::ownership::Owner {
-        pid: q.pid,
-        ns: q.task.ns,
-        parent: q.task.parent,
+    let them = crate::ownership::Owner {
+        pid: p.proc.pid,
+        ns: p.proc.task.ns,
+        parent: p.proc.task.parent,
     };
-    if !crate::ownership::may_reach(owner(cur), owner(&p.proc)) {
+    let Some(t) = crate::ownership::reach(us, them) else {
         return Some(-crate::proc::ESRCH);
+    };
+    Some(signal_reached(cur, s, t, None, sig))
+}
+
+/// The only cross-process signal side effect. It names its target solely
+/// through `t` (no raw pid parameter), so it can touch only a process the
+/// reach policy admitted. `running` is the CPU the target executes on, or
+/// `None` when it is parked.
+fn signal_reached(
+    cur: &ProcessContext,
+    s: &mut Sched,
+    t: crate::ownership::Reached,
+    running: Option<usize>,
+    sig: u64,
+) -> i64 {
+    let pid = t.pid();
+    if let Some(c) = running {
+        // Current on another CPU: no syscall may ever park it (a CPU hog),
+        // so its CPU's next Ring 3 tick retires it (Linux kill is async).
+        if sig == SIGKILL {
+            s.doom[c] = Some(pid);
+            // Ring 3 resched IPI runs the preempt hook now; if it races
+            // this lock, the CPU's next tick retires the task.
+            hal::percpu::send_resched_ipi_charged(c);
+        } else if sig != 0 {
+            // Its disposition lives on that CPU: queue the signal for
+            // its next syscall return or park (Linux kill is async).
+            s.mail.post_signal(pid, signal::sigbit(sig));
+        }
+        return 0;
     }
     if sig == 0 {
-        return Some(0);
+        return 0;
     }
+    let Some(p) = s.parked.get(&pid) else {
+        return -crate::proc::ESRCH;
+    };
     let h = p
         .proc
         .sigact
@@ -2347,7 +2366,7 @@ fn signal_real_pid(cur: &ProcessContext, s: &mut Sched, pid: i64, sig: u64) -> O
     let blocked = p.proc.all_threads_block(signal::sigbit(sig));
     if !(sig == SIGKILL || (h == signal::SIG_DFL && default_terminates(sig) && !blocked)) {
         if h == signal::SIG_IGN || (h == signal::SIG_DFL && !blocked) {
-            return Some(0);
+            return 0;
         }
         // Caught: queue it and wake the process out of an interruptible
         // wait (it re-issues the call, which sees the signal). A vfork
@@ -2364,7 +2383,7 @@ fn signal_real_pid(cur: &ProcessContext, s: &mut Sched, pid: i64, sig: u64) -> O
             // `enqueue` unblocks; `remove` would drop the root's BSP pin.
             s.rq.enqueue((pid, 0));
         }
-        return Some(0);
+        return 0;
     }
     kill_parked(
         s,
@@ -2372,7 +2391,7 @@ fn signal_real_pid(cur: &ProcessContext, s: &mut Sched, pid: i64, sig: u64) -> O
         sig,
         Some((cur.pid, cur.task.ns, no_child_wait(cur))),
     );
-    Some(0)
+    0
 }
 
 /// Publish a caller's new group before returning to userspace. While it is

@@ -46,6 +46,55 @@ pub fn may_reach(caller: Owner, target: Owner) -> bool {
     caller.ns == 0 || target.ns == caller.ns || target.parent == caller.pid
 }
 
+/// Proof that a caller passed [`may_reach`] for the process `pid`. The field
+/// is private to this module, so [`reach`] is the only constructor: any code
+/// holding a `Reached` (e.g. `linux_abi::tasks::signal_reached`, the only
+/// cross-process signal side effect) acts on a pid the policy admitted.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct Reached {
+    pid: i64,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// The pid a `Reached` token admits (spec view of the private field).
+pub closed spec fn reached_pid(r: Reached) -> i64 {
+    r.pid
+}
+
+} // verus!
+
+impl Reached {
+    /// The admitted pid; the only way to read it.
+    #[inline]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r == reached_pid(*self),
+    ))]
+    pub fn pid(&self) -> i64 {
+        self.pid
+    }
+}
+
+/// The only constructor of [`Reached`]: a token for `target.pid` iff the
+/// policy admits it. A tenant never obtains a token for another tenant's
+/// non-child process (`lemma_tenant_isolated`).
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.is_some() == reach_spec(caller.ns, caller.pid, target.ns, target.parent),
+        r.is_some() ==> reached_pid(r.unwrap()) == target.pid,
+        caller.ns != 0 && target.ns != caller.ns && target.parent != caller.pid ==> r.is_none(),
+))]
+pub fn reach(caller: Owner, target: Owner) -> Option<Reached> {
+    if may_reach(caller, target) {
+        Some(Reached { pid: target.pid })
+    } else {
+        None
+    }
+}
+
 /// May `caller` reach zombie `pid` whose parent is `parent`? A zombie's
 /// namespace is taken from its live parent (`parent_ns`); an orphan's is
 /// unknown, so only namespace 0 or the parent itself reaches it (fail

@@ -632,6 +632,8 @@ MUTANTS=(
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|    if v2 != 0 {|    if v1 == 0 \&\& v2 != 0 {|ACPI 1.0 RSDP preferred over 2.0"
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|    caller.ns == 0 |    caller.ns < 2 |tenant namespace 1 reaches every process"
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|caller.pid == parent,|parent != 0,|orphaned zombie visible to other tenants"
+  "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|        Some(Reached { pid: target.pid })|        Some(Reached { pid: caller.pid })|reach token admits the caller pid"
+  "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|    if may_reach(caller, target) {|    if true {|reach token minted without the policy"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    if !acked |    if false |unmap reclaims a frame after an unacknowledged shootdown"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    if !acked \|\| entry \& (FLAG_PRESENT \| FLAG_PROT_NONE) == 0 {|    if !acked \|\| entry \& FLAG_PRESENT == 0 {|munmap of a PROT_NONE leaf leaks its frame"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    ok \&\& leaf_root == ack_root \&\& leaf_seq < ack_seq|    ok \&\& leaf_seq < ack_seq|flush for another root retires a stale leaf"
