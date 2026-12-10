@@ -613,3 +613,34 @@ fn prove_failed_copy_leaks_no_prefix() {
         assert_eq!(dst, before);
     }
 }
+
+/// A reader failure matters exactly when the software walk reaches it.
+/// Compare the full three-way result, not just an allowed/denied bit.
+#[kani::proof]
+#[kani::unwind(6)]
+fn prove_missing_table_read_preserves_earlier_terminal_decisions() {
+    let addr: u64 = kani::any();
+    let write: bool = kani::any();
+    let entries: [u64; 4] = kani::any();
+    let missing: usize = kani::any();
+    kani::assume(is_valid_user_range(addr, 1) && missing < 4);
+    let mut baseline = 0usize;
+    let expected = user_page_access(ROOT, addr, write, |_, _| {
+        let e = entries[baseline];
+        baseline += 1;
+        Some(e)
+    });
+    let mut calls = 0usize;
+    let observed = user_page_access(ROOT, addr, write, |_, _| {
+        let i = calls;
+        calls += 1;
+        if i == missing { None } else { Some(entries[i]) }
+    });
+    if missing < baseline {
+        assert_eq!(observed, Access::Denied);
+        assert_eq!(calls, missing + 1);
+    } else {
+        assert_eq!(observed, expected);
+        assert_eq!(calls, baseline);
+    }
+}
