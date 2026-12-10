@@ -12,6 +12,8 @@ jobs:
           persist-credentials: false
           # The checklist cites historical commits, not just the tip.
           fetch-depth: 0
+      - name: Test Lean axiom transcript acceptance without fetching dependencies
+        run: python3 -B scripts/test-lean-audit-output.py -v
       - name: Check generated billing and HAL cost models against Rust sources
         run: |
           python3 -B scripts/cost_lean.py --check
