@@ -6,7 +6,7 @@ from pathlib import Path
 
 def events(path):
     with path.open('rb') as log:
-        return [line.rstrip().decode('ascii') for line in log
+        return [line.removesuffix(b'\n').removesuffix(b'\r').decode('ascii') for line in log
                 if line.startswith((b'LIVE-', b'WORKER-XBOOT-', b'XBOOT-LOCAL-IMPORT', b'XBOOT-IMPORT'))]
 
 
