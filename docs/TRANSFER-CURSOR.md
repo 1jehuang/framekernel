@@ -68,3 +68,11 @@ all four observed positions ended at 65,536. Both one-implicit modes and
 the single-call cursor fixture passed on the same EFI. This run used
 distinct source and destination files in one direction; it does not test
 opposite-direction acquisition or establish `sendfile` behavior.
+
+`crates/usertest/reversed_copy.c` exercises the opposite order: the parent
+copies A to B while the child copies B to A using the same two open file
+descriptions. In three two-vCPU boots, each of the 1,024 calls returned 8,
+the child exited normally, and both positions ended at 8,192. Three native
+Linux trials also completed the calls but ended below 8,192. The exact-offset
+assertion is a guest policy check, not a native Linux conformance requirement.
+This tests bounded progress in the observed runs, not all thread schedules.
