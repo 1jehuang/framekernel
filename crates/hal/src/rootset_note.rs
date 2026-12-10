@@ -16,9 +16,24 @@
 //!   `tlb::hw::adopt_kernel_root` (the kernel root), and the live-CR3
 //!   rewrites `Cr3Reload`, `paging::cr3_noflush_cycles` and the two in
 //!   `cost_profile`. Precondition `r == kernel || r == cur`; that each site
-//!   meets it is audited, not machine-checked. The KPTI kernel/user partner
-//!   switches in `trap.rs`/`syscall.rs` entry assembly and the AP trampoline
-//!   in `smp.rs` are NOT modeled;
+//!   meets it is audited, not machine-checked;
+//! - `Publish`: `publish_cr3_pair` (via `switch_pml4` after its `write_cr3`,
+//!   or `sync_cr3_pair` after a raw load) stores the live root's KPTI
+//!   (kernel, user) pair in `EntryCpu.kcr3/ucr3` and the TSS slot block;
+//! - `Entry`: a KPTI partner switch in the `trap.rs`/`syscall.rs` entry or
+//!   exit assembly. `scripts/verify-entry-asm.py` proves (on the built
+//!   binary) that every such `mov cr3` loads one of those two published
+//!   slots, so it loads a half of `pair`. Enabled only at a Ring 3
+//!   transition: with no `note` in flight and the pair published since the
+//!   last root load (a Ring 0 interrupt or NMI inside `switch_pml4` keeps
+//!   or restores the entry CR3, also proved there). Both halves map the same
+//!   user tables, so their translations are attributed to `pair`;
+//! - AP trampoline (`smp.rs` boot page): an AP starts with `cur == boot`,
+//!   the mailbox CR3 (`init_ap`). `boot` is the BSP's root at bring-up (the
+//!   kernel root or the firmware bootstrap root, which `adopt_kernel_root`
+//!   later replaces). Only its trampoline load is exempt from advertisement
+//!   (it is not a tenant root, so no root-scoped shootdown targets it); a
+//!   later `note` of the same root is advertised like any other;
 //! - `Prune`: a full flush of every PCID, then any slot writes and overflow
 //!   clear satisfying exactly the Verus-proved postcondition of
 //!   `rootset_plan::prune_plan` on the current slots, `cur` and `last`.
@@ -29,8 +44,10 @@
 //! flag therefore targets this CPU (`rootset_plan::may_hold`), and the Kani
 //! torn-scan harness covers a scan concurrent with a prune.
 //!
-//! Not covered: the entry-assembly and trampoline CR3 writes above, the
-//! claim that a full flush empties every PCID (hardware), sequential
+//! Also proved: the root an entry stub can load is the live root, so it is
+//! advertised whenever it is tracked (`lemma_entry_root_advertised`).
+//!
+//! Not covered: the claim that a full flush empties every PCID (hardware), sequential
 //! consistency of the atomics, and the per-site raw-load audit above.
 #![cfg(verus_keep_ghost)]
 #![allow(unused)]
@@ -50,6 +67,12 @@ pub struct Cpu {
     /// Roots whose translations this CPU may cache.
     pub cached: Set<u64>,
     pub pc: Pc,
+    /// Root whose KPTI pair the entry stubs load (0: none published).
+    pub pair: u64,
+    /// `pair` was published since the last root load.
+    pub published: bool,
+    /// The AP trampoline's mailbox root (kernel or firmware bootstrap root).
+    pub boot: u64,
 }
 
 pub open spec fn adv(s: Cpu, r: u64) -> bool {
@@ -61,7 +84,9 @@ pub open spec fn tracked(r: u64, kernel: u64) -> bool { r != 0 && r != kernel }
 pub open spec fn inv(s: Cpu, kernel: u64) -> bool {
     &&& s.slots.len() == SLOTS
     &&& s.cached.contains(s.cur)
-    &&& forall|r: u64| #[trigger] s.cached.contains(r) && tracked(r, kernel) ==> adv(s, r)
+    &&& forall|r: u64| #[trigger] s.cached.contains(r) && tracked(r, kernel) && r != s.boot
+            ==> adv(s, r)
+    &&& s.published ==> s.pair == s.cur
     &&& match s.pc {
         Pc::Idle => true,
         Pc::Begun(r) => s.last == r && tracked(r, kernel),
@@ -77,6 +102,8 @@ pub enum Ev {
     Load,
     RawLoad(u64),
     Prune { snap: [u64; SLOTS], plan: [Option<u64>; SLOTS], clear: bool },
+    Publish,
+    Entry,
 }
 
 /// `prune_plan`'s proved postcondition, taken as the only knowledge of the
@@ -104,6 +131,8 @@ pub open spec fn enabled(s: Cpu, e: Ev, kernel: u64) -> bool {
         Ev::RawLoad(r) => r == kernel || r == s.cur,
         Ev::Prune { snap, plan, clear } =>
             snap@ == s.slots && plan_ok(snap, plan, clear, s.cur, s.last, kernel),
+        Ev::Publish => s.pc == Pc::Idle,
+        Ev::Entry => s.pc == Pc::Idle && s.published,
     }
 }
 
@@ -117,15 +146,19 @@ pub open spec fn step(s: Cpu, e: Ev) -> Cpu {
         Ev::Full => Cpu { ovf: true, pc: Pc::Done(s.last), ..s },
         Ev::Load => {
             let r = s.pc->Done_0;
-            Cpu { cur: r, cached: s.cached.insert(r), pc: Pc::Idle, ..s }
+            Cpu { cur: r, cached: s.cached.insert(r), pc: Pc::Idle, published: false, ..s }
         },
-        Ev::RawLoad(r) => Cpu { cur: r, cached: s.cached.insert(r), ..s },
+        Ev::RawLoad(r) => Cpu {
+            cur: r, cached: s.cached.insert(r), published: s.published && r == s.cur, ..s
+        },
         Ev::Prune { snap, plan, clear } => Cpu {
             slots: Seq::new(SLOTS as nat, |i: int| applied(snap, plan, i)),
             ovf: if clear { false } else { s.ovf },
             cached: Set::empty().insert(s.cur),
             ..s
         },
+        Ev::Publish => Cpu { pair: s.cur, published: true, ..s },
+        Ev::Entry => if s.pair == 0 { s } else { Cpu { cached: s.cached.insert(s.pair), ..s } },
     }
 }
 
@@ -164,7 +197,7 @@ pub proof fn lemma_step(s: Cpu, e: Ev, kernel: u64)
             if s.slots[j] == 0 {
                 assert(t.slots[j] == s.last);
                 assert forall|r: u64| #[trigger] t.cached.contains(r) && tracked(r, kernel)
-                    implies adv(t, r) by {
+                    && r != t.boot implies adv(t, r) by {
                     if !s.ovf {
                         let i = choose|i: int| 0 <= i < SLOTS && s.slots[i] == r;
                         assert(i != j);
@@ -178,7 +211,7 @@ pub proof fn lemma_step(s: Cpu, e: Ev, kernel: u64)
         Ev::RawLoad(r) => {}
         Ev::Prune { snap, plan, clear } => {
             assert forall|r: u64| #[trigger] t.cached.contains(r) && tracked(r, kernel)
-                implies adv(t, r) by {
+                && r != t.boot implies adv(t, r) by {
                 assert(r == s.cur);
                 lemma_prune_keeps(s, snap, plan, clear, kernel, r);
             }
@@ -188,16 +221,23 @@ pub proof fn lemma_step(s: Cpu, e: Ev, kernel: u64)
                 Pc::Done(r) => { lemma_prune_keeps(s, snap, plan, clear, kernel, r); }
             }
         }
+        Ev::Publish => {}
+        Ev::Entry => {}
+    }
+}
+
+/// AP trampoline: the AP runs on the mailbox root `boot`, empty set, no
+/// pair published yet (the BSP is `init_ap(kernel, kernel)`).
+pub open spec fn init_ap(kernel: u64, boot: u64) -> Cpu {
+    Cpu {
+        slots: Seq::new(SLOTS as nat, |i: int| 0u64), ovf: false, last: 0,
+        cur: boot, cached: Set::empty().insert(boot), pc: Pc::Idle,
+        pair: 0, published: false, boot,
     }
 }
 
 /// Boot: CPU running on the kernel root, empty set.
-pub open spec fn init(kernel: u64) -> Cpu {
-    Cpu {
-        slots: Seq::new(SLOTS as nat, |i: int| 0u64), ovf: false, last: 0,
-        cur: kernel, cached: Set::empty().insert(kernel), pc: Pc::Idle,
-    }
-}
+pub open spec fn init(kernel: u64) -> Cpu { init_ap(kernel, kernel) }
 
 pub open spec fn valid(s: Cpu, evs: Seq<Ev>, kernel: u64) -> bool
     decreases evs.len(),
@@ -212,20 +252,42 @@ pub open spec fn run(s: Cpu, evs: Seq<Ev>) -> Cpu
     if evs.len() == 0 { s } else { step(run(s, evs.drop_last()), evs.last()) }
 }
 
-/// K-c publication refinement: on every permitted trace, every root this
-/// CPU may cache is advertised to remote shootdown initiators.
-pub proof fn lemma_cached_roots_advertised(kernel: u64, evs: Seq<Ev>)
-    requires valid(init(kernel), evs, kernel),
+/// K-c publication refinement: on every permitted trace from any CPU's
+/// start (BSP, or an AP out of the trampoline on mailbox root `boot`), every
+/// tenant root this CPU may cache is advertised to remote shootdown
+/// initiators.
+pub proof fn lemma_cached_roots_advertised(kernel: u64, boot: u64, evs: Seq<Ev>)
+    requires valid(init_ap(kernel, boot), evs, kernel),
     ensures
-        inv(run(init(kernel), evs), kernel),
-        forall|r: u64| #[trigger] run(init(kernel), evs).cached.contains(r) && tracked(r, kernel)
-            ==> adv(run(init(kernel), evs), r),
+        inv(run(init_ap(kernel, boot), evs), kernel),
+        run(init_ap(kernel, boot), evs).boot == boot,
+        forall|r: u64| #[trigger] run(init_ap(kernel, boot), evs).cached.contains(r)
+            && tracked(r, kernel) && r != boot ==> adv(run(init_ap(kernel, boot), evs), r),
     decreases evs.len(),
 {
     if evs.len() > 0 {
-        lemma_cached_roots_advertised(kernel, evs.drop_last());
-        lemma_step(run(init(kernel), evs.drop_last()), evs.last(), kernel);
+        lemma_cached_roots_advertised(kernel, boot, evs.drop_last());
+        lemma_step(run(init_ap(kernel, boot), evs.drop_last()), evs.last(), kernel);
     }
+}
+
+/// KPTI partner switches: whenever an entry/exit stub may run (Ring 3
+/// transition), the root whose pair it loads is the live root and, if it
+/// is a tenant root, advertised; the switch caches no new root.
+pub proof fn lemma_entry_root_advertised(kernel: u64, boot: u64, evs: Seq<Ev>)
+    requires
+        valid(init_ap(kernel, boot), evs, kernel),
+        enabled(run(init_ap(kernel, boot), evs), Ev::Entry, kernel),
+    ensures ({
+        let s = run(init_ap(kernel, boot), evs);
+        &&& s.pair == s.cur
+        &&& tracked(s.pair, kernel) && s.pair != boot ==> adv(s, s.pair)
+        &&& step(s, Ev::Entry).cached == s.cached
+    }),
+{
+    lemma_cached_roots_advertised(kernel, boot, evs);
+    let s = run(init_ap(kernel, boot), evs);
+    assert(s.cached.insert(s.pair) =~= s.cached);
 }
 
 } // verus!
