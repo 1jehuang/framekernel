@@ -1741,7 +1741,7 @@ impl VfsState {
             };
             if t.orphans.remove(&o.name).is_some() {
                 if let Some(c) = self.charges.remove(&o.name) {
-                    self.delta_bytes -= c;
+                    self.delta_bytes = crate::link_charge::drop_step(self.delta_bytes, c, None).0;
                 }
             }
         }
