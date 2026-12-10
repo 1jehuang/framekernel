@@ -1,7 +1,14 @@
 """Require one bounded post-teardown DMA ledger in the guest verdict."""
 import re, sys
 with open(sys.argv[1], 'rb') as stream:
-    rows = [line.split() for line in stream if line.startswith(b'[verdict] ')]
+    rows = []
+    for line in stream:
+        if not line.startswith(b'[verdict] '):
+            continue
+        body = line[:-1].removesuffix(b'\r')
+        if not line.endswith(b'\n') or b'\r' in body:
+            sys.exit('FAIL: malformed DMA verdict record framing')
+        rows.append(body.split())
 fields = [field for row in rows for field in row if field.startswith(b'dma_ledger=')]
 if len(rows) != 1 or len(fields) != 1:
     sys.exit('FAIL: expected one verdict with one DMA ledger')

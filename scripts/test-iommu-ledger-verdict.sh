@@ -18,6 +18,12 @@ check() {
   if [[ $rc != "$1" ]] || ! grep -Fq "$3" "$d/output"; then cat "$d/output" >&2; return 1; fi
 }
 good='[verdict] dma_ledger=64/4096'
+for ending in '' $'\r' $'\r\r\n'; do
+  printf '%s%s' "$good" "$ending" > "$d/torn"
+  if python3 scripts/check-dma-ledger.py "$d/torn"; then exit 1; fi
+done
+printf '%s\r\n' "$good" > "$d/framed"
+python3 scripts/check-dma-ledger.py "$d/framed"
 check 0 "$good" '64/4096'
 check 0 '[verdict] dma_ledger=0/1' '0/1'
 check 0 '[verdict] dma_ledger=0/18446744073709551615' '0/18446744073709551615'
