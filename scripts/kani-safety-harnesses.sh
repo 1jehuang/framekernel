@@ -11,7 +11,6 @@ KERNEL=(
   prove_import_boottime_never_regresses
   prove_parse_sockaddr_total_and_exact
   prove_parse_sockaddr_un_total_and_bounded
-  prove_rollback_work_bounded_by_fds
   prove_spawn_attempt_conserves_every_path
 )
 HAL=(

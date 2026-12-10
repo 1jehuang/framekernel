@@ -10,7 +10,9 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const OWNER: usize = 8;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const TAG: usize = 32;
 
 /// Length of the sealed image for a `body` of `body_len` bytes, or `None`
@@ -78,7 +80,7 @@ pub fn origin(body_len: usize, i: usize) -> Origin {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
     r.is_some() == (body_len + 40 <= limit),
-    r.is_some() ==> r.unwrap() == (body_len, body_len + 8),
+    r.is_some() ==> r.unwrap() == (body_len, (body_len + 8) as usize),
 ))]
 pub fn roundtrip(body_len: usize, limit: usize) -> Option<(usize, usize)> {
     match sealed_len(body_len, limit) {
