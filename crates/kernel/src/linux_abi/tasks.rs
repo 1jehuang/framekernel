@@ -1432,6 +1432,11 @@ pub(super) fn current_mono_lag() -> u64 {
     cur_proc().lock().as_ref().map_or(0, |p| p.mono_lag)
 }
 
+/// `boot_lag` of the current process (0 if none). Same locking rule.
+pub(super) fn current_boot_lag() -> u64 {
+    cur_proc().lock().as_ref().map_or(0, |p| p.boot_lag)
+}
+
 pub(super) mod lease;
 mod live_snapshot;
 pub(super) use live_snapshot::{
@@ -1441,11 +1446,6 @@ pub(super) use live_snapshot::{
 
 pub(super) fn user_to_sched(t: Timeout) -> Timeout {
     match t {
-/// `boot_lag` of the current process (0 if none). Same locking rule.
-pub(super) fn current_boot_lag() -> u64 {
-    cur_proc().lock().as_ref().map_or(0, |p| p.boot_lag)
-}
-
         Timeout::At(d) => Timeout::At(d.saturating_sub(USER_CLOCK_OFFSET)),
         t => t,
     }
@@ -1885,12 +1885,12 @@ fn spawn_child_context_with(
     child.task.pgid = parent.task.pgid;
     child.task.parent = parent.pid;
     child.task.ns = parent.task.ns;
+    child.boot_lag = parent.boot_lag;
     Ok(child)
 }
 
 /// A vfork child is done with the borrowed address space (exec or exit):
 /// the shared mm needs no handback; wake the parent.
-    child.boot_lag = parent.boot_lag;
 fn release_vfork(s: &mut Sched, child: &mut ProcessContext) {
     if let Some(pp) = child.task.vfork_parent.take() {
         s.rq.wake(WaitOn::VforkDone(child.pid));
