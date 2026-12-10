@@ -37,3 +37,6 @@ nmi-user-test = ["hal/nmi-user-test"]
 kpti-fatal-test = ["hal/kpti-fatal-test"]
 # Overflow the BSP boot stack instead (also exits 0x10 on the guard #DF).
 stack-guard-test-boot = ["hal/stack-guard-test"]
+
+[dev-dependencies]
+libc = "0.2"
