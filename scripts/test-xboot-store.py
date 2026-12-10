@@ -58,6 +58,17 @@ class Publication(unittest.TestCase):
         self.root = Path(temp.name) / 'store'
         self.old = store.publish(self.root, 'ws', b'old')
 
+    def test_shared_object_survives_independent_head_rollback(self):
+        peer = store.publish(self.root, 'peer', b'old')
+        self.assertEqual(peer, self.old)
+        left = store.publish(self.root, 'ws', b'left', self.old)
+        self.assertEqual(store.read(self.root, 'peer'), b'old')
+        store.publish(self.root, 'peer', b'right', peer)
+        self.assertEqual(store.publish(self.root, 'ws', b'old', left), self.old)
+        self.assertEqual(store.read(self.root, 'ws'), b'old')
+        self.assertEqual(store.read(self.root, 'peer'), b'right')
+        self.assertEqual(store.verified(self.root, left), b'left')
+
     def test_would_block_is_not_snapshot_eof(self):
         objects = self.root / 'objects'
         before = set(objects.iterdir())
