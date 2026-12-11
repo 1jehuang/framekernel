@@ -39,7 +39,7 @@ assert s.count(a) == 1
 s = s.replace(a, "if leaf_entry_in(m, root, start + (i as u64) * 0x1000).is_some() || leaf_live(m.read(table, first + i))")'
 mut M3 cost_move_page_bounded crates/hal/src/paging.rs '
 a = "let leaf = m.read(st, p1_index(src));"
-assert s.count(a) == 1; s = s.replace(a, "let _ = leaf_entry_in(m, root, dst);\n        " + a)'
+assert s.count(a) == 1; s = s.replace(a, "let _ = m.read(st, p1_index(src));\n        " + a)'
 mut M4 cost_leaf_entry_read_only crates/hal/src/pt_core.rs '
 a = "pub(crate) fn leaf_entry_in<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> Option<u64> {\n"
 assert s.count(a) == 1; s = s.replace(a, a + "    let _ = walk_to_l1(m, root, vaddr);\n")'
