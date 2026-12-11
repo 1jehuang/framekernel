@@ -118,7 +118,132 @@ fn prove_fd_records_index_in_bounds() {
     }
 }
 
-// Not proved here: `reserve_thread_ids` (thread-id table). Even a 16-byte
-// symbolic header with no B-tree insert reachable runs CBMC out of memory
-// on the BTreeMap code; it stays covered by host tests
-// (`threads_roundtrip_and_reject_forgeries`) and the Verus `threads_count`.
+/// State blob: arbitrary bytes for up to one signal action never panic;
+/// an accepted blob holds every word `apply_state` reads, user cursors,
+/// a user (or no) clear-tid word, user/SIG_DFL/SIG_IGN handlers, a positive
+/// i32 group and a non-negative source BOOTTIME.
+#[kani::proof]
+#[kani::unwind(3)]
+fn prove_state_check_total() {
+    const N: usize = (STATE_WORDS + 4 + 2) * 8;
+    let buf: [u8; N] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= N);
+    let nact: usize = kani::any();
+    kani::assume(nact <= 1 || nact == ip::MAX_SIGACTS + 1);
+    let b = &buf[..len];
+    if let Some(h) = state_check(b, nact) {
+        assert!(nact <= ip::MAX_SIGACTS);
+        assert!(len % 8 == 0 && len / 8 >= STATE_WORDS + 4 * nact);
+        assert!(word(b, 0) <= hal::uaccess::USER_MAX && word(b, 1) <= hal::uaccess::USER_MAX);
+        assert!(word(b, 2) <= i64::MAX as u64);
+        let w4 = word(b, 4);
+        assert!(w4 == 0 || privilege::is_user_return_rip(w4));
+        for i in 0..nact {
+            let h = word(b, STATE_WORDS + 4 * i);
+            assert!(h <= 1 || privilege::is_user_return_rip(h));
+        }
+        assert!(h.pgid.is_none_or(|g| (1..=i32::MAX as i64).contains(&g)));
+        assert!(h.src_boot.is_none_or(|t| t <= i64::MAX as u64));
+    }
+}
+
+/// Thread ids: any index into any blob and record size never panics or
+/// overflows, and an accepted id is a valid Linux tid read from the slot
+/// the layout names.
+#[kani::proof]
+fn prove_thread_blob_tid_total() {
+    let buf: [u8; 24] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= buf.len());
+    let (n, i): (usize, usize) = kani::any();
+    if let Some(t) = thread_blob_tid(&buf[..len], n, i) {
+        assert!(t >= 1 && t <= i32::MAX as u64);
+        let at = if i == 0 { 0 } else { (i - 1) * n + 8 };
+        assert!(at + 8 <= len && word(&buf[at..], 0) == t);
+    }
+}
+
+/// `threads_count` justifies the blob walk in `reserve_thread_ids` and
+/// `apply_threads`: every id slot `0..=k` and every record is in bounds.
+#[kani::proof]
+fn prove_threads_count_bounds_records() {
+    let (len, n): (usize, usize) = kani::any();
+    kani::assume(n > 0);
+    if let Some(k) = ip::threads_count(len, n) {
+        assert!(k <= ip::MAX_IMAGE_THREADS && len >= 8);
+        assert_eq!(len - 8, k * n);
+    }
+}
+
+/// Thread record header: arbitrary bytes of any length never panic; an
+/// accepted record has a valid tid, a user clear-tid pointer, u32 flags,
+/// never blocks SIGKILL/SIGSTOP, and is either runnable with no deadline
+/// or parked on an aligned, non-null user futex word.
+#[kani::proof]
+fn prove_thread_rec_check_total() {
+    const N: usize = THREAD_WORDS * 8 + 8;
+    let buf: [u8; N] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= N);
+    if let Some(r) = thread_rec_check(&buf[..len]) {
+        assert!(len >= THREAD_WORDS * 8);
+        assert!(r.tid >= 1 && r.tid <= i32::MAX as u64);
+        assert!(r.child_tidptr <= hal::uaccess::USER_MAX && r.flags <= u32::MAX as u64);
+        assert!(r.sig_blocked & ((1 << 8) | (1 << 18)) == 0);
+        match r.futex {
+            None => assert!(r.park_wire == NO_DEADLINE),
+            Some(u) => assert!(u != 0 && u % 4 == 0 && u <= hal::uaccess::USER_MAX),
+        }
+    }
+}
+
+/// Object record header: arbitrary bytes never panic; an accepted header
+/// carries a kind `obj_kind` admits and a payload within that kind's bound,
+/// borrowed from inside the blob.
+#[kani::proof]
+#[kani::unwind(2)]
+fn prove_obj_header_total() {
+    const N: usize = 5 * 8 + 2;
+    let buf: [u8; N] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= N);
+    let mut r = Rd::new(&buf[..len]);
+    if let Some((kind, a, b, c, data)) = obj_header(&mut r) {
+        let k = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        assert_eq!(ip::obj_kind(k, a, b, c, data.is_empty()), Some(kind));
+        assert!(data.len() <= obj_data_max(k));
+        assert!(r.i == 40 + data.len() && r.i <= len);
+    }
+}
+
+/// FD blob header and records: arbitrary bytes never panic; the count is
+/// bounded, an accepted record indexes the table in bounds with a 0/1
+/// close-on-exec word, and file kinds carry an absolute NUL-free path.
+#[kani::proof]
+#[kani::unwind(4)]
+fn prove_fd_blob_records_total() {
+    const N: usize = 6 * 8 + 2;
+    let buf: [u8; N] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= N);
+    let mut r = Rd::new(&buf[..len]);
+    if kani::any() {
+        if let Some((cwd, n)) = fd_table_header(&mut r) {
+            assert!(n <= MAX_FDS && cwd.starts_with('/') && !cwd.contains('\0'));
+        }
+    } else if let Some(rec) = fd_record(&mut r) {
+        assert!(rec.fd < MAX_FDS && r.i <= len);
+        let file = rec.kind == FD_FILE || rec.kind == FD_FILE_OFD || rec.kind == FD_ORPHAN;
+        assert_eq!(rec.path.is_some(), file);
+        if let Some(p) = rec.path {
+            assert!(p.starts_with('/') && !p.contains('\0'));
+        }
+    }
+}
+
+// The B-tree/Arc parts of the apply loops (duplicate-tid detection, object
+// graph assembly, VFS handle resolution) are not run under Kani (CBMC runs
+// out of memory on BTreeMap/Arc). Every untrusted word they consume first
+// passes one of the total validators proved above; the remaining logic is
+// covered by host tests (`threads_roundtrip_and_reject_forgeries` etc.).

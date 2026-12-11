@@ -215,12 +215,51 @@ fn state_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
 /// whose clock is behind it: the lag then wraps (a lead; every user of
 /// `mono_lag` is wrapping arithmetic).
 fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
+    let h = state_check(b, p.sigact.len())?;
+    let w = |i| word(b, i);
+    let mut acts = p.sigact.clone();
+    for (i, a) in acts.iter_mut().enumerate() {
+        let o = STATE_WORDS + 4 * i;
+        *a = crate::signal::SigAction {
+            handler: w(o),
+            flags: w(o + 1),
+            restorer: w(o + 2),
+            mask: w(o + 3),
+        };
+    }
+    {
+        let mut mm = p.mm();
+        mm.brk_cur = w(0);
+        mm.mmap_next = w(1);
+    }
+    p.mono_lag = crate::clock::import_mono_lag(mono_ns, w(2));
+    p.boot_lag = crate::clock_resync::import_boot_lag(mono_ns, w(2), h.src_boot);
+    p.sig_blocked = w(3) & !((1 << (9 - 1)) | (1 << (19 - 1))); // never SIGKILL/SIGSTOP
+    p.active_clear_tid = w(4);
+    p.task.pgid = h.pgid.unwrap_or(p.vpid);
+    p.sigact = acts;
+    Some(())
+}
+
+/// What `state_check` accepted beyond the raw words: the tail's process
+/// group (`None`: legacy, own group) and source BOOTTIME.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StateHdr {
+    pgid: Option<i64>,
+    src_boot: Option<u64>,
+}
+
+/// Total validation of an untrusted state blob for `nact` signal actions
+/// (Kani `prove_state_check_total`): `Some` means every word `apply_state`
+/// reads (`< STATE_WORDS + 4 * nact`) is in bounds, the cursors are user
+/// addresses, handlers/restorers are SIG_DFL/SIG_IGN or user code, and the
+/// tail is a positive i32 group and a non-negative BOOTTIME.
+fn state_check(b: &[u8], nact: usize) -> Option<StateHdr> {
     if b.len() < STATE_WORDS * 8 || b.len() % 8 != 0 {
         return None;
     }
     let w = |i| word(b, i);
     // Verus `image_parse::state_layout_ok`: every word read below is inside.
-    let nact = p.sigact.len();
     if nact > ip::MAX_SIGACTS {
         return None;
     }
@@ -235,13 +274,13 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
         return None;
     };
     let pgid = if tail == 0 {
-        p.vpid
+        None
     } else {
         let group = w(b.len() / 8 - tail);
         if !(1..=i32::MAX as u64).contains(&group) {
             return None;
         }
-        group as i64
+        Some(group as i64)
     };
     let src_boot = (tail == 2).then(|| w(b.len() / 8 - 1));
     if src_boot.is_some_and(|t| t > i64::MAX as u64) {
@@ -252,32 +291,14 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
     if !user(w(0)) || !user(w(1)) || w(2) > i64::MAX as u64 || !code(w(4)) {
         return None;
     }
-    let mut acts = p.sigact.clone();
-    for (i, a) in acts.iter_mut().enumerate() {
+    for i in 0..nact {
         let o = STATE_WORDS + 4 * i;
         let (h, r) = (w(o), w(o + 2));
         if !(h <= 1 || privilege::is_user_return_rip(h)) || !code(r) {
             return None;
         }
-        *a = crate::signal::SigAction {
-            handler: h,
-            flags: w(o + 1),
-            restorer: r,
-            mask: w(o + 3),
-        };
     }
-    {
-        let mut mm = p.mm();
-        mm.brk_cur = w(0);
-        mm.mmap_next = w(1);
-    }
-    p.mono_lag = crate::clock::import_mono_lag(mono_ns, w(2));
-    p.boot_lag = crate::clock_resync::import_boot_lag(mono_ns, w(2), src_boot);
-    p.sig_blocked = w(3) & !((1 << (9 - 1)) | (1 << (19 - 1))); // never SIGKILL/SIGSTOP
-    p.active_clear_tid = w(4);
-    p.task.pgid = pgid;
-    p.sigact = acts;
-    Some(())
+    Some(StateHdr { pgid, src_boot })
 }
 
 const THREAD_WORDS: usize = 9;
@@ -351,12 +372,10 @@ fn threads_blob(p: &ProcessContext, frozen: u64) -> Result<Vec<u8>, i64> {
 /// reserved leader exactly once, whether active or in a saved queue.
 fn reserve_thread_ids(ids: &mut BTreeMap<i64, ()>, leader: i64, b: &[u8], v2: bool) -> Option<()> {
     let n = thread_rec_len(v2);
-    ip::threads_count(b.len(), n)?;
+    let k = ip::threads_count(b.len(), n)?;
     let mut leader_seen = false;
-    for tid in core::iter::once(word(b, 0)).chain(b.get(8..)?.chunks_exact(n).map(|r| word(r, 0))) {
-        if tid == 0 || tid > i32::MAX as u64 {
-            return None;
-        }
+    for i in 0..=k {
+        let tid = thread_blob_tid(b, n, i)?;
         if tid as i64 == leader {
             if core::mem::replace(&mut leader_seen, true) {
                 return None;
@@ -368,6 +387,64 @@ fn reserve_thread_ids(ids: &mut BTreeMap<i64, ()>, leader: i64, b: &[u8], v2: bo
     Some(())
 }
 
+/// Thread id `i` of a thread blob with `n`-byte records: `i == 0` is the
+/// active tid, `i >= 1` the tid of record `i - 1`. Total (Kani
+/// `prove_thread_blob_tid_total`): `None` past the blob or for a tid
+/// outside `1..=i32::MAX`.
+fn thread_blob_tid(b: &[u8], n: usize, i: usize) -> Option<u64> {
+    let at = match i.checked_sub(1) {
+        None => 0,
+        Some(r) => r.checked_mul(n)?.checked_add(8)?,
+    };
+    let w = b.get(at..at.checked_add(8)?)?;
+    let tid = u64::from_le_bytes(w.try_into().ok()?);
+    (1..=i32::MAX as u64).contains(&tid).then_some(tid)
+}
+
+/// The word fields of one untrusted thread record, validated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThreadRec {
+    tid: u64,
+    /// `None`: runnable; `Some(uaddr)`: parked in `FUTEX_WAIT` on `uaddr`.
+    futex: Option<u64>,
+    park_wire: u64,
+    wait_wire: u64,
+    sig_blocked: u64,
+    sig_pending: u64,
+    child_tidptr: u64,
+    flags: u64,
+}
+
+/// Total validation of a thread record's word header (Kani
+/// `prove_thread_rec_check_total`): valid tid, user clear-tid pointer, u32
+/// flags, SIGKILL/SIGSTOP never blocked, runnable with no futex/deadline or
+/// parked on an aligned non-null user futex word.
+fn thread_rec_check(rec: &[u8]) -> Option<ThreadRec> {
+    let hdr = rec.get(..THREAD_WORDS * 8)?;
+    let w = |i: usize| word(hdr, i);
+    let tid = thread_blob_tid(hdr, 0, 0)?;
+    let user = |a: u64| a <= hal::uaccess::USER_MAX;
+    let (kind, uaddr) = (w(1), w(2));
+    if !user(w(7)) || w(8) > u32::MAX as u64 {
+        return None;
+    }
+    let futex = match kind {
+        0 if uaddr == 0 && w(3) == NO_DEADLINE => None,
+        1 if uaddr % 4 == 0 && uaddr != 0 && user(uaddr) => Some(uaddr),
+        _ => return None,
+    };
+    Some(ThreadRec {
+        tid,
+        futex,
+        park_wire: w(3),
+        wait_wire: w(4),
+        sig_blocked: w(5) & !((1 << (9 - 1)) | (1 << (19 - 1))),
+        sig_pending: w(6),
+        child_tidptr: w(7),
+        flags: w(8),
+    })
+}
+
 /// Apply an untrusted thread blob: distinct user-range tids other than the
 /// active one, user registers, aligned user futex words, user clear-tid
 /// pointers, SIGKILL/SIGSTOP never blocked.
@@ -377,11 +454,7 @@ fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Op
     // MAX_IMAGE_THREADS, so every chunk below is a full record.
     ip::threads_count(b.len(), n)?;
     // The thread that froze (whose registers are the snapshot's).
-    let active = word(b, 0);
-    if active == 0 || active > i32::MAX as u64 {
-        return None;
-    }
-    let user = |a: u64| a <= hal::uaccess::USER_MAX;
+    let active = thread_blob_tid(b, n, 0)?;
     let mut table = crate::thread::ThreadTable::new(p.vpid as u64);
     if active != p.vpid as u64 {
         table.spawn_thread_as(active, 0, 0);
@@ -389,39 +462,31 @@ fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Op
     let mut leader_placeholder = active != p.vpid as u64;
     p.runnable.clear();
     p.futex_parked.clear();
-    for rec in b[8..].chunks_exact(n) {
-        let w = |i| word(rec, i);
-        let tid = w(0);
-        if tid == 0
-            || tid > i32::MAX as u64
-            || (table.threads.contains_key(&tid) && !(tid == p.vpid as u64 && leader_placeholder))
-        {
+    for rec in b.get(8..)?.chunks_exact(n) {
+        let r = thread_rec_check(rec)?;
+        let tid = r.tid;
+        if table.threads.contains_key(&tid) && !(tid == p.vpid as u64 && leader_placeholder) {
             return None;
         }
         if tid == p.vpid as u64 {
             leader_placeholder = false;
         }
-        let (kind, uaddr) = (w(1), w(2));
-        if !user(w(7)) || w(8) > u32::MAX as u64 {
-            return None;
-        }
-        let regs = regs_from_blob(&rec[THREAD_WORDS * 8..], v2)?;
+        let regs = regs_from_blob(rec.get(THREAD_WORDS * 8..)?, v2)?;
         let t = SavedThread {
             tid,
-            wait_deadline: decode_wait(w(4), mono_ns),
-            sig_blocked: w(5) & !((1 << (9 - 1)) | (1 << (19 - 1))),
-            sig_pending: w(6),
+            wait_deadline: decode_wait(r.wait_wire, mono_ns),
+            sig_blocked: r.sig_blocked,
+            sig_pending: r.sig_pending,
             regs,
-            child_tidptr: w(7),
-            flags: w(8),
+            child_tidptr: r.child_tidptr,
+            flags: r.flags,
         };
         table.spawn_thread_as(tid, regs.rsp, regs.fs_base);
-        match kind {
-            0 if uaddr == 0 && w(3) == NO_DEADLINE => p.runnable.push_back(t),
-            1 if uaddr % 4 == 0 && uaddr != 0 && user(uaddr) => {
-                p.futex_parked.push((uaddr, decode_wait(w(3), mono_ns), t))
-            }
-            _ => return None,
+        match r.futex {
+            None => p.runnable.push_back(t),
+            Some(uaddr) => p
+                .futex_parked
+                .push((uaddr, decode_wait(r.park_wire, mono_ns), t)),
         }
     }
     p.threads = table;
@@ -877,14 +942,9 @@ fn objects_from_blob(
     let n = r.table_count(MAX_IMAGE_OBJECTS, 5 * 8)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let (k, a, bb, c) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-        let data = r.bytes(match k {
-            OBJ_ORPHAN => MAX_INLINE_ORPHAN, // bytes() borrows; no allocation here
-            OBJ_ORPHAN_PAGES => crate::snapshot_image::MAX_BLOB,
-            _ => MAX_PIPE_BYTES,
-        })?;
+        let (kind, a, bb, c, data) = obj_header(&mut r)?;
         let flag = ip::flag_word;
-        out.push(match ip::obj_kind(k, a, bb, c, data.is_empty())? {
+        out.push(match kind {
             OBJ_PIPE => {
                 let token = Arc::new(());
                 let buf = Arc::new(pipe_wake::PipeCell::new(PipeBuf {
@@ -1020,6 +1080,27 @@ fn objects_from_blob(
     r.done().then_some(out)
 }
 
+/// Most payload bytes an object record of kind word `k` may carry.
+const fn obj_data_max(k: u64) -> usize {
+    match k {
+        OBJ_ORPHAN => MAX_INLINE_ORPHAN,
+        OBJ_ORPHAN_PAGES => crate::snapshot_image::MAX_BLOB,
+        _ => MAX_PIPE_BYTES,
+    }
+}
+
+/// One object record header plus its borrowed payload (no allocation).
+/// Total (Kani `prove_obj_header_total`): `Some((kind, a, b, c, data))`
+/// means `kind` is the record's own kind word accepted by
+/// `image_parse::obj_kind`, `data` fits that kind's bound, and the reader
+/// stayed inside the blob.
+#[allow(clippy::type_complexity)]
+fn obj_header<'a>(r: &mut Rd<'a>) -> Option<(u64, u64, u64, u64, &'a [u8])> {
+    let (k, a, bb, c) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+    let data = r.bytes(obj_data_max(k))?;
+    Some((ip::obj_kind(k, a, bb, c, data.is_empty())?, a, bb, c, data))
+}
+
 /// An orphan's contents from its page table (untrusted): exactly one entry
 /// per page of `len`, known bodies only, the tail past `len` zero.
 fn orphan_from_pages(
@@ -1056,39 +1137,78 @@ fn orphan_from_pages(
     r.is_empty().then_some(f)
 }
 
+/// An absolute, NUL-free UTF-8 path from untrusted bytes.
+fn abs_path(b: &[u8]) -> Option<&str> {
+    let s = core::str::from_utf8(b).ok()?;
+    (s.starts_with('/') && !s.contains('\0')).then_some(s)
+}
+
+/// FD blob header: the cwd and the record count. Total (Kani
+/// `prove_fd_blob_records_total`): the cwd is absolute and the count is at
+/// most `MAX_FDS`.
+fn fd_table_header<'a>(r: &mut Rd<'a>) -> Option<(&'a str, usize)> {
+    let cwd = abs_path(r.bytes(crate::snapshot_image::MAX_PATH)?)?;
+    let n = usize::try_from(r.u64()?).ok()?;
+    (n <= MAX_FDS).then_some((cwd, n))
+}
+
+/// One untrusted FD record, validated without touching any table.
+#[derive(Debug, PartialEq, Eq)]
+struct FdRec<'a> {
+    fd: usize,
+    cloexec: bool,
+    kind: u64,
+    x: u64,
+    y: u64,
+    /// The record's absolute path (file kinds), `None` for path-less kinds.
+    path: Option<&'a str>,
+}
+
+/// Decode one FD record. Total (Kani `prove_fd_blob_records_total`):
+/// `Some` means `fd < MAX_FDS`, the close-on-exec word was 0/1, and file
+/// kinds (and only they) carry an absolute NUL-free path.
+fn fd_record<'a>(r: &mut Rd<'a>) -> Option<FdRec<'a>> {
+    let (fd, ce, kind, x, y) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+    let raw = r.bytes(crate::snapshot_image::MAX_PATH)?;
+    let has_path = kind == FD_FILE || kind == FD_FILE_OFD || kind == FD_ORPHAN;
+    if !ip::fd_rec_ok(fd, MAX_FDS, ce, has_path, raw.is_empty()) {
+        return None;
+    }
+    let path = if has_path { Some(abs_path(raw)?) } else { None };
+    Some(FdRec {
+        fd: usize::try_from(fd).ok()?,
+        cloexec: ce == 1,
+        kind,
+        x,
+        y,
+        path,
+    })
+}
+
 /// Replace `p`'s FD table and cwd from an untrusted blob. Resolve handles in
 /// the template's private VFS. Pipe write ends are counted as writers.
 fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
     let mut r = Rd::new(b);
-    let cwd = core::str::from_utf8(r.bytes(crate::snapshot_image::MAX_PATH)?).ok()?;
-    if !cwd.starts_with('/') || cwd.contains('\0') {
-        return None;
-    }
-    let n = r.u64()? as usize;
-    if n > MAX_FDS {
-        return None;
-    }
+    let (cwd, n) = fd_table_header(&mut r)?;
     let mut fds: Vec<Option<FdEntry>> = alloc::vec![None; MAX_FDS];
     let mut cloexec = [false; MAX_FDS];
     for _ in 0..n {
-        let (fd, ce, kind, x, y) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-        let path = r.bytes(crate::snapshot_image::MAX_PATH)?;
-        let has_path = kind == FD_FILE || kind == FD_FILE_OFD || kind == FD_ORPHAN;
-        if !ip::fd_rec_ok(fd, MAX_FDS, ce, has_path, path.is_empty()) {
+        let FdRec {
+            fd,
+            cloexec: ce,
+            kind,
+            x,
+            y,
+            path,
+        } = fd_record(&mut r)?;
+        if fds.get(fd)?.is_some() {
             return None;
         }
-        let fd = fd as usize;
-        if fds[fd].is_some() {
-            return None;
-        }
-        let obj = || objs.get(x as usize);
+        let obj = || objs.get(usize::try_from(x).ok()?);
         fds[fd] = Some(match kind {
             FD_CONSOLE => FdEntry::ConsoleOut,
             FD_FILE | FD_FILE_OFD => {
-                let path = core::str::from_utf8(path).ok()?;
-                if !path.starts_with('/') || path.contains('\0') {
-                    return None;
-                }
+                let path = path?;
                 let offset = if kind == FD_FILE {
                     file_off_from(x, y)?
                 } else {
@@ -1113,8 +1233,8 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
                 }
             }
             FD_ORPHAN => {
-                let path = core::str::from_utf8(path).ok()?;
-                if !path.starts_with('/') || path.contains('\0') || y >> 1 > usize::MAX as u64 {
+                let path = path?;
+                if y >> 1 > usize::MAX as u64 {
                     return None;
                 }
                 let (Obj::Orphan(data, mode), Some(Obj::File(offset))) =
@@ -1153,7 +1273,7 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
             FD_RESET => FdEntry::Reset,
             _ => return None,
         });
-        cloexec[fd] = ce == 1;
+        cloexec[fd] = ce;
     }
     if !r.done() {
         return None;
