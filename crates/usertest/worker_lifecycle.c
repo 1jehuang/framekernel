@@ -19,6 +19,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define RK_FREEZE 0x524b0001UL
@@ -245,6 +246,92 @@ static void round_trip(int ctl, int round) {
   dprintf(1, "LIFECYCLE-DESTROY round=%d\n", round);
 }
 
+
+/* ---- Concurrent two-worker billing phase ----
+ * Worker A spins (active) while worker B freezes itself, spins concurrently,
+ * sleeps (idle wait, never billed), thaws its own snapshot into a clone that
+ * spins, waits for it and drops the snapshot. At most two spinners ever run
+ * (SMP=2), so the tenant cpu.stat delta must match the summed spin time. */
+#define SPIN_A_MS 250
+#define SPIN_B_MS 300
+#define SPIN_CLONE_MS 200
+#define IDLE_B_MS 200
+
+static long now_us(void) {
+  struct timespec t;
+  CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+  return t.tv_sec * 1000000L + t.tv_nsec / 1000;
+}
+
+static void spin_ms(long ms) {
+  long end = now_us() + ms * 1000;
+  while (now_us() < end)
+    ;
+}
+
+static long cpu_usage_us(void) {
+  char b[512];
+  int f = open("/sys/fs/cgroup/cpu.stat", O_RDONLY);
+  CHECK(f >= 0);
+  ssize_t n = read(f, b, sizeof b - 1);
+  close(f);
+  CHECK(n > 0);
+  b[n] = 0;
+  long u = -1;
+  CHECK(sscanf(b, "usage_usec %ld", &u) == 1 && u >= 0);
+  return u;
+}
+
+static void concurrent_phase(int ctl) {
+  long u0 = cpu_usage_us(), w0 = now_us();
+  pid_t a = fork();
+  CHECK(a >= 0);
+  if (!a) {
+    spin_ms(SPIN_A_MS);
+    _exit(0);
+  }
+  pid_t b = fork();
+  CHECK(b >= 0);
+  if (!b) {
+    long id;
+    for (int t = 0;; t++) {
+      id = ioctl(ctl, RK_FREEZE, 0UL); /* B alone; A keeps running */
+      if (id >= 0 || errno != EBUSY || t == 50)
+        break;
+      usleep(10000);
+    }
+    if (id < 0)
+      _exit(90);
+    if (id == 0) { /* thawed clone */
+      spin_ms(SPIN_CLONE_MS);
+      _exit(43);
+    }
+    spin_ms(SPIN_B_MS);  /* concurrently with A */
+    usleep(IDLE_B_MS * 1000); /* idle wait: A done, nothing runs */
+    pid_t c = ioctl(ctl, RK_THAW, (unsigned long)id);
+    int st;
+    if (c <= 0 || waitpid(c, &st, 0) != c || !WIFEXITED(st) ||
+        WEXITSTATUS(st) != 43)
+      _exit(91);
+    if (ioctl(ctl, RK_DROP, (unsigned long)id) != 0)
+      _exit(92);
+    _exit(0);
+  }
+  int st;
+  CHECK(waitpid(a, &st, 0) == a && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  CHECK(waitpid(b, &st, 0) == b);
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+    dprintf(2, "LIFECYCLE-FAIL worker B status=%#x\n", st);
+    _exit(1);
+  }
+  long billed = cpu_usage_us() - u0, wall = now_us() - w0;
+  long active = (SPIN_A_MS + SPIN_B_MS + SPIN_CLONE_MS) * 1000L;
+  dprintf(1,
+          "LIFECYCLE-CONCURRENT workers=2 clones=1 active_us=%ld billed_us=%ld "
+          "wall_us=%ld idle_us=%d\n",
+          active, billed, wall, IDLE_B_MS * 1000);
+}
+
 int main(void) {
   int ctl = open("/proc/rk/snapshot", O_RDONLY | O_CLOEXEC);
   CHECK(ctl >= 0);
@@ -276,6 +363,20 @@ int main(void) {
       _exit(1);
     }
 #endif
+  }
+  concurrent_phase(ctl);
+  {
+    unsigned long stats[4];
+    CHECK(ioctl(ctl, RK_STATS, stats) == 0);
+    int strays = 0, st;
+    while (waitpid(-1, &st, WNOHANG) > 0)
+      strays++;
+    long mf = memfree_kb();
+    dprintf(1,
+            "LIFECYCLE-LEAKS round=%d live_snapshots=%lu memfree_kb=%ld "
+            "stray_zombies=%d\n",
+            ROUNDS + 1, stats[2], mf, strays);
+    CHECK(stats[2] == 0);
   }
   dprintf(1, "LIFECYCLE-PASS rounds=%d\n", ROUNDS);
   return 0;
