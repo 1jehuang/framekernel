@@ -31,7 +31,7 @@ fi
 B=crates/hal/src/boot.rs; M=crates/hal/src/acpi_madt.rs
 mut B1 $B "    if desc_min > map_size - off {" "    if false {"
 mut B2 $B "    if i > map_size / desc_size {" "    if i > map_size / desc_size + 1 {"
-mut B3 $B "    if bytes == 0 || bytes > capacity || stride == 0" "    if bytes == 0 || stride == 0"
+mut B3 $B "    if version != 1 {" "    if version > 1 {"
 mut B4 $M "        if entry_type == 0 && entry_len >= 8 {" "        if entry_type == 0 && entry_len >= 4 {"
 mut B5 $M "        if entry_type == 0 && entry_len >= 8 {" "        if entry_type == 0 && entry_len >= 2 {"
 echo "kani-bootparse-mutants: all killed"
