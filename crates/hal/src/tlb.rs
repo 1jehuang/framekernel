@@ -752,7 +752,9 @@ impl Waiter for X86Waiter {
         self.guard.is_some()
     }
     fn pinned(&self) -> bool {
-        self.me < MAX_CPUS && PINNED[self.me].load(Ordering::Acquire) != 0
+        // Verus (`tlb_pin::pinned_at`): exact complement of `may_answer`.
+        self.me < MAX_CPUS
+            && crate::tlb_pin::pinned_at(self.me, MAX_CPUS, PINNED[self.me].load(Ordering::Acquire))
     }
     fn pending(&self) -> bool {
         self.me < MAX_CPUS && ONLINE[self.me].load(Ordering::Acquire) && GEN.pending(self.me)
@@ -797,7 +799,9 @@ pub extern "sysv64" fn handle_ipi() {
     if k != 0 && me < MAX_CPUS {
         hw::adopt_kernel_root(k, BOOTSTRAP_ROOT.load(Ordering::Acquire));
     }
-    if me < MAX_CPUS && PINNED[me].load(Ordering::Acquire) == 0 {
+    // Verus (`tlb_pin::may_answer`): never answers while this CPU is pinned.
+    if me < MAX_CPUS && crate::tlb_pin::may_answer(me, MAX_CPUS, PINNED[me].load(Ordering::Acquire))
+    {
         respond_timed(me);
     }
     crate::lapic::write(LAPIC.load(Ordering::Relaxed), 0xB0, 0);
@@ -810,7 +814,8 @@ pub fn pinned_usercopy<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     return hw::irq_off(|| {
         // Inside the interrupts-off window, so `me` cannot change under us.
-        let me = self_index().min(MAX_CPUS - 1);
+        // Verus (`tlb_pin::pin_slot`): the CPU's own slot for every real CPU.
+        let me = crate::tlb_pin::pin_slot(self_index(), MAX_CPUS);
         PINNED[me].fetch_add(1, Ordering::AcqRel);
         let r = f();
         PINNED[me].fetch_sub(1, Ordering::AcqRel);

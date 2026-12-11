@@ -207,4 +207,22 @@ pub proof fn lemma_span_owned(m: Set<u64>, fr: Set<u64>, o: Set<u64>, evs: Seq<E
     lemma_run(m, fr, o, evs);
 }
 
+
+/// Production refinement of `Ev::Ack`'s enabling condition. The copier CPU
+/// `me` (a real CPU, `me < max`) answers a shootdown only through
+/// `tlb_pin::may_answer` on its slot counter `pins[me]`, and its open pins
+/// are exactly the nonzero value of `pins[tlb_pin::pin_slot(me)]`. So a
+/// production answer implies the model's `!s.pinned`, whatever the nesting
+/// depth: `Ev::Ack` is never taken while the copy runs.
+pub proof fn lemma_production_ack_unpinned(s: St, pins: Seq<u32>, me: usize, max: usize)
+    requires
+        max > 0, me < max, pins.len() == max,
+        s.pinned <==> pins[me as int] != 0,
+        crate::tlb_pin::may_answer_spec(me, max, pins[me as int]),
+    ensures
+        enabled(s, Ev::Ack),
+        !crate::tlb_pin::pinned_spec(me, max, pins[me as int]),
+{
+}
+
 } // verus!
