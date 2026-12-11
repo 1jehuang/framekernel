@@ -218,6 +218,14 @@ up() {
     log "starting stopped runner $iid"
   fi
   aws ec2 wait instance-running --region "$REGION" --instance-ids "$iid"
+  # Server-side idle guard: the local aws-ttl-guard dies with this shell, so
+  # also let CloudWatch stop the runner after 1h under 2% CPU. Idempotent.
+  aws cloudwatch put-metric-alarm --region "$REGION" --alarm-name "fk-cloud-qemu-idle-stop-$iid" \
+    --namespace AWS/EC2 --metric-name CPUUtilization --dimensions Name=InstanceId,Value="$iid" \
+    --statistic Average --period 300 --evaluation-periods 12 --threshold 2 \
+    --comparison-operator LessThanThreshold --treat-missing-data notBreaching \
+    --alarm-actions "arn:aws:automate:$REGION:ec2:stop" >/dev/null \
+    || log "warning: could not install idle-stop alarm for $iid"
   ip=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$iid" \
        --query 'Reservations[0].Instances[0].PublicIpAddress' --output text) || ip=
   flock -u 9
