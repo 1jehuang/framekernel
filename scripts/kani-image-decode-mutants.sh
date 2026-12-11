@@ -37,7 +37,7 @@ PY
 }
 mut fdref_any_kind prove_fd_refs_resolve_in_image "$IO" '(*kinds.get(i)? == want).then_some(i)' 'kinds.get(i).map(|_| i)'
 mut fdref_orphan_file_kind prove_fd_refs_resolve_in_image "$IO" 'Some(at(y >> 1, OBJ_FILE)?)' 'Some(at(y >> 1, OBJ_ORPHAN)?)'
-mut fdref_pair_side prove_fd_refs_resolve_in_image "$IO" 'FD_PAIR if y < 2 =>' 'FD_PAIR if y < 3 =>'
+mut fdref_pair_side prove_fd_refs_resolve_in_image "$IO" 'FD_PAIR if y < 2 => [Some' 'FD_PAIR if y < 3 => [Some'
 mut fdref_unknown_kind prove_fd_refs_resolve_in_image "$IO" '        _ => return None,
     })
 }' '        _ => [None, None],
