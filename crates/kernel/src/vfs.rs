@@ -5019,42 +5019,9 @@ impl Fds for Rehoming<'_> {
     }
 }
 
-/// K-b3 cost contract of the production `VfsState::rollback_counted`,
-/// lifted from the host test to Kani. Gated on `rk_kani_long`: CBMC runs
-/// out of memory (24 GiB) on the full `VfsState` maps even for a
-/// two-file workspace, so this is not yet a discharged proof.
-#[cfg(all(kani, rk_kani_long))]
-mod kani_rollback_cost {
-    use super::VfsState;
-
-    /// For a workspace with an unrelated renamed file (in the inode table
-    /// and the reverse index) and an open fd whose file was renamed before
-    /// the snapshot and then renamed again, unlinked, or left: the rollback's ghost work is at most
-    /// `|snapshot orphans| + 2 + |names(ino)| + |paths_of(ino)|`. The bound
-    /// has no term in the workspace size, so a scan of the inode table
-    /// (visiting the unrelated names) violates it.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn prove_rollback_work_bounded_by_fds() {
-        let mut v = VfsState::new(usize::MAX);
-        // One unrelated renamed file: in the inode table and the reverse
-        // index, so a table scan visits it and exceeds the bound.
-        v.write_file("/", "/f", b"d").unwrap();
-        v.rename("/", "/f", "/a", false).unwrap();
-        v.write_file("/", "/x", b"x").unwrap();
-        let (_h, _t) = v.open_handle("/x").unwrap();
-        v.rename("/", "/x", "/y", false).unwrap();
-        let snap = v.snapshot();
-        let ino = v.ino("/y");
-        match kani::any::<u8>() {
-            0 => v.rename("/", "/y", "/z", false).unwrap(),
-            1 => v.unlink("/", "/y").unwrap(),
-            _ => {}
-        }
-        let work = v.rollback_counted(&snap);
-        let t = &snap.inos;
-        let links = t.by_path.names().get(&ino).map_or(0, |s| s.len());
-        let hits = t.by_path.paths_of(ino).count();
-        assert!(work <= snap.open.orphans.len() + 2 + links + hits);
-    }
-}
+// K-b3 rollback cost: the former Kani harness
+// `prove_rollback_work_bounded_by_fds` (CBMC OOM on the full `VfsState`
+// maps at 24 GiB, never discharged) is retired. The contract is proved by
+// Verus on the production `rollback_cost.rs` (`Tally::rehome_all`, root
+// `crates/kernel/verus/rollback_cost.rs`, mutants in verify-verus.sh) and
+// exercised by `rollback_work_independent_of_workspace`.
