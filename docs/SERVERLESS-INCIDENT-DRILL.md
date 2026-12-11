@@ -34,6 +34,7 @@ Copy this blank table into the drill record. **Not run** means there is no accep
 | Corrupt or missing content | Not run | — | — | — | — |
 | Wrong tenant | Not run | — | — | — | — |
 | Failed fallback startup | Not run | — | — | — | — |
+| Fix candidate passes the release gate before re-admission (`scripts/release-gate.sh <rev>`: light-gates, check-proof-wiring, run-qemu, verify-verus, kani-safety on a clean archive of the fix revision; receipt `target/release-gate/<rev>.txt`) | Not run (gate script and its `--selftest` exist; no fix candidate has been gated) | — | — | — | — |
 
 1. Record separate decisions for job acceptance, result submission and storage publication under the old generation, including an in-flight operation. Record the replacement write grant separately. Correlate authority-side sequence numbers or trace IDs to establish fence-before-grant order; timestamps from different guest clocks are insufficient.
 2. Record the last independently acknowledged commit, selected manifest digest and verified restored digest, or the explicit refusal and evidence that no writer became active. For loss before acknowledgement record the independently observed publication outcome rather than assuming success or loss.

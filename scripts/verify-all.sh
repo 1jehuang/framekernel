@@ -68,6 +68,7 @@ GATES=(
   "run-qemu-smt-coresched|std|scripts/run-qemu-smt-coresched.sh|coresched"
   "run-qemu-worker-lifecycle|std|scripts/run-qemu-worker-lifecycle.sh|acceptance-worker"
   "check-worker-lifecycle|light|python3 scripts/check-worker-lifecycle.py --selftest|acceptance-worker"
+  "release-gate-selftest|light|scripts/release-gate.sh --selftest|release"
   "run-qemu-smp4-loop|std|scripts/run-qemu-smp4-loop.sh 5|smp"
   "run-qemu-smp4-entry|std|scripts/run-qemu-smp4-entry.sh|tlb-kpti"
   "run-qemu-smp192|std|scripts/run-qemu-smp192.sh|smp kstack"
