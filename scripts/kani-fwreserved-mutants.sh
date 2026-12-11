@@ -2,7 +2,7 @@
 # DMA-5 mutants: each mutant of FrameAllocator::excludes_range must be KILLED by
 # the Kani harnesses. Runs on a scratch copy (scripts/lib/mutant-scratch.sh).
 # usage: RK_IMAGE=rk-kani KANI_JOBS=1 scripts/cloud-qemu.sh --mem64 --dirty scripts/kani-fwreserved-mutants.sh [F1 F3 ...]
-set -u
+set -eu
 ONLY="$*"
 . "$(dirname "$0")/lib/mutant-scratch.sh"
 mutant_scratch_enter
@@ -14,15 +14,20 @@ kani() { cargo kani -p hal --lib --output-format terse $H >"$1" 2>&1; }
 mut() { # name old new
   if [ -n "$ONLY" ]; then case " $ONLY " in *" $1 "*) ;; *) return;; esac; fi
   cp $O $F
-  python3 - "$2" "$3" <<'PY' || { echo "$1 APPLY-FAILED"; return; }
+  python3 - "$2" "$3" <<'PY' || { echo "$1 APPLY-FAILED"; exit 2; }
 import sys
 p='crates/hal/src/mm.rs'; s=open(p).read(); a,b=sys.argv[1],sys.argv[2]
 assert s.count(a)==1; open(p,'w').write(s.replace(a,b,1))
 PY
-  if kani $MUTANT_SCRATCH/fw-$1.log; then echo "$1 SURVIVED"; else echo "$1 KILLED"; fi
+  local log="$MUTANT_SCRATCH/fw-$1.log"
+  if kani "$log"; then echo "$1 SURVIVED"; exit 1; fi
+  if grep -Eiq 'out of memory|CBMC failed|unwinding assertion' "$log" || ! grep -Eq 'Failed Checks: assert(ion)? ' "$log"; then
+    echo "$1 INCONCLUSIVE"; tail -20 "$log"; exit 2
+  fi
+  echo "$1 KILLED"
 }
-if [ -z "$ONLY" ]; then
-  if kani $MUTANT_SCRATCH/fw-base.log; then echo "BASE OK"; else echo "BASE FAIL"; tail -20 $MUTANT_SCRATCH/fw-base.log; fi
+if kani "$MUTANT_SCRATCH/fw-base.log"; then echo "BASE OK"; else
+  echo "BASE FAIL"; tail -20 "$MUTANT_SCRATCH/fw-base.log"; exit 2
 fi
 NL=$'\n'
 mut F1 "        if base > limit {${NL}            return false;${NL}        }${NL}        let lo" "        let lo"
