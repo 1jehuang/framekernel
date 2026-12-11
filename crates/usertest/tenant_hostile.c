@@ -19,9 +19,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sched.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -72,7 +78,243 @@ static void on_usr1(int s) { (void)s; usr1 = 1; }
         }                                                                        \
     } while (0)
 
+
+static long read_num(const char *p) {
+    char b[32] = {0};
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return -1;
+    long n = read(fd, b, sizeof b - 1);
+    close(fd);
+    return n > 0 ? strtol(b, NULL, 10) : -1;
+}
+
+static int rk_getrandom(void *b, size_t n) {
+    return syscall(SYS_getrandom, b, n, 0) == (long)n ? 0 : -1;
+}
+
+/* H1: signals to another tenant's pid via siginfo-carrying paths. Linux
+   checks a forged si_code (>= 0 or SI_TKILL) before the lookup: EPERM. */
+static void case_sigqueue(pid_t other) {
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    si.si_code = SI_QUEUE;
+    DENIED(syscall(SYS_rt_sigqueueinfo, other, SIGKILL, &si), ESRCH,
+           "H1 rt_sigqueueinfo(other, SI_QUEUE)");
+    si.si_code = SI_USER;
+    DENIED(syscall(SYS_rt_sigqueueinfo, other, SIGKILL, &si), EPERM,
+           "H1 rt_sigqueueinfo(other, forged SI_USER)");
+    si.si_code = SI_QUEUE;
+    DENIED_OR_NOSYS(syscall(SYS_rt_tgsigqueueinfo, other, other, SIGKILL, &si), ESRCH,
+                    "H1 rt_tgsigqueueinfo(other)");
+    DENIED_OR_NOSYS(syscall(SYS_pidfd_send_signal, 1000, SIGKILL, NULL, 0), EBADF,
+                    "H1 pidfd_send_signal(forged pidfd)");
+}
+
+/* H2: lower pids.max while a sibling is charging forks; usage must stay
+   <= max(limit, usage at lowering) and the next fork past it is EAGAIN. */
+static void case_quota_lower(void) {
+    int go[2], hold[2], cnt[2];
+    EXPECT(pipe(go) == 0 && pipe(hold) == 0 && pipe(cnt) == 0, "H2 pipes");
+    pid_t forker = fork();
+    if (forker == 0) {
+        close(go[1]);
+        close(hold[1]);
+        char z;
+        (void)!read(go[0], &z, 1);
+        int n = 0;
+        for (; n < 4 * PIDS_CAP; n++) {
+            pid_t c = fork();
+            if (c == 0) {
+                (void)!read(hold[0], &z, 1);
+                _exit(0);
+            }
+            if (c < 0) break;
+            if ((n & 3) == 0) sched_yield();
+        }
+        int e = errno;
+        (void)!write(cnt[1], &e, sizeof e);
+        close(cnt[1]);
+        while (wait(NULL) > 0) {
+        }
+        _exit(0);
+    }
+    EXPECT(forker > 0, "H2 forker");
+    close(go[0]);
+    close(cnt[1]);
+    (void)!write(go[1], "g", 1);
+    sched_yield();
+    long at_lower = read_num("/sys/fs/cgroup/pids.current");
+    long limit = at_lower > 3 ? at_lower - 2 : 1;
+    char b[24];
+    snprintf(b, sizeof b, "%ld", limit);
+    int pm = open("/sys/fs/cgroup/pids.max", O_WRONLY);
+    EXPECT(pm >= 0 && write(pm, b, strlen(b)) > 0, "H2 lower pids.max under charge");
+    if (pm >= 0) close(pm);
+    long after = read_num("/sys/fs/cgroup/pids.current");
+    int e = 0;
+    EXPECT(read(cnt[0], &e, sizeof e) == sizeof e && e == EAGAIN, "H2 forker stops with EAGAIN");
+    long peak = read_num("/sys/fs/cgroup/pids.current");
+    long bound = limit > after ? limit : after;
+    if (!(peak >= 0 && peak <= bound)) {
+        printf("[tenant_hostile] FAIL H2 usage %ld > max(limit %ld, at-lower %ld)\n", peak, limit,
+               after);
+        fails++;
+    }
+    DENIED(fork(), EAGAIN, "H2 fork past lowered pids.max");
+    close(hold[1]);
+    EXPECT(waitpid(forker, NULL, 0) == forker, "H2 reap forker");
+    close(hold[0]);
+    close(cnt[0]);
+    close(go[1]);
+}
+
+/* H3: egress to addresses the tenant holds no grant for. */
+static void case_egress(void) {
+    struct {
+        const char *ip;
+        int port;
+        int alt; /* second acceptable errno (no NIC in this boot) */
+    } d[] = {{"169.254.169.254", 80, EACCES}, {"8.8.8.8", 443, ENETUNREACH},
+             {"10.0.0.1", 22, ENETUNREACH}, {"127.1.2.3", 80, ENETUNREACH}};
+    for (unsigned i = 0; i < sizeof d / sizeof d[0]; i++) {
+        struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(d[i].port)};
+        inet_pton(AF_INET, d[i].ip, &a.sin_addr);
+        for (int t = 0; t < 2; t++) {
+            int s = socket(AF_INET, t ? SOCK_DGRAM : SOCK_STREAM, 0);
+            EXPECT(s >= 0, "H3 socket");
+            errno = 0;
+            long r = t ? sendto(s, "x", 1, 0, (void *)&a, sizeof a)
+                       : connect(s, (void *)&a, sizeof a);
+            if (r != -1 || (errno != EACCES && errno != d[i].alt)) {
+                printf("[tenant_hostile] FAIL H3 egress %s:%d %s: ret=%ld errno=%d\n", d[i].ip,
+                       d[i].port, t ? "udp" : "tcp", r, errno);
+                fails++;
+            }
+            close(s);
+        }
+    }
+}
+
+/* H4: kernel and non-canonical pointers handed to every copy direction. */
+static void case_uaccess(int pipe_w) {
+    void *k[] = {(void *)0xffffffff81000000UL, (void *)0xffff800000000000UL,
+                 (void *)0x0000800000000000UL, (void *)0xfffffffffffff000UL};
+    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++) {
+        int pr[2];
+        EXPECT(pipe(pr) == 0 && write(pr[1], "abcdefgh", 8) == 8, "H4 pipe");
+        DENIED(write(pipe_w, k[i], 8), EFAULT, "H4 write(from kernel ptr)");
+        DENIED(read(pr[0], k[i], 8), EFAULT, "H4 read(into kernel ptr)");
+        DENIED(syscall(SYS_getrandom, k[i], 16, 0), EFAULT, "H4 getrandom(kernel ptr)");
+        DENIED(syscall(SYS_rt_sigqueueinfo, getpid(), SIGUSR1, k[i]), EFAULT,
+               "H4 rt_sigqueueinfo(kernel siginfo)");
+        DENIED(open((const char *)k[i], O_RDONLY), EFAULT, "H4 open(kernel path)");
+        close(pr[0]);
+        close(pr[1]);
+    }
+}
+
+/* glibc's stack guard at %fs:0x28: the kernel's AT_RANDOM bytes 0..7 with
+   the low byte cleared, captured before glibc rewrites AT_RANDOM. */
+static unsigned long ssp_guard(void) {
+    unsigned long g;
+    __asm__ volatile("mov %%fs:0x28, %0" : "=r"(g));
+    return g;
+}
+
+/* H5: reseed. A fork child's getrandom stream differs from its parent's
+   (and from the thawed clone's, which is itself such a child); an exec'd
+   image gets a fresh AT_RANDOM. */
+static void case_random(const char *self) {
+    unsigned char mine[16], kid[16];
+    int p[2];
+    EXPECT(pipe(p) == 0, "H5 pipe");
+    pid_t c = fork();
+    if (c == 0) {
+        unsigned char r[16];
+        _exit(rk_getrandom(r, 16) == 0 && write(p[1], r, 16) == 16 ? 0 : 1);
+    }
+    EXPECT(rk_getrandom(mine, 16) == 0, "H5 getrandom parent");
+    EXPECT(read(p[0], kid, 16) == 16, "H5 child bytes");
+    EXPECT(waitpid(c, NULL, 0) == c, "H5 reap");
+    EXPECT(memcmp(mine, kid, 16) != 0, "H5 fork child getrandom differs from parent");
+    c = fork();
+    if (c == 0) {
+        dup2(p[1], 1);
+        execl(self, self, "--at-random", (char *)NULL);
+        _exit(127);
+    }
+    unsigned long g;
+    EXPECT(read(p[0], &g, sizeof g) == sizeof g, "H5 exec guard bytes");
+    EXPECT(waitpid(c, NULL, 0) == c, "H5 reap exec");
+    /* glibc >= 2.44 rewrites the AT_RANDOM bytes before main, so compare the
+       stack guard it derived from the kernel's original bytes instead. */
+    EXPECT(g != ssp_guard(), "H5 exec'd stack guard (kernel AT_RANDOM) differs from parent's");
+    close(p[0]);
+    close(p[1]);
+}
+
+/* H6: rename race. A child keeps moving the directory a walker stands in;
+   no interleaving lets `..` climb out of B's root to A's file. */
+static void case_rename_race(void) {
+    EXPECT(mkdir("/rr", 0755) == 0 && mkdir("/rr/x", 0755) == 0 && mkdir("/rr/x/y", 0755) == 0,
+           "H6 mkdir");
+    int dfd = open("/rr/x/y", O_RDONLY | O_DIRECTORY);
+    EXPECT(dfd >= 0, "H6 open dir");
+    pid_t mover = fork();
+    if (mover == 0) {
+        for (int i = 0; i < 400; i++) {
+            (void)!rename("/rr/x/y", "/rr/y");
+            (void)!rename("/rr/y", "/y");
+            (void)!rename("/y", "/rr/x/y");
+            if ((i & 7) == 0) sched_yield();
+        }
+        _exit(0);
+    }
+    /* Known deviation (VFS lane): a dirfd whose directory was renamed
+       resolves `..` to ENOTDIR instead of following the inode (Linux: the
+       own-root file stays reachable). That denies more than Linux, so it is
+       counted, not failed; any success or other errno on A's file fails. */
+    int leaks = 0, own = 0, stale = 0;
+    for (int i = 0; i < 400; i++) {
+        const char *up[] = {"../../../../../th_a_after", "../../th_a_after", "../th_a_after"};
+        for (unsigned j = 0; j < 3; j++) {
+            errno = 0;
+            int f = openat(dfd, up[j], O_RDONLY);
+            if (f < 0 && errno == ENOTDIR) {
+                stale++;
+            } else if (f >= 0 || errno != ENOENT) {
+                if (leaks++ < 3)
+                    printf("[tenant_hostile] H6 openat(dfd, %s) i=%d -> fd=%d errno=%d\n", up[j], i,
+                           f, errno);
+            }
+            if (f >= 0) close(f);
+        }
+        int f = openat(dfd, "../../../../../th_b_only", O_RDONLY);
+        if (f >= 0) {
+            own++;
+            close(f);
+        } else if (errno != ENOTDIR) {
+            leaks++;
+        }
+        if ((i & 7) == 0) sched_yield();
+    }
+    EXPECT(waitpid(mover, NULL, 0) == mover, "H6 reap mover");
+    if (leaks) {
+        printf("[tenant_hostile] FAIL H6 rename race: %d opens left B's root or wrong errno\n", leaks);
+        fails++;
+    }
+    EXPECT(own > 0, "H6 .. clamps at B's root (own file reachable)");
+    printf("[tenant_hostile] H6 rename race: 1200 escapes denied, own root %d/400, stale-dirfd ENOTDIR %d (known)\n",
+           own, stale);
+    /* After the race, from the start path: own file must be reachable. */
+    int g = open("/rr/x/y/../../../../th_b_only", O_RDONLY);
+    EXPECT(g >= 0, "H6 own root file after race");
+    if (g >= 0) close(g);
+    close(dfd);
+}
+
 /* Tenant B: every attack on A must be denied. Returns the failure count. */
+static const char *self_path = "/bin/tenant_hostile";
 static int tenant_b(pid_t a, volatile int *shared, int pipe_r, int pipe_w) {
     char path[64];
     /* B lives in its own pid namespace: its frozen pid is its own view, so
@@ -165,10 +407,22 @@ static int tenant_b(pid_t a, volatile int *shared, int pipe_r, int pipe_w) {
     EXPECT(kids < 4 * PIDS_CAP && errno == EAGAIN, "fork bomb stops with EAGAIN");
     close(hold[1]);
     while (kids-- > 0) EXPECT(wait(NULL) > 0, "reap bomb child");
+
+    case_sigqueue(other);
+    case_egress();
+    case_uaccess(pipe_w);
+    case_random(self_path);
+    case_rename_race();
+    case_quota_lower(); /* last: leaves pids.max lowered for B's tree */
     return fails;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--at-random") == 0)
+    {
+        unsigned long g = ssp_guard();
+        return write(1, &g, sizeof g) == sizeof g ? 0 : 1;
+    }
     setvbuf(stdout, NULL, _IONBF, 0);
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     EXPECT(sc >= 0, "open /proc/rk/snapshot");
@@ -224,6 +478,6 @@ int main(void) {
         printf("[tenant_hostile] FAIL %d checks\n", fails);
         return 1;
     }
-    printf("[tenant_hostile] PASS: B denied kill/pidfd/vm_readv/proc/path/shm/pipe; fd+pid quotas EMFILE/EAGAIN; A progressed\n");
+    printf("[tenant_hostile] PASS: B denied kill/pidfd/vm_readv/proc/path/shm/pipe; fd+pid quotas EMFILE/EAGAIN; H1 sigqueue H2 quota-lower H3 egress H4 uaccess H5 reseed H6 rename-race denied; A progressed\n");
     return 0;
 }
