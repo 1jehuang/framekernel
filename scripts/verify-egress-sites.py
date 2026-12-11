@@ -12,14 +12,16 @@ This lint closes the call sites around it:
    there is no raw/packet path. Tenant glue (inet_sys.rs) reaches the stack
    only through the vetted Stack methods below; connect/send are the only
    ones that can originate traffic.
-2. A socket lives on the external interface only if `Sock.ext` is true, and
-   every write of `.ext` is vetted: Sock::new and bind set false, connect sets
-   it from `self.route(..)`, udp_open from its `ext` argument, accept copies
-   the listener's (listen refuses an external socket, bind refuses the host
-   address). Every `udp_open(s, Some(x))` passes a route result.
-3. No code adds/mutates in the external socket set by literal (`smut(true)`,
-   `new_tcp(_, true)`, `new_udp(true)`); TCP connect touches `e.set` only in
-   the `(true, Some(e))` arm after the route decision.
+2. TYPED: `Sock.ext` and every socket-set selector (`sref`, `smut`,
+   `new_tcp`, `new_udp`, `udp_open`) take an `inet::iface::Iface`, whose
+   field is private to `mod iface`. The only external value is minted in
+   `iface::route` (sole caller of `admit` and `permits`), so rustc rejects
+   any other path onto the NIC set. The lint pins only the type's shape:
+   private field, `Iface { ext: true }` exactly once, inside `route`, and
+   no `bool` selector. listen still refuses an external socket and bind the
+   host address (policy, not reachability).
+3. TCP connect touches `e.set` only in the `(true, Some(e))` arm after the
+   route decision.
 4. send: datagrams route (dst or connected peer) before udp_open/send_slice;
    an external stream re-routes its peer before queueing bytes.
 5. Raw NIC types (ExtNic, hal::ena, crate::net frame builder) are not
@@ -37,13 +39,6 @@ SRC = ROOT / "crates/kernel/src"
 STACK_CALLS = {"connect", "send", "bind", "listen", "accept", "recv", "close", "shutdown",
                "readiness", "poll", "ext_active", "local_addr", "peer_addr", "take_error",
                "set_nodelay"}
-EXT_WRITES = {
-    ("new", "ext: false,"),
-    ("bind", "s.ext = false;"),
-    ("udp_open", "s.ext = e;"),
-    ("connect", "s.ext = ext;"),
-    ("accept", "c.ext = s.ext;"),
-}
 
 
 def fn_body(src, name):
@@ -55,6 +50,14 @@ def fn_body(src, name):
         d += {"{": 1, "}": -1}.get(src[i], 0)
         i += 1
     return src[m.start():i]
+
+
+def fn_body_block(src, open_brace):
+    i, d = open_brace + 1, 1
+    while d and i < len(src):
+        d += {"{": 1, "}": -1}.get(src[i], 0)
+        i += 1
+    return src[open_brace:i]
 
 
 def strip_tests(t):
@@ -94,44 +97,36 @@ def check(files):
     for m in set(re.findall(r"\bst\.(\w+)\(", sysf)):
         if m not in STACK_CALLS:
             errs.append(f"inet_sys: unvetted Stack entry point st.{m}()")
-    # 2. Sock.ext writes.
-    seen = set()
-    for name, body in fns(inet):
-        for w in re.findall(r"(?<![\w.])\w+\.ext\s*=[^=][^;]*;|^\s*ext:\s*[^,]+,", body, re.M):
-            w = w.strip()
-            if w.startswith(("self.", "private.")) or (name, w) == ("with_policy", "ext: None,"):
-                continue  # Stack.ext (NIC transport): checked below
-            if (name, w) not in EXT_WRITES:
-                errs.append(f"inet.rs fn {name}: unvetted Sock.ext write: {w}")
-            seen.add((name, w))
-    for name, w in EXT_WRITES:
-        if w not in fn_body(inet, name):
-            errs.append(f"inet.rs fn {name}: missing pinned ext write {w}")
-    # self.ext (NIC Option) writes are only the loan/attach.
-    for name, body in fns(inet):
-        for w in re.findall(r"(?:self\.(?:\d\.)?|private\.)ext\s*=[^=]", body):
-            if name not in ("with_loopback", "drop", "attach_ext"):
-                errs.append(f"inet.rs fn {name}: NIC transport moved: {w}")
+    # 2. Typed interface selection.
+    im = re.search(r"\nmod iface \{", inet)
+    ib = fn_body_block(inet, im.end() - 1) if im else ""
+    if not re.search(r"pub struct Iface \{\s*ext: bool,\s*\}", ib):
+        errs.append("iface: Iface must keep a private ext field inside mod iface")
+    if inet.count("Iface { ext: true }") != 1 or "Iface { ext: true }" not in fn_body(ib, "route"):
+        errs.append("iface: an external Iface may be minted only in iface::route")
+    if "Iface { ext" in inet.replace(ib, ""):
+        errs.append("iface: Iface constructed outside mod iface")
+    if not re.search(r"(?<!_)admit\(route, granted\)", fn_body(ib, "route")) \
+            or "policy.permits(kind, ep)" not in fn_body(ib, "route"):
+        errs.append("iface::route: external Iface not gated by admit/permits")
+    if not re.search(r"^\s*ext: Iface,", inet, re.M):
+        errs.append("Sock.ext is not typed Iface")
+    for f, sig in (("sref", "ext: Iface"), ("smut", "ext: Iface"), ("new_tcp", "ext: Iface"),
+                   ("new_udp", "ext: Iface"), ("udp_open", "ext: Option<Iface>")):
+        b = fn_body(inet, f)
+        if sig not in b[: b.find("{")]:
+            errs.append(f"{f}: socket-set selector not typed Iface")
     con = fn_body(inet, "connect")
-    r, a = con.find("let (dst, ext) = self.route(s.kind, ep)?;\n        if s.local"), con.find("s.ext = ext;")
-    if not (0 <= r < a):
-        errs.append("connect: Sock.ext not set from the stream route decision")
-    for name, body in fns(inet):
-        for arg in re.findall(r"udp_open\(s, (Some\([^)]*\)|None)\)", body):
-            if arg == "None":
-                if name != "bind" or "s.ext = false;" not in body:
-                    errs.append(f"{name}: udp_open(None) on a socket not pinned local")
-            elif arg != "Some(ext)" or not re.search(r"let \(dst, ext\) = self\.route\(", body):
-                errs.append(f"{name}: udp_open({arg}) not from a route decision")
+    r = con.find("let (dst, ext) = self.route(s.kind, ep)?;\n        if s.local")
+    if r < 0 or inet.count("iface::route(&self.policy, kind, ep, host, bcast)") != 1 \
+            or not re.search(r"fn route\(&self, kind: Kind, ep: IpEndpoint\) -> Result<\(IpEndpoint, Iface\), i64> \{[^}]*iface::route\(&self\.policy", inet):
+        errs.append("connect: stream not routed through Stack::route -> iface::route")
     lis = fn_body(inet, "listen")
-    if not re.search(r"if s\.ext \{\s*return Err\(EACCES\);", lis):
+    if not re.search(r"if s\.ext\.is_ext\(\) \{\s*return Err\(EACCES\);", lis):
         errs.append("listen: external socket can become a NIC listener")
     if not re.search(r"self\.ext_addr\(\) == Some\(ip\) \{\s*return Err\(EACCES\);", fn_body(inet, "bind")):
         errs.append("bind: tenant may claim the host address")
-    # 3. no literal external-set access.
-    for pat in (r"smut\(true\)", r"new_tcp\([^)]*,\s*true\)", r"new_udp\(true\)"):
-        if re.search(pat, inet):
-            errs.append(f"inet.rs: literal external socket-set access {pat}")
+    # 3. external set touched only in the routed connect arm.
     t = con.find("(true, Some(e)) => e.set.get_mut::<tcp::Socket>(h).connect(")
     if t < 0 or t < r or inet.count("e.set.get_mut") != 1:
         errs.append("connect: external set touched outside the routed (true, Some(e)) arm")
@@ -142,7 +137,7 @@ def check(files):
     ss = snd.find("u.send_slice(data, dst)")
     if not (0 <= rd < uo < ss):
         errs.append("send: datagram leaves before its route decision")
-    rs = re.search(r"if s\.ext \{\s*if let Some\(peer\) = [^{]*\{\s*self\.route\(Kind::Stream, peer\)\?;", snd)
+    rs = re.search(r"if s\.ext\.is_ext\(\) \{\s*if let Some\(peer\) = [^{]*\{\s*self\.route\(Kind::Stream, peer\)\?;", snd)
     tq = snd.find("t.send_slice(data)")
     if not rs or not (0 <= rs.start() < tq):
         errs.append("send: external stream bytes queued without re-routing the peer")
@@ -168,13 +163,17 @@ MUTANTS = [
      "            (3, _) => Kind::Dgram,\n            _ => return -94, // ESOCKTNOSUPPORT"),
     ("linux_abi/inet_sys.rs", "        if domain != 2 {", "        if domain != 2 && domain != 17 {"),
     ("inet.rs", "        let (dst, ext) = self.route(s.kind, ep)?;\n        if s.local",
-     "        let (dst, ext) = (ep, true);\n        if s.local"),
-    ("inet.rs", "        s.ext = false;\n        s.port_held = true;", "        s.ext = true;\n        s.port_held = true;"),
-    ("inet.rs", "        if s.ext {\n            return Err(EACCES);", "        if false {\n            return Err(EACCES);"),
-    ("inet.rs", "                let h = self.udp_open(s, Some(ext))?;", "                let h = self.udp_open(s, Some(true))?;"),
-    ("inet.rs", "                if s.ext {\n                    if let Some(peer)", "                if false {\n                    if let Some(peer)"),
-    ("inet.rs", "        let h = self.new_tcp(s.nodelay, s.ext);\n        let r =", "        let h = self.new_tcp(s.nodelay, true);\n        let r ="),
-    ("inet.rs", "        c.ext = s.ext;", "        c.ext = true;"),
+     "        let (dst, ext) = (ep, s.ext);\n        if s.local"),
+    ("inet.rs", "    pub struct Iface {\n        ext: bool,", "    pub struct Iface {\n        pub ext: bool,"),
+    ("inet.rs", "        pub const LOOPBACK: Iface = Iface { ext: false };",
+     "        pub const LOOPBACK: Iface = Iface { ext: false };\n        pub const EXTERNAL: Iface = Iface { ext: true };"),
+    ("inet.rs", "        let granted = route == Route::External && policy.permits(kind, ep);",
+     "        let granted = route == Route::External;"),
+    ("inet.rs", "    fn new_udp(&mut self, ext: Iface)", "    fn new_udp(&mut self, ext: bool)"),
+    ("inet.rs", "        iface::route(&self.policy, kind, ep, host, bcast)", "        Ok((ep, s_ext()))"),
+    ("inet.rs", "    ext: Iface,\n}", "    ext: bool,\n}"),
+    ("inet.rs", "        if s.ext.is_ext() {\n            return Err(EACCES);", "        if false {\n            return Err(EACCES);"),
+    ("inet.rs", "                if s.ext.is_ext() {\n                    if let Some(peer)", "                if false {\n                    if let Some(peer)"),
     ("inet.rs", "        if !ip.is_unspecified() && self.ext_addr() == Some(ip) {\n            return Err(EACCES);",
      "        if false {\n            return Err(EACCES);"),
     ("linux_abi/inet_sys.rs", "        with_stack(&f.ns, |st| st.connect(&mut s, ep))\n            .map(|()| 0)",

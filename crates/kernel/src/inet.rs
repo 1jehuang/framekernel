@@ -127,8 +127,59 @@ pub struct Sock {
     connecting: bool,
     shut_rd: bool,
     shut_wr: bool,
-    /// Lives in the external interface's socket set (else loopback).
-    ext: bool,
+    /// Lives in the external interface's socket set (else loopback). An
+    /// external [`Iface`] is minted only by [`iface::route`].
+    ext: Iface,
+}
+
+use iface::Iface;
+
+/// Interface selection as a type: [`Iface`] has a private field, so the
+/// external interface can be named only by a value minted in [`iface::route`]
+/// (the sole caller of the Verus-proved `admit` (tenant_route) and of
+/// `EgressPolicy::permits`) or copied from an existing socket. rustc, not the
+/// egress lint, rejects any other way onto the NIC.
+mod iface {
+    use super::{EgressPolicy, IpAddress, IpEndpoint, Kind, loopback_ip};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Iface {
+        ext: bool,
+    }
+
+    impl Iface {
+        /// The loopback interface (always safe to name).
+        pub const LOOPBACK: Iface = Iface { ext: false };
+
+        /// Does this name the external NIC?
+        #[inline]
+        pub fn is_ext(self) -> bool {
+            self.ext
+        }
+    }
+
+    /// The only constructor of an external [`Iface`]: classify `ep` and
+    /// admit it only for an External route with an exact policy grant.
+    pub(super) fn route(
+        policy: &EgressPolicy,
+        kind: Kind,
+        ep: IpEndpoint,
+        host: Option<u32>,
+        bcast: Option<u32>,
+    ) -> Result<(IpEndpoint, Iface), i64> {
+        let IpAddress::Ipv4(ip) = ep.addr;
+        use crate::tenant_route::{Route, admit, classify};
+        let route = classify(u32::from_be_bytes(ip.octets()), host, bcast);
+        // Only an External route consults the grant set (Verus: `admit`).
+        let granted = route == Route::External && policy.permits(kind, ep);
+        match admit(route, granted)? {
+            true => Ok((ep, Iface { ext: true })),
+            false => Ok((
+                IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
+                Iface::LOOPBACK,
+            )),
+        }
+    }
 }
 
 /// Readiness bits, matching `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLRDHUP`.
@@ -228,7 +279,7 @@ impl Sock {
             connecting: false,
             shut_rd: false,
             shut_wr: false,
-            ext: false,
+            ext: Iface::LOOPBACK,
         }
     }
 
@@ -404,16 +455,16 @@ impl Stack {
         }
     }
 
-    fn sref(&self, ext: bool) -> &SocketSet<'static> {
-        match (ext, self.ext.as_ref()) {
+    fn sref(&self, ext: Iface) -> &SocketSet<'static> {
+        match (ext.is_ext(), self.ext.as_ref()) {
             (true, Some(e)) => &e.set,
             (false, _) => &self.set,
             (true, None) => unreachable!("external handle requires its NIC transport"),
         }
     }
 
-    fn smut(&mut self, ext: bool) -> &mut SocketSet<'static> {
-        match (ext, self.ext.as_mut()) {
+    fn smut(&mut self, ext: Iface) -> &mut SocketSet<'static> {
+        match (ext.is_ext(), self.ext.as_mut()) {
             (true, Some(e)) => &mut e.set,
             (false, _) => &mut self.set,
             (true, None) => unreachable!("external handle requires its NIC transport"),
@@ -422,28 +473,14 @@ impl Stack {
 
     /// Route a destination: `0.0.0.0` means this host (Linux), 127.0.0.1 is
     /// loopback. Permitted nonlocal unicast uses the attached external NIC.
-    /// Returns the destination and whether it is external.
-    fn route(&self, kind: Kind, ep: IpEndpoint) -> Result<(IpEndpoint, bool), i64> {
-        let IpAddress::Ipv4(ip) = ep.addr;
-        use crate::tenant_route::{Route, admit, classify};
+    /// Returns the destination and its interface (see [`iface::route`]).
+    fn route(&self, kind: Kind, ep: IpEndpoint) -> Result<(IpEndpoint, Iface), i64> {
         let host = self
             .ext
             .as_ref()
             .map(|e| u32::from_be_bytes(e.addr.octets()));
-        let route = classify(
-            u32::from_be_bytes(ip.octets()),
-            host,
-            self.ext.as_ref().and_then(|e| e.broadcast),
-        );
-        // Only an External route consults the grant set (Verus: `admit`).
-        let granted = route == Route::External && self.policy.permits(kind, ep);
-        match admit(route, granted)? {
-            true => Ok((ep, true)),
-            false => Ok((
-                IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
-                false,
-            )),
-        }
+        let bcast = self.ext.as_ref().and_then(|e| e.broadcast);
+        iface::route(&self.policy, kind, ep, host, bcast)
     }
 
     fn pump(&mut self) {
@@ -514,7 +551,7 @@ impl Stack {
         }
     }
 
-    fn new_tcp(&mut self, nodelay: bool, ext: bool) -> SocketHandle {
+    fn new_tcp(&mut self, nodelay: bool, ext: Iface) -> SocketHandle {
         let mut s = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
             tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
@@ -524,7 +561,7 @@ impl Stack {
         self.smut(ext).add(s)
     }
 
-    fn new_udp(&mut self, ext: bool) -> SocketHandle {
+    fn new_udp(&mut self, ext: Iface) -> SocketHandle {
         let s = udp::Socket::new(
             udp::PacketBuffer::new(
                 vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
@@ -552,7 +589,7 @@ impl Stack {
             return Err(EADDRNOTAVAIL);
         }
         let port = self.reserve(s.kind, ep.port, s.reuseaddr)?;
-        s.ext = false;
+        s.ext = Iface::LOOPBACK;
         s.port_held = true;
         s.local = Some(IpEndpoint::new(ep.addr, port));
         if s.kind == Kind::Dgram {
@@ -565,7 +602,7 @@ impl Stack {
         if let Some(l) = s.local {
             return Ok(l);
         }
-        let port = if s.ext {
+        let port = if s.ext.is_ext() {
             let e = self.ext.as_mut().ok_or(ENETUNREACH)?;
             let ports = match s.kind {
                 Kind::Stream => &mut e.tcp_ports,
@@ -593,7 +630,7 @@ impl Stack {
 
     /// Open the UDP socket in the set for `ext` (fixed once opened: an
     /// already-open socket on the other interface cannot reach `ext`).
-    fn udp_open(&mut self, s: &mut Sock, ext: Option<bool>) -> Result<SocketHandle, i64> {
+    fn udp_open(&mut self, s: &mut Sock, ext: Option<Iface>) -> Result<SocketHandle, i64> {
         if let State::Udp(h) = s.state {
             if ext.is_some_and(|e| e != s.ext) {
                 return Err(ENETUNREACH);
@@ -619,7 +656,7 @@ impl Stack {
             return Err(EOPNOTSUPP);
         }
         // Even a failed external connect must not turn into a NIC listener.
-        if s.ext {
+        if s.ext.is_ext() {
             return Err(EACCES);
         }
         // Linux queues backlog + 1 connections.
@@ -748,12 +785,12 @@ impl Stack {
         }
         s.ext = ext;
         let local = self.ensure_bound(s)?;
-        let src = match (ext, self.ext.as_ref()) {
+        let src = match (ext.is_ext(), self.ext.as_ref()) {
             (true, Some(e)) => e.addr,
             _ => loopback_ip(),
         };
         let h = self.new_tcp(s.nodelay, s.ext);
-        let r = match (ext, self.ext.as_mut()) {
+        let r = match (ext.is_ext(), self.ext.as_mut()) {
             (true, Some(e)) => e.set.get_mut::<tcp::Socket>(h).connect(
                 e.iface.context(),
                 dst,
@@ -820,8 +857,8 @@ impl Stack {
                         EPIPE
                     });
                 };
-                if s.ext {
-                    if let Some(peer) = self.sref(true).get::<tcp::Socket>(h).remote_endpoint() {
+                if s.ext.is_ext() {
+                    if let Some(peer) = self.sref(s.ext).get::<tcp::Socket>(h).remote_endpoint() {
                         self.route(Kind::Stream, peer)?;
                     }
                 }
@@ -951,7 +988,7 @@ impl Stack {
                 } else {
                     t.close();
                 }
-                if s.ext {
+                if s.ext.is_ext() {
                     self.ext
                         .as_mut()
                         .unwrap()
@@ -976,7 +1013,7 @@ impl Stack {
         if s.port_held {
             s.port_held = false;
             if let Some(l) = s.local {
-                if s.ext {
+                if s.ext.is_ext() {
                     let e = self.ext.as_mut().unwrap();
                     match s.kind {
                         Kind::Stream => e.tcp_ports.remove(&l.port),
@@ -1433,7 +1470,10 @@ mod tests {
         let mut st = Stack::new(0);
         let addr = [169, 254, 169, 254];
         let ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(addr)), 443);
-        assert_eq!(st.route(Kind::Stream, ep), Err(EACCES));
+        assert_eq!(
+            st.route(Kind::Stream, ep).map(|(e, i)| (e, i.is_ext())),
+            Err(EACCES)
+        );
         st.attach_ext(
             ExtNic::Frames(FrameNic::new()),
             [2, 0, 0, 0, 0, 1],
@@ -1443,9 +1483,16 @@ mod tests {
                 gateway: [169, 254, 0, 1],
             },
         );
-        assert_eq!(st.route(Kind::Stream, ep), Err(EACCES));
+        assert_eq!(
+            st.route(Kind::Stream, ep).map(|(e, i)| (e, i.is_ext())),
+            Err(EACCES)
+        );
         let ordinary = IpEndpoint::new(IpAddress::v4(192, 0, 2, 10), 443);
-        assert_eq!(st.route(Kind::Stream, ordinary), Ok((ordinary, true)));
+        assert_eq!(
+            st.route(Kind::Stream, ordinary)
+                .map(|(e, i)| (e, i.is_ext())),
+            Ok((ordinary, true))
+        );
         assert!(st.ext_frames().pop_tx().is_none());
     }
 
@@ -1470,7 +1517,10 @@ mod tests {
             );
             let dst = IpEndpoint::new(IpAddress::v4(10, 0, 2, last), 5432);
             if !blocked {
-                assert_eq!(st.route(Kind::Stream, dst), Ok((dst, true)));
+                assert_eq!(
+                    st.route(Kind::Stream, dst).map(|(e, i)| (e, i.is_ext())),
+                    Ok((dst, true))
+                );
                 continue;
             }
             let mut udp = Sock::new(Kind::Dgram);
