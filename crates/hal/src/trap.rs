@@ -763,7 +763,7 @@ pub(crate) mod x86_64 {
     /// AP (after `percpu::init_cpu`): build this CPU's GDT/TSS from the parked
     /// stacks and load them. Without stacks the AP keeps the shared GDT and no
     /// TR, so it must not run Ring 3 (`ap_has_private_tss` stays false).
-    pub fn ap_install_tss(index: usize) -> bool {
+    pub(super) fn ap_install_tss(index: usize) -> bool {
         let base = PENDING_AP_TRAP_STACKS.swap(0, Ordering::AcqRel);
         if base == 0 || index == 0 || index >= crate::tlb::MAX_CPUS {
             return false;
@@ -2012,7 +2012,7 @@ pub fn ap_prepare_trap_stacks() -> bool {
 }
 
 /// AP: load a private GDT/TSS built from the parked stacks.
-pub fn ap_install_tss(index: usize) -> bool {
+pub(crate) fn ap_install_tss(index: usize) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     return x86_64::ap_install_tss(index);
     #[allow(unreachable_code)]
