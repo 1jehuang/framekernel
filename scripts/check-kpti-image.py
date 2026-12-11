@@ -71,7 +71,7 @@ def source_items():
     """(kentry fn names, kdata static names) from `link_section` attributes."""
     kentry, kdata, macros, optional = set(), set(), set(), set()
     for d, _ds, fs in os.walk(os.path.join(ROOT, "crates")):
-        if "/target" in d:
+        if "/target" in "/" + os.path.relpath(d, ROOT):  # not ROOT's own path (a checkout may live under target/)
             continue
         for f in fs:
             if not f.endswith(".rs"):

@@ -53,7 +53,8 @@ REV=$(git rev-parse --verify "${1:-HEAD}^{commit}") || exit 2
 SHORT=${REV:0:12}
 mkdir -p target/release-gate
 R="$ROOT/target/release-gate/$SHORT.txt"
-D=$(mktemp -d "$ROOT/target/release-gate/tree.XXXXXXXX")
+# Outside target/: tree walkers skip any path containing /target.
+D=$(mktemp -d "${TMPDIR:-/tmp}/rk-release-gate.XXXXXXXX")
 git archive "$REV" | tar -x -C "$D" || exit 2
 { echo "rev $REV"; echo "tree $(git rev-parse "$REV^{tree}")"; echo "date $(date -u +%FT%TZ)"; } >"$R"
 echo "release-gate: $REV in clean archive $D"
