@@ -41,6 +41,9 @@ ALLOW = {
     ("linux_abi", "fcntl_lock", "R2"):
         "the two `struct flock` reads are on disjoint paths: the first is in the "
         "non-file `else` branch, which always returns",
+    ("linux_abi", "write_file_range_from_user", "R2"):
+        "disjoint paths (feaf4904): the control-file `kbuf` fetch is inside an `if` "
+        "that always returns `publish(..)`; only the other path fetches into `staged`",
 }
 # Pointer argument index per fetch kind (receiver excluded).
 PTR_ARG = {"read_user_str_array": 1}

@@ -25,6 +25,8 @@ run verify-ap-trampoline python3 scripts/verify-ap-trampoline.py --mutants
 [ -f scripts/verify-clone-resync.py ] && run verify-clone-resync python3 scripts/verify-clone-resync.py --selftest
 run verify-snapshot-randomness python3 scripts/verify-snapshot-randomness.py --selftest
 run verify-egress-sites python3 scripts/verify-egress-sites.py --selftest
+run verify-copy-once python3 scripts/verify-copy-once.py
+run check-proof-wiring python3 scripts/check-proof-wiring.py
 
 lint=$(python3 scripts/lint-syscall-panics.py 2>&1); lrc=$?
 if [ $lrc -ne 0 ]; then
