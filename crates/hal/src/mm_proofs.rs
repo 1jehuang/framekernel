@@ -662,3 +662,49 @@ fn uefi_map_descriptor_reads_in_bounds() {
         }
     }
 }
+
+/// Conditional boot contract: decode one firmware block with the production
+/// parser, then issue both pages of a disjoint usable descriptor. BootInfo
+/// itself does not establish the disjointness premise.
+#[kani::proof]
+#[kani::unwind(12)]
+fn parsed_reservation_disjoint_handoff() {
+    let base: u64 = kani::any();
+    let limit: u64 = kani::any();
+    kani::assume(base <= limit && limit - base < u64::MAX);
+    let mut bytes = [0u8; 80];
+    let range = if kani::any() {
+        bytes[..4].copy_from_slice(b"DMAR");
+        bytes[4] = 72;
+        bytes[48] = 1;
+        bytes[50] = 24;
+        bytes[56..64].copy_from_slice(&base.to_le_bytes());
+        bytes[64..72].copy_from_slice(&limit.to_le_bytes());
+        let info = crate::dmar::parse_dmar_bytes(&bytes[..72]).unwrap();
+        assert_eq!(info.rmrrs().len(), 1);
+        (info.rmrrs()[0].base, info.rmrrs()[0].limit)
+    } else {
+        bytes[..4].copy_from_slice(b"IVRS");
+        bytes[4] = 80;
+        bytes[48] = 0x20;
+        bytes[49] = 1;
+        bytes[50] = 32;
+        bytes[64..72].copy_from_slice(&base.to_le_bytes());
+        bytes[72..80].copy_from_slice(&(limit - base + 1).to_le_bytes());
+        let info = crate::ivrs::parse_ivrs_bytes(&bytes).unwrap();
+        assert_eq!(info.unity().len(), 1);
+        (info.unity()[0].base, info.unity()[0].limit)
+    };
+    assert_eq!(range, (base, limit));
+    let start = MIN_ALLOC_ADDR + u64::from(kani::any::<u16>()) * PAGE_SIZE;
+    kani::assume(start > limit || start + 2 * PAGE_SIZE <= base);
+    let mut info = BootInfo::empty();
+    info.push_usable_region(start, 2 * PAGE_SIZE);
+    let mut allocator = FrameAllocator::empty();
+    allocator.init_from_boot_info(&info);
+    for _ in 0..2 {
+        let addr = allocator.alloc_frame().unwrap().addr;
+        assert!(addr > range.1 || addr + PAGE_SIZE <= range.0);
+    }
+    assert!(allocator.alloc_frame().is_none());
+}
