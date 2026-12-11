@@ -85,7 +85,9 @@ impl RootLifetime {
         true
     }
     fn finish_drain(&mut self, pid: i64) {
-        assert!(self.draining && self.root == Some(pid));
+        if !(self.draining && self.root == Some(pid)) {
+            return;
+        }
         if let Some(store) = self.snapshots.take() {
             store.end_session();
         }
@@ -261,7 +263,9 @@ fn mm_put(mm: &mut BTreeMap<u64, MmShare>, task: &mut TaskMeta) -> bool {
         task.loaded = None;
         return true;
     }
-    let e = mm.remove(&task.pml4).expect("present");
+    let Some(e) = mm.remove(&task.pml4) else {
+        return false;
+    };
     task.owns_pml4 = e.owned;
     task.loaded = e.loaded;
     false
@@ -399,7 +403,7 @@ pub(super) fn mailbox_post(pid: i64, ppid: i64, b: [u8; 16]) -> i64 {
 pub(super) fn mailbox_collect(me: i64, child: i64, take: bool) -> Option<[u8; 16]> {
     let mut s = SCHED.lock();
     let i = s.mailbox.iter().position(|e| e.0 == child && e.1 == me)?;
-    let b = s.mailbox[i].2;
+    let b = s.mailbox.get(i)?.2;
     if take {
         s.mailbox.swap_remove(i);
     }
@@ -2257,7 +2261,10 @@ fn reap_child(s: &mut Sched, proc: &mut ProcessContext, c: crate::ownership::Chi
         return;
     };
     let z = if keep {
-        s.zombies[i]
+        let Some(&z) = s.zombies.get(i) else {
+            return;
+        };
+        z
     } else {
         let z = s.zombies.remove(i);
         // Reaped: the task's pids charge is released exactly once.
@@ -2397,7 +2404,9 @@ fn signal_reached(
             .values()
             .any(|c| c.proc.task.vfork_parent == Some(pid))
             || cur.task.vfork_parent == Some(pid);
-        let p = s.parked.get_mut(&pid).expect("checked");
+        let Some(p) = s.parked.get_mut(&pid) else {
+            return -crate::proc::ESRCH;
+        };
         p.proc.sig_tkill &= !signal::sigbit(sig);
         p.proc.post_signal(sig, None);
         if !in_vfork && s.rq.is_blocked((pid, 0)) {
@@ -2546,7 +2555,9 @@ fn notify_child_exit(s: &mut Sched, parent: i64) {
 /// Retire parked `pid` with fatal `sig` (a zombie for its parent).
 /// `killer`: the caller's `(pid, ns, no_child_wait)`, which is not parked.
 fn kill_parked(s: &mut Sched, pid: i64, sig: u64, killer: Option<(i64, u64, bool)>) {
-    let mut p = s.parked.remove(&pid).expect("checked");
+    let Some(mut p) = s.parked.remove(&pid) else {
+        return;
+    };
     s.life.futexes.purge(pid);
     s.pids.threads_gone(extra_threads(&p.proc));
     ns_put(s, p.proc.task.ns);
