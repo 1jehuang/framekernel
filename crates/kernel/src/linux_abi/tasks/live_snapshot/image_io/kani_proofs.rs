@@ -209,11 +209,11 @@ fn prove_obj_header_total() {
     }
 }
 
-/// FD blob header: arbitrary bytes (cwd up to 3 bytes, as UTF-8 and
+/// FD blob header: arbitrary bytes (cwd up to 11 bytes, as UTF-8 and
 /// NUL scans unwind per byte) never panic; an accepted header has an
 /// absolute NUL-free cwd and at most `MAX_FDS` records.
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(14)]
 fn prove_fd_blob_header_total() {
     const N: usize = 8 + 3 + 8;
     let buf: [u8; N] = kani::any();
