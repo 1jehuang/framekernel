@@ -17,6 +17,29 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 // `mitigation_policy`, re-exported here unchanged.
 pub use crate::mitigation_policy::*;
 
+/// Verus-verified issue glue (`issue_on` / `enter_on`): the barriers
+/// executed are exactly the policy's, VERW last.
+#[path = "switch_fence.rs"]
+pub mod switch_fence;
+
+/// The real barrier primitives behind the verified glue.
+struct Hw;
+
+impl switch_fence::BarrierHw for Hw {
+    #[inline]
+    fn ibpb(&mut self) {
+        ibpb_barrier();
+    }
+    #[inline]
+    fn l1d(&mut self) {
+        l1d_flush();
+    }
+    #[inline]
+    fn verw(&mut self) {
+        verw_mds_clear();
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod imp {
     use super::CpuMitigationCaps;
@@ -169,16 +192,7 @@ pub fn cross_tenant_barrier(caps: CpuMitigationCaps) {
 
 #[inline]
 fn issue(a: SwitchPolicy) {
-    if a.ibpb {
-        ibpb_barrier();
-    }
-    if a.l1d {
-        l1d_flush();
-    }
-    // Last: VERW also scrubs buffers the flushes above may have filled.
-    if a.verw {
-        verw_mds_clear();
-    }
+    switch_fence::issue_on(&mut Hw, a);
 }
 
 /// Boot-detected policy (all CPUs of a host share one microcode level).
@@ -206,12 +220,14 @@ pub fn current_policy() -> SwitchPolicy {
 /// this CPU since; returns whether it did.
 pub fn enter_tenant(id: u64) -> bool {
     let prev = crate::percpu::set_current_tenant(id);
-    let a = switch_actions(prev, id, current_policy());
+    // Same tenant: `switch_actions` names no barrier (Verus
+    // `lemma_same_tenant_free`), so skip the timing too.
     if prev == id {
         return false;
     }
     let t0 = crate::rng::rdtsc();
-    issue(a);
+    let fenced = switch_fence::enter_on(&mut Hw, prev, id, current_policy());
+    debug_assert!(fenced);
     SWITCH_CYCLES.fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
     SWITCHES.fetch_add(1, Ordering::Relaxed);
     true

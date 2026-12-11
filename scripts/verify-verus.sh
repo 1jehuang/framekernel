@@ -486,6 +486,12 @@ MUTANTS=(
   "crates/hal/verus/mitigation_policy.rs|crates/hal/src/mitigation_policy.rs|        verw: caps.md_clear && !immune_mds,|        verw: caps.md_clear,|VERW issued per ARCH_CAPABILITIES ignored (MDS_NO+TAA_NO parts pay, or policy drift)"
   "crates/hal/verus/mitigation_policy.rs|crates/hal/src/mitigation_policy.rs|    if prev == next {|    if prev != next {|cross-tenant switch skips IBPB/VERW/L1D barriers (residue leak)"
   "crates/hal/verus/mitigation_policy.rs|crates/hal/src/mitigation_policy.rs|(self.l1d as u8) << 2;|(self.l1d as u8) << 1;|stored policy loses the L1D flush bit"
+  "crates/hal/verus/switch_fence.rs|crates/hal/src/switch_fence.rs|        hw.ibpb();|        let _ = 0u8;|cross-tenant switch issues no IBPB (branch-target residue leaks)"
+  "crates/hal/verus/switch_fence.rs|crates/hal/src/switch_fence.rs|        hw.l1d();|        hw.verw();|L1D flush replaced by a second VERW (L1D residue leaks)"
+  "crates/hal/verus/switch_fence.rs|crates/hal/src/switch_fence.rs|        hw.verw();|        if a.l1d { hw.verw(); }|VERW skipped on parts without L1D flush (MDS buffers leak)"
+  "crates/hal/verus/switch_fence.rs|crates/hal/src/switch_fence.rs|    let a = switch_actions(prev, next, p);|    let a = p;|same-tenant re-entry pays every barrier (log no longer the decided actions)"
+  "crates/hal/verus/switch_fence.rs|crates/hal/src/switch_fence.rs|    prev != next|    true|enter_on reports a switch for the same tenant"
+  "crates/hal/verus/switch_fence.rs|crates/hal/src/switch_fence.rs|            Barrier::Verw => (r.0, next, r.2),|            Barrier::Verw => (r.0, r.1, r.2),|residue model: VERW does not scrub CPU buffers (lemma_issued_clean must fail)"
   "crates/hal/verus/xstate_plan.rs|crates/hal/src/xstate_plan.rs|    if d2_ebx != XSAVE_AVX_OFFSET {|    if d2_ebx < XSAVE_AVX_OFFSET {|XSAVE enabled with the AVX component at a non-standard offset"
   "crates/hal/verus/xstate_plan.rs|crates/hal/src/xstate_plan.rs|        Some(end) if end <= area => Some(XCR0_MANAGED),|        Some(_end) => Some(XCR0_MANAGED),|XSAVE area overflows FxState (save writes past the buffer)"
   "crates/hal/verus/xstate_plan.rs|crates/hal/src/xstate_plan.rs|leaf1_ecx & AVX == 0 {|leaf1_ecx & AVX == 1 {|XCR0 AVX enabled on a CPU without AVX (#GP on xsetbv)"
@@ -867,5 +873,6 @@ python3 scripts/verify-fork-tree-steps.py --mutants || { echo "[verus] FAIL veri
 python3 scripts/verify-frame-alloc-sites.py --mutants || { echo "[verus] FAIL verify-frame-alloc-sites.py" >&2; fail=1; }
 python3 scripts/verify-dma-sites.py --mutants || { echo "[verus] FAIL verify-dma-sites.py" >&2; fail=1; }
 python3 scripts/verify-shootdown-sites.py --mutants || { echo "[verus] FAIL verify-shootdown-sites.py" >&2; fail=1; }
+python3 scripts/verify-switch-barriers.py --mutants || { echo "[verus] FAIL verify-switch-barriers.py" >&2; fail=1; }
 python3 scripts/verify-secret-flow.py --mutants || { echo "[verus] FAIL verify-secret-flow.py" >&2; fail=1; }
 [[ $fail == 0 ]] && echo "[verus] OK" || { echo "[verus] FAILED" >&2; exit 1; }
