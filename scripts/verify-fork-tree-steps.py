@@ -104,9 +104,29 @@ def regions(src):
     return out
 
 
+# Ordered, branch-local ownership transfers. Match tokens rather than lines so
+# harmless formatting changes do not matter. This checks wiring, not CAS atomicity.
+TRANSFERS = {
+    "adopt only as sole holder": "if !m.cow_is_shared(t) { return m .cas(table, i, e, crate::pt_share::adopt_link(e))",
+    "retry balances speculative child share": "if let Err(now) = m.cas(t, j, c, n) { m.cow_put(c & ADDRESS); c = now; continue; } } m.set(new, j, n);",
+    "unpublished child destroyed on failed install": 'Err(_) => { destroy(m, new, child); Err("page-table link changed during unshare")',
+    "replaced link drops exactly its old reference": "match m.cas(table, i, e, crate::pt_share::private_link(e, new)) { Ok(()) => { if !m.cow_put(t) { m.retire_subtree(t, child); } Ok(()) } Err(_) =>",
+    "covered link drop after successful detach": "if s < lo || s.saturating_add(span) > hi { continue; } if !m.retire_room() { return Err(()); } if m.cas(t, i, e, 0).is_err() { continue; } if !m.cow_put(e & ADDRESS) { m.retire_subtree(e & ADDRESS, level - 1); }",
+}
+
+
+def compact(src):
+    return re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", src))
+
+
 def check(src):
     errs = []
     rows = [(f, s, g, w) for f, s, g, w in STEPS] + [(f, s, [], w) for f, s, w in OPEN + EXEMPT]
+    for reason, transfer in TRANSFERS.items():
+        name = "walk" if reason.startswith("covered") else "unshare_link"
+        bodies = [compact("\n".join(body)) for fn, body in regions(src) if fn == name]
+        if sum(body.count(compact(transfer)) for body in bodies) != 1:
+            errs.append(f"{name}: missing or ambiguous transfer: {reason}")
     used = [0] * len(rows)
     for fn, body in regions(src):
         text = "\n".join(body)
@@ -131,6 +151,10 @@ def check(src):
 
 
 MUTANTS = [
+    ("if !m.cow_is_shared(t) {", "if m.cow_is_shared(t) {", "adopt while still shared"),
+    ("m.cow_put(c & ADDRESS);", "m.cow_put(new);", "rollback drops the wrong child"),
+    ("if !m.cow_put(t) {", "if m.cow_put(t) {", "retire still-referenced old table"),
+    ("m.retire_subtree(e & ADDRESS, level - 1);", "m.retire_subtree(t, level);", "retire parent instead of detached subtree"),
     ("while cow_candidate(e) && m.cow_share(e & ADDRESS)", "while m.cow_share(e & ADDRESS)",
      "fork CoW-aliases a non-candidate leaf"),
     ("let n = crate::pt_share::shared_link(e);", "let n = e;", "share_tree links in private form"),
