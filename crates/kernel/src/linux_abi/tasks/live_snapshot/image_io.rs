@@ -1277,7 +1277,8 @@ fn export_space(
                 // PROT_NONE leaf: usercopy faults by design; read its frame.
                 paging::read_prot_none_page(va, &mut buf).map_err(|_| -EFAULT)
             } else {
-                uaccess::copy_from_user(va, buf.as_mut_slice())
+                let page: &mut [u8] = buf.as_mut_slice();
+                uaccess::copy_from_user(va, page)
             };
             if let Err(e) = read {
                 result = Err(e);
