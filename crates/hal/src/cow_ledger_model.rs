@@ -47,7 +47,12 @@
 //! Error paths free the partial child root through [`lemma_destroy`].
 //! `drop_covered` with its recursive retirement [`lemma_drop_covered`] and
 //! `unshare_link`'s commit plus retirement [`lemma_unshare_commit`] (both
-//! over [`lemma_unlink`]). Still open: `unshare_link`'s fill loop (`push_down`).
+//! over [`lemma_unlink`]). `unshare_link`'s fill loop: `push_down` Keep
+//! [`lemma_fill_keep`], Share [`lemma_fill_share`] (copy stays unreferenced
+//! for the commit), lost CAS [`lemma_fill_retry`]; level-1 slots and the
+//! `cow_share`-refused fallback reuse the `populate_slot` lemmas. The code's
+//! publish-first commit equals the modelled clear/put/publish
+//! [`lemma_unshare_commit_order`].
 //!
 //! Call-site refinement (lint, not proof): `scripts/verify-fork-tree-steps.py`
 //! requires every page-table write in `paging::fork_tree` and `cow_fault`
@@ -1656,6 +1661,134 @@ pub proof fn lemma_unshare_commit(s: St, t: u64, i: int, v: u64, dec: spec_fn(na
         assert(link_ok(r, t, i));
         assert(r.live.contains(n));
     }
+}
+
+// ------------------------------------------------- unshare_link fill loop
+
+/// The production commit order of `unshare_link`: publish the private copy
+/// `v` over `t[i]` first (`m.cas(table, i, e, private_link(e, new))`), then
+/// `cow_put(a)` and, on the last reference, `retire_subtree(a, child)`.
+pub open spec fn unshare_commit_code(s: St, t: u64, i: int, v: u64, dec: spec_fn(nat, int, u64) -> Teardown) -> St {
+    let a = (s.tab)(t)[i] & ADDR;
+    let pubd = write(s, t, i, v);
+    match put_model((pubd.cnt)(a)) {
+        Some(c) => setc(pubd, a, c),
+        None => destroy_from(pubd, a, ((s.lvl)(t) - 1) as nat, 0, dec),
+    }
+}
+
+/// The code's publish-first order is the same state as the modelled clear,
+/// put, publish of [`lemma_unshare_commit`], so that lemma covers the code.
+pub proof fn lemma_unshare_commit_order(s: St, t: u64, i: int, v: u64, dec: spec_fn(nat, int, u64) -> Teardown)
+    requires 0 <= i < (s.tab)(t).len(),
+    ensures ({
+        let a = (s.tab)(t)[i] & ADDR;
+        let s1 = write(s, t, i, 0);
+        unshare_commit_code(s, t, i, v, dec) == match put_model((s1.cnt)(a)) {
+            Some(c) => write(setc(s1, a, c), t, i, v),
+            None => destroy_from(write(s1, t, i, v), a, ((s.lvl)(t) - 1) as nat, 0, dec),
+        }
+    }),
+{
+    let a = (s.tab)(t)[i] & ADDR;
+    let s1 = write(s, t, i, 0);
+    let w = write(s, t, i, v);
+    let w1 = write(s1, t, i, v);
+    assert((w1.tab)(t) =~= (w.tab)(t));
+    assert(w1.tab =~= w.tab);
+    assert(w1 == w);
+    match put_model((s1.cnt)(a)) {
+        Some(c) => {
+            let x = setc(w, a, c);
+            let y = write(setc(s1, a, c), t, i, v);
+            assert(x.tab =~= y.tab);
+            assert(x.cnt =~= y.cnt);
+            assert(x == y);
+        },
+        None => {},
+    }
+}
+
+/// Fill loop, `push_down(c) == Keep` (`c` not present): `new[j] = c`
+/// copies an uncounted entry into the unlinked copy, moving no reference.
+pub proof fn lemma_fill_keep(s: St, dst: u64, j: int, c: u64, ex: Set<u64>)
+    requires inv(s, ex), s.live.contains(dst), 1 < (s.lvl)(dst) <= 4, 0 <= j < 512,
+        (s.tab)(dst)[j] == 0, c & P == 0,
+    ensures inv(write(s, dst, j, c), ex),
+        forall|x: u64| #[trigger] refs(write(s, dst, j, c), x) == refs(s, x),
+{
+    let lv = (s.lvl)(dst);
+    lemma_zero_uncounted(lv, j);
+    assert(!counted(lv, j, c));
+    assert forall|x: u64| #[trigger] at(lv, j, c, x) == at(lv, j, (s.tab)(dst)[j], x) by {}
+    lemma_write_same(s, dst, j, c, ex);
+    assert forall|x: u64| #[trigger] refs(write(s, dst, j, c), x) == refs(s, x) by {
+        lemma_write_refs(s, dst, j, c, x);
+    }
+}
+
+/// Fill loop, `push_down(c) == Share(n)` with `cow_share` taking a
+/// reference and the parent holding `n` (the CAS from `c` won, or `c == n`
+/// and the code skips the CAS: the write is then a no-op): the copy links
+/// the same child in shared form ([`lemma_shared_child_copy`]). The
+/// premises on `c` and `n` are `push_down`'s `ensures`. The copy `new`
+/// stays unreferenced with no count, as the commit requires.
+pub proof fn lemma_fill_share(s: St, t: u64, new: u64, j: int, n: u64, sh: Option<u32>, ex: Set<u64>)
+    requires inv(s, ex), s.live.contains(t), s.live.contains(new), t != new,
+        2 <= (s.lvl)(t) <= 3, (s.lvl)(new) == (s.lvl)(t), 0 <= j < 512, (s.tab)(new)[j] == 0,
+        (s.tab)(t)[j] & (P | HUGE) == P,
+        crate::pt_share::shared_spec(n), n & ADDR == (s.tab)(t)[j] & ADDR,
+        sh is Some, share_post((s.cnt)(n & ADDR), sh),
+    ensures ({
+        let r = share_link_step(s, t, new, j, n);
+        &&& inv(r, ex)
+        &&& n & ADDR != new
+        &&& refs(r, new) == refs(s, new) && (r.cnt)(new) == (s.cnt)(new)
+        &&& r.live == s.live && r.lvl == s.lvl
+    }),
+{
+    let lv = (s.lvl)(t);
+    let c = (s.tab)(t)[j];
+    let a = c & ADDR;
+    lemma_k();
+    crate::pt_share::lemma_k();
+    assert(n & (1u64 | 2u64 | 0x80u64 | 0x800u64) == (1u64 | 0x800u64)
+        ==> n & 2u64 == 0 && n & (1u64 | 0x80u64 | 0x800u64) == (1u64 | 0x800u64)
+            && n & 1u64 != 0 && n & 0x80u64 == 0) by (bit_vector);
+    assert(c & (1u64 | 0x80u64) == 1u64 ==> c & 1u64 != 0 && c & 0x80u64 == 0) by (bit_vector);
+    assert(counted(lv, j, c) && counted(lv, j, n) && shared_link_spec(n));
+    assert(link_ok(s, t, j));
+    assert((s.lvl)(a) == lv - 1);
+    assert(a != new);
+    lemma_shared_child_copy(s, t, new, j, n, sh, ex);
+    let s1 = write(s, t, j, n);
+    let s2 = write(s1, new, j, n);
+    let r = share_link_step(s, t, new, j, n);
+    lemma_write_struct(s, t, j, n);
+    lemma_write_refs(s, t, j, n, new);
+    assert(at(lv, j, n, new) == 0 && at(lv, j, c, new) == 0);
+    assert((s1.lvl)(new) == lv && (s1.tab)(new)[j] == 0);
+    assert(refs(s1, new) == refs(s, new));
+    lemma_write_refs(s1, new, j, n, new);
+    lemma_zero_uncounted(lv, j);
+    assert(!counted(lv, j, 0u64));
+    assert(rc(lv, j, 0u64, new) == 0);
+    assert(at(lv, j, (s1.tab)(new)[j], new) == 0);
+    assert(refs(s2, new) == refs(s1, new));
+    lemma_refs_eq(s2, r, new);
+    assert(refs(r, new) == refs(s, new));
+}
+
+/// Fill loop, the CAS on `t[j]` lost: `cow_put` returns the reference
+/// `cow_share` took, so the state is unchanged and the loop retries.
+pub proof fn lemma_fill_retry(s: St, f: u64, sh: Option<u32>)
+    requires share_post((s.cnt)(f), sh), sh is Some,
+    ensures put(setc(s, f, ((s.cnt)(f) + 1) as u32), f) == s,
+{
+    let s1 = setc(s, f, ((s.cnt)(f) + 1) as u32);
+    let r = put(s1, f);
+    assert(r.cnt =~= s.cnt);
+    assert(r == s);
 }
 
 } // verus!
