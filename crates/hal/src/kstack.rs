@@ -67,6 +67,36 @@ fn guard_hit(rsp: u64, g: u64) -> bool {
     rsp >= g && rsp - g < PAGE as u64 + GUARD_SLACK
 }
 
+#[cfg(kani)]
+mod ap_guard_proofs {
+    use super::*;
+
+    /// Two disjoint stack allocations, each at least a guard and one usable
+    /// page. Registration ordinals are BSP boot order, not hardware APIC IDs.
+    #[kani::proof]
+    fn ap_guard_registration_and_hit_are_distinct() {
+        let ap: usize = kani::any();
+        let other: usize = kani::any();
+        let kind: usize = kani::any();
+        let other_kind: usize = kani::any();
+        kani::assume(ap < MAX_CPUS && other < MAX_CPUS && ap != other);
+        kani::assume(kind < GUARDS_PER_AP && other_kind < GUARDS_PER_AP);
+        let index = ap * GUARDS_PER_AP + kind;
+        let other_index = other * GUARDS_PER_AP + other_kind;
+        assert_eq!(guard_slot(index, GUARD_CAP), Some(index));
+        assert_eq!(guard_slot(other_index, GUARD_CAP), Some(other_index));
+        assert_ne!(index, other_index);
+
+        let g: u64 = kani::any();
+        let h: u64 = kani::any();
+        let rsp: u64 = kani::any();
+        kani::assume(g.abs_diff(h) >= 2 * PAGE as u64);
+        kani::assume(rsp >= g && rsp - g < 4096 + 64);
+        assert!(guard_hit(rsp, g));
+        assert!(!guard_hit(rsp, h));
+    }
+}
+
 /// Initial RSP for `run_on_boot_stack`: the end of the `[guard | stack]`
 /// static at `base`. Verus (every input): `None` unless `base` is page
 /// aligned and the stack fits below the top of the address space; otherwise
