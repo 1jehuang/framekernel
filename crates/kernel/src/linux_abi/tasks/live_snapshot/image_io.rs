@@ -2973,3 +2973,6 @@ mod tests {
         assert!(zombies_from_blob(&zombies_blob(&[(0, 0, 0)]), 1).is_none());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
