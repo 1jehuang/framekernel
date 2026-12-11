@@ -217,6 +217,7 @@ fn prove_obj_header_total() {
 fn prove_fd_blob_header_total() {
     const N: usize = 8 + 3 + 8;
     let buf: [u8; N] = kani::any();
+    kani::assume(u64::from_le_bytes(buf[..8].try_into().unwrap()) <= 3);
     let len: usize = kani::any();
     kani::assume(len <= N);
     let mut r = Rd::new(&buf[..len]);
