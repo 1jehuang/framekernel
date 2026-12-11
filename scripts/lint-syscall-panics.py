@@ -28,7 +28,20 @@ KINDS = {
 }
 
 
-def files(root):
+TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+
+
+def test_only_children(root, f):
+    """Files of out-of-line `#[cfg(test)] mod name;` items declared in `f`."""
+    src = open(os.path.join(root, f), encoding="utf-8").read()
+    base, name = os.path.split(f)
+    stem = base if name in ("mod.rs", "lib.rs", "main.rs") else os.path.join(base, name[:-3])
+    for m in TEST_MOD.finditer(src):
+        for c in (os.path.join(stem, m.group(1) + ".rs"), os.path.join(stem, m.group(1), "mod.rs")):
+            yield os.path.normpath(c)
+
+
+def all_files(root):
     for s in SCAN:
         p = os.path.join(root, s)
         if os.path.isfile(p):
@@ -38,6 +51,20 @@ def files(root):
                 for f in sorted(fs):
                     if f.endswith(".rs"):
                         yield os.path.relpath(os.path.join(d, f), root)
+
+
+def files(root):
+    """Scanned files, minus test-only module files (compiled only under test)."""
+    fs = list(all_files(root))
+    skip = {c for f in fs for c in test_only_children(root, f)}
+    # A test-only module's own children are test-only too.
+    while True:
+        more = {c for f in fs if f in skip for c in test_only_children(root, f)} - skip
+        more |= {f for f in fs if f not in skip and any(f.startswith(d[:-3] + os.sep) for d in skip)}
+        if not more:
+            break
+        skip |= more
+    return [f for f in fs if os.path.normpath(f) not in skip]
 
 
 def strip(src):
@@ -186,6 +213,19 @@ def selftest(root):
         ok_t = check(t, quiet=True)
         print(f"[no-panic-lint] cfg(test) exemption: {'ok' if ok_t else 'WRONGLY FLAGGED'}")
         ok &= ok_t
+    # an out-of-line test module losing its `#[cfg(test)]` must be scanned again
+    with tempfile.TemporaryDirectory() as t:
+        for s in SCAN + [ALLOW]:
+            src, dst = os.path.join(root, s), os.path.join(t, s)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            (shutil.copytree if os.path.isdir(src) else shutil.copy)(src, dst)
+        p = os.path.join(t, "crates/kernel/src/linux_abi.rs")
+        src = open(p).read()
+        assert "#[cfg(test)]\nmod errno_tests;" in src
+        open(p, "w").write(src.replace("#[cfg(test)]\nmod errno_tests;", "mod errno_tests;", 1))
+        killed = not check(t, quiet=True)
+        print(f"[no-panic-lint] mutant test-mod-cfg-dropped: {'KILLED' if killed else 'SURVIVED'}")
+        ok &= killed
     sys.exit(0 if ok else 1)
 
 

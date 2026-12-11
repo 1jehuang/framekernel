@@ -9,6 +9,8 @@ events = []
 trees = {}
 controller = None
 for line in lines:
+    if line.startswith('RETAIN-FAIL'):
+        sys.exit('retained census reported failure')
     if line.startswith('LIVE-WORKER-FAIL'):
         sys.exit('worker reported failure during footprint run')
     if line.startswith('[tree]'):

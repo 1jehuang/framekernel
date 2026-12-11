@@ -353,7 +353,7 @@ fn reserve_thread_ids(ids: &mut BTreeMap<i64, ()>, leader: i64, b: &[u8], v2: bo
     let n = thread_rec_len(v2);
     ip::threads_count(b.len(), n)?;
     let mut leader_seen = false;
-    for tid in core::iter::once(word(b, 0)).chain(b[8..].chunks_exact(n).map(|r| word(r, 0))) {
+    for tid in core::iter::once(word(b, 0)).chain(b.get(8..)?.chunks_exact(n).map(|r| word(r, 0))) {
         if tid == 0 || tid > i32::MAX as u64 {
             return None;
         }
@@ -573,9 +573,9 @@ impl ObjOut {
         }
         let mut flags = u64::from(s.stream);
         let mut data = Vec::new();
-        for (i, e) in ends.iter().enumerate() {
+        for (i, (e, peer)) in ends.iter().zip(ends.iter().rev()).enumerate() {
             let l = e.link.lock();
-            if !Arc::ptr_eq(&l.tx_eof, &ends[1 - i].link.lock().rx_eof) {
+            if !Arc::ptr_eq(&l.tx_eof, &peer.link.lock().rx_eof) {
                 return Err(-EINVAL);
             }
             flags |=
@@ -960,7 +960,7 @@ fn objects_from_blob(
                         let Obj::Pair(pair) = out.get((target & (WATCH_SIDE - 1)) as usize)? else {
                             return None;
                         };
-                        pair[usize::from(target & WATCH_SIDE != 0)]
+                        pair.get(usize::from(target & WATCH_SIDE != 0))?
                             .pair_identity
                             .clone()?
                     } else {
@@ -1148,7 +1148,7 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
             },
             FD_PAIR if y < 2 => {
                 let Obj::Pair(pair) = obj()? else { return None };
-                FdEntry::Local(pair[y as usize].clone())
+                FdEntry::Local(pair.get(usize::try_from(y).ok()?)?.clone())
             }
             FD_RESET => FdEntry::Reset,
             _ => return None,
@@ -1162,7 +1162,7 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
     for e in fds.iter().flatten() {
         if let FdEntry::Epoll(ep) = e {
             for i in ep.lock().iter() {
-                let identity = watch_identity(fds[i.fd as usize].as_ref()?)?;
+                let identity = watch_identity(fds.get(usize::try_from(i.fd).ok()?)?.as_ref()?)?;
                 if !Arc::ptr_eq(&identity, i.event_identity.as_ref()?) {
                     return None;
                 }
@@ -1207,19 +1207,23 @@ fn zombies_from_blob(b: &[u8], nprocs: usize) -> Option<Vec<(usize, i64, i32)>> 
 /// debug chain on the 100 KiB syscall slice (scripts/check-stack-frames.py).
 type PageMap = BTreeMap<u64, Box<[u8; crate::snapshot_image::PAGE]>>;
 
-/// A zeroed heap page, built without a 4 KiB stack temporary.
-fn heap_page() -> Box<[u8; crate::snapshot_image::PAGE]> {
+/// A zeroed heap page, built without a 4 KiB stack temporary. The length
+/// conversion cannot fail (the vec has exactly `PAGE` bytes); it is still an
+/// errno, never a panic (no-panic lint).
+fn heap_page() -> Result<Box<[u8; crate::snapshot_image::PAGE]>, i64> {
     alloc::vec![0u8; crate::snapshot_image::PAGE]
         .into_boxed_slice()
         .try_into()
-        .unwrap_or_else(|_| unreachable!("vec has PAGE bytes"))
+        .map_err(|_| -ENOMEM)
 }
 
 /// Heap copy of `src` (no stack temporary).
-fn heap_copy(src: &[u8; crate::snapshot_image::PAGE]) -> Box<[u8; crate::snapshot_image::PAGE]> {
-    let mut b = heap_page();
+fn heap_copy(
+    src: &[u8; crate::snapshot_image::PAGE],
+) -> Result<Box<[u8; crate::snapshot_image::PAGE]>, i64> {
+    let mut b = heap_page()?;
     b.copy_from_slice(src);
-    b
+    Ok(b)
 }
 /// Pages still equal to their file: vaddr -> (path, file, offset).
 type FileMap = BTreeMap<u64, (Arc<str>, FileRef, u64)>;
@@ -1252,6 +1256,9 @@ fn export_space(
     for v in mm.vmas.iter() {
         paint.paint(v.start, v.end, prot_of(v.flags));
     }
+    // Before the switch: an allocation failure must not leave `pml4` active.
+    let mut buf = heap_page()?;
+    let mut fbuf = heap_page()?;
     let active = paging::active_pml4();
     paging::switch_pml4(pml4);
     let mut resident: Vec<(u64, PageFlags)> = Vec::new();
@@ -1260,11 +1267,9 @@ fn export_space(
             resident.push((va, f));
         }
     });
-    let mut buf = heap_page();
     let mut result = walked.map_err(|_| -EINVAL);
     let mut pages = PageMap::new();
     let mut files = FileMap::new();
-    let mut fbuf = heap_page();
     if result.is_ok() {
         for &(va, f) in &resident {
             paint.paint(va, va + PAGE_SIZE, prot_of(f));
@@ -1272,7 +1277,7 @@ fn export_space(
                 // PROT_NONE leaf: usercopy faults by design; read its frame.
                 paging::read_prot_none_page(va, &mut buf).map_err(|_| -EFAULT)
             } else {
-                uaccess::copy_from_user(va, &mut buf[..])
+                uaccess::copy_from_user(va, buf.as_mut_slice())
             };
             if let Err(e) = read {
                 result = Err(e);
@@ -1285,7 +1290,15 @@ fn export_space(
                     continue;
                 }
             }
-            pages.insert(va, heap_copy(&buf));
+            match heap_copy(&buf) {
+                Ok(page) => {
+                    pages.insert(va, page);
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
         }
     }
     paging::switch_pml4(active);
@@ -1311,7 +1324,7 @@ fn export_space(
                     }
                     None => {
                         file_page(data, v.file_off + (va - v.start), &mut buf);
-                        pages.insert(va, heap_copy(&buf));
+                        pages.insert(va, heap_copy(&buf)?);
                     }
                 }
             }
@@ -1995,7 +2008,8 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         (tmpls.into_iter(), regs.into_iter(), spaces.into_iter());
     let (Some(root), Some(root_regs), Some(root_pml4)) = (tmpls.next(), regs.next(), spaces.next())
     else {
-        unreachable!("n >= 1")
+        // `decode` checked n >= 1, so all three exist; an errno, not a panic.
+        return Err(-EINVAL);
     };
     let mut members = Vec::with_capacity(n.saturating_sub(1));
     for pi in img.procs.iter().skip(1) {

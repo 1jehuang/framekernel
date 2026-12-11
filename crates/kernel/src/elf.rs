@@ -162,10 +162,11 @@ pub fn load_elf64<I: Image + ?Sized>(image: &I) -> Result<LoadedElf, &'static st
 /// `AT_RANDOM` payload: exactly two freshly drawn entropy words, nothing
 /// constant (`prove_at_random_is_drawn_entropy`).
 pub(crate) fn at_random_bytes(mut draw: impl FnMut() -> u64) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&draw().to_le_bytes());
-    b[8..].copy_from_slice(&draw().to_le_bytes());
-    b
+    // Little-endian u128 of (hi << 64 | lo): bytes 0..8 = lo, 8..16 = hi,
+    // with no slicing (no-panic lint).
+    let lo = draw();
+    let hi = draw();
+    ((u128::from(hi) << 64) | u128::from(lo)).to_le_bytes()
 }
 
 /// Load a static/PIE ELF64 binary with explicit `argv`, `envp`, and optional `AT_BASE` override.
@@ -477,7 +478,7 @@ fn load_elf64_shared<I: Image + ?Sized>(
 pub fn parse_interp<I: Image + ?Sized>(image: &I) -> Option<String> {
     const PT_INTERP: u32 = 3;
     let id = ident(image)?;
-    if &id[0..4] != b"\x7fELF" || id[4] != 2 {
+    if !matches!(id, [0x7f, b'E', b'L', b'F', 2, _]) {
         return None;
     }
     let phoff = read_u64(image, 32)? as usize;

@@ -32,18 +32,25 @@ static PENDING: [SpinLock<Vec<usize>>; hal::percpu::MAX_CPUS] =
 static NONEMPTY: [AtomicBool; hal::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; hal::percpu::MAX_CPUS];
 
+/// Slot `i % N` of a per-CPU table: total for any `i` (no index panic) and
+/// the identity for `cpu_id() < MAX_CPUS` (`prove_cpu_slot_total_and_exact`).
+#[inline]
+fn cpu_slot<T, const N: usize>(a: &[T; N], i: usize) -> &T {
+    &a[i % N]
+}
+
 /// Queue a readiness wake for pipe `key` on this CPU.
 pub(super) fn note(key: usize) {
     let cpu = hal::percpu::cpu_id();
-    decide::note_key(&mut PENDING[cpu].lock(), key);
-    NONEMPTY[cpu].store(true, Ordering::Release);
+    decide::note_key(&mut cpu_slot(&PENDING, cpu).lock(), key);
+    cpu_slot(&NONEMPTY, cpu).store(true, Ordering::Release);
 }
 
 /// Take this CPU's queued pipe keys (empty when nothing changed).
 pub(super) fn take() -> Vec<usize> {
     let cpu = hal::percpu::cpu_id();
-    let mut q = PENDING[cpu].lock();
-    NONEMPTY[cpu].store(false, Ordering::Release);
+    let mut q = cpu_slot(&PENDING, cpu).lock();
+    cpu_slot(&NONEMPTY, cpu).store(false, Ordering::Release);
     if q.is_empty() {
         Vec::new()
     } else {
@@ -53,7 +60,7 @@ pub(super) fn take() -> Vec<usize> {
 
 /// True when this CPU has queued wakes.
 pub(super) fn pending() -> bool {
-    NONEMPTY[hal::percpu::cpu_id()].load(Ordering::Acquire)
+    cpu_slot(&NONEMPTY, hal::percpu::cpu_id()).load(Ordering::Acquire)
 }
 
 /// Readiness of a pipe-like buffer, published so `poll` needs no lock
@@ -143,6 +150,22 @@ impl<T: PipeState> Drop for PipeGuard<'_, T> {
             // Publish before queueing the wake (see `PipeCell`).
             self.ready.store(self.g.ready_word(), Ordering::Release);
             note(self.key);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    /// `cpu_slot` never panics and is exact in range: for every index it
+    /// returns an element of the table, and for `i < N` exactly `a[i]`.
+    #[kani::proof]
+    fn prove_cpu_slot_total_and_exact() {
+        let a: [u8; 4] = kani::any();
+        let i: usize = kani::any();
+        let v = *super::cpu_slot(&a, i);
+        assert!(a.contains(&v));
+        if i < 4 {
+            assert!(core::ptr::eq(super::cpu_slot(&a, i), &a[i]));
         }
     }
 }

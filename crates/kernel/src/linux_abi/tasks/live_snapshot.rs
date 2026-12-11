@@ -24,6 +24,7 @@ const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const EIO: i64 = 5;
 const EBUSY: i64 = 16;
+const ESRCH: i64 = 3;
 
 /// One frozen process.
 struct LiveSnapshot {
@@ -381,7 +382,10 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             return SyscallAction::Return(-ENOMEM);
         }
     }
-    let store = s.life.snapshots.clone().expect("adopted session");
+    // `ensure_session` adopted one; a missing store is an errno, not a panic.
+    let Some(store) = s.life.snapshots.clone() else {
+        return SyscallAction::Return(-ENOSYS);
+    };
     let mut snaps = store.snapshots.lock();
     let Some((id, epoch)) = snaps.allocate() else {
         return SyscallAction::Return(-ENOSPC);
@@ -395,6 +399,16 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     let mut index = alloc::vec![cur.pid];
     for pid in &order {
         let p = &s.parked[pid];
+        // Verified first match (`freeze_gate::parent_slot`): below this slot.
+        // `order` is parents-first, so `None` is unreachable; fail with an
+        // errno rather than panic if that invariant ever breaks.
+        let Some(parent) = crate::freeze_gate::parent_slot(&index, p.proc.task.parent) else {
+            for m in members {
+                let _ = paging::destroy_user_pml4(m.pml4);
+            }
+            let _ = paging::destroy_user_pml4(pml4);
+            return SyscallAction::Return(-ESRCH);
+        };
         let Some(m4) = clone_space(p.proc.task.pml4, false) else {
             for m in members {
                 let _ = paging::destroy_user_pml4(m.pml4);
@@ -402,9 +416,6 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             let _ = paging::destroy_user_pml4(pml4);
             return SyscallAction::Return(-ENOMEM);
         };
-        // Verified first match (`freeze_gate::parent_slot`): below this slot.
-        let parent =
-            crate::freeze_gate::parent_slot(&index, p.proc.task.parent).expect("tree order");
         if !strip_shm(&p.proc, m4) {
             let _ = paging::destroy_user_pml4(m4);
             for m in members {
@@ -495,7 +506,10 @@ pub(in crate::linux_abi) fn thaw(id: u64, bind: Option<(u32, u32)>) -> SyscallAc
         return SyscallAction::Return(-ENOSYS);
     };
     ensure_session(cur, &mut s);
-    let store = s.life.snapshots.clone().expect("adopted session");
+    // `ensure_session` adopted one; a missing store is an errno, not a panic.
+    let Some(store) = s.life.snapshots.clone() else {
+        return SyscallAction::Return(-ENOSYS);
+    };
     let snaps = store.snapshots.lock();
     let snap = match snaps.resolve(id, cur.pid) {
         Ok(s) => s,
@@ -642,9 +656,8 @@ pub(in crate::linux_abi) fn thaw(id: u64, bind: Option<(u32, u32)>) -> SyscallAc
                         ProcessContext::sever_external_fds(&mut procs);
                         if let Some((r, w)) = pipes {
                             let worker = &mut procs[1];
-                            *worker.fds.entry_mut(0).expect("validated worker stdin") =
-                                FdEntry::PipeRead(r);
-                            let out = worker.fds.entry_mut(1).expect("validated worker stdout");
+                            *worker.fds.entry_mut(0)? = FdEntry::PipeRead(r);
+                            let out = worker.fds.entry_mut(1)?;
                             if let FdEntry::PipeWrite(old) = out {
                                 let mut p = old.lock();
                                 p.writers = p.writers.saturating_sub(1);

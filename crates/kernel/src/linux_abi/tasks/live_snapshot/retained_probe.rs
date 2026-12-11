@@ -7,31 +7,37 @@ struct Census {
     owners: [u16; 1024],
     len: usize,
     baseline: usize,
+    exhausted: bool,
 }
 static CENSUS: SpinLock<Census> = SpinLock::new(Census {
     ids: [0; 1024],
     owners: [0; 1024],
     len: 0,
     baseline: 0,
+    exhausted: false,
 });
 impl Census {
     // Owner 0 means excluded (baseline, source or multiple frozen roots).
     fn observe(&mut self, owner: u16) {
-        paging::retained_tables::visit_active_user_tables(|id| {
-            if let Some(i) = self.ids[..self.len].iter().position(|&x| x == id) {
-                if self.owners[i] != owner {
-                    self.owners[i] = 0;
-                }
-            } else {
-                assert!(
-                    self.len < self.ids.len(),
-                    "retained fixture census exhausted"
-                );
-                self.ids[self.len] = id;
-                self.owners[self.len] = owner;
-                self.len += 1;
+        paging::retained_tables::visit_active_user_tables(|id| self.note(id, owner));
+    }
+
+    /// Record table `id` for `owner`; total (no index panic): a full census
+    /// marks itself exhausted instead of asserting.
+    fn note(&mut self, id: u64, owner: u16) {
+        let len = self.len.min(self.ids.len());
+        let seen = self.ids.iter().take(len).position(|&x| x == id);
+        if let Some(o) = seen.and_then(|i| self.owners.get_mut(i)) {
+            if *o != owner {
+                *o = 0;
             }
-        });
+        } else if let (Some(i), Some(o)) = (self.ids.get_mut(len), self.owners.get_mut(len)) {
+            *i = id;
+            *o = owner;
+            self.len = len + 1;
+        } else {
+            self.exhausted = true;
+        }
     }
 }
 
@@ -47,17 +53,22 @@ pub(super) fn sample(store: &Store) {
     census.len = census.baseline;
     census.observe(0);
     if census.baseline == 0 {
-        assert!(table.entries.is_empty());
-        census.baseline = census.len;
+        if table.entries.is_empty() {
+            census.baseline = census.len;
+        } else {
+            census.exhausted = true;
+        }
     }
     for (i, snap) in table.entries.values().enumerate() {
         paging::switch_pml4(snap.pml4);
         census.observe(i as u16 + 1);
         let phys = paging::translate(PAGE);
         paging::switch_pml4(active);
-        if phys.is_some() && phys != current && !frozen[..exclusive].contains(&phys) {
-            frozen[exclusive] = phys;
-            exclusive += 1;
+        if phys.is_some() && phys != current && !frozen.iter().take(exclusive).any(|f| *f == phys) {
+            if let Some(slot) = frozen.get_mut(exclusive) {
+                *slot = phys;
+                exclusive += 1;
+            }
         }
     }
     hal::kprintln!(
@@ -65,13 +76,21 @@ pub(super) fn sample(store: &Store) {
         table.entries.len(),
         mm::frame_stats().0,
         exclusive,
-        census.owners[..census.len]
+        census
+            .owners
             .iter()
+            .take(census.len)
             .filter(|&&x| x != 0)
             .count(),
         crate::linux_abi::shared_ro_frames(),
         mm::heap_in_use()
     );
+    if census.exhausted {
+        // Fail loudly (checkers reject RETAIN-FAIL) instead of panicking.
+        hal::kprintln!(
+            "RETAIN-FAIL retained fixture census exhausted or baseline taken with live snapshots"
+        );
+    }
 }
 
 // One byte per possible PFN below 16 GiB, exclusively in this fixture EFI.
@@ -152,7 +171,8 @@ fn tree_sample(store: &Store) {
         for snap in table.entries.values() {
             for root in core::iter::once(snap.pml4).chain(snap.members.iter().map(|m| m.pml4)) {
                 paging::switch_pml4(root);
-                let (z, nz, ok) = paging::retained_tables::count_zero_leaves(&mut marks[..], DATA);
+                let (z, nz, ok) =
+                    paging::retained_tables::count_zero_leaves(marks.as_mut_slice(), DATA);
                 paging::switch_pml4(active);
                 walked &= ok;
                 zero += z;
