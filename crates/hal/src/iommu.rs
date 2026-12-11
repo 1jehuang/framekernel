@@ -1856,6 +1856,41 @@ mod hw {
     }
 }
 
+/// Call `f(base, limit)` for every firmware-reserved DMA range (DMAR RMRR or
+/// IVRS IVMD, inclusive limit) the firmware publishes under `rsdp`. Used by
+/// `mm::init` to carve these ranges out of allocatable RAM before the first
+/// frame is issued (Kani: `excluded_firmware_ranges_never_issued`). A missing
+/// or malformed table yields nothing: the IOMMU then fails closed on attach.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub fn for_each_firmware_reserved(rsdp: u64, mut f: impl FnMut(u64, u64)) {
+    let Some((kind, addr)) = crate::acpi::find_iommu_table(rsdp) else {
+        return;
+    };
+    // SAFETY: `addr` is the firmware DMAR/IVRS table; its header length
+    // field lies at +4 and the table occupies `len` bytes of reserved memory.
+    let len = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<u32>(addr + 4) as *const u32) }
+        as usize;
+    // SAFETY: as above; the safe parsers bound every access within `len`.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            crate::phys::ptr::<u8>(addr) as *const u8,
+            len.min(64 * 1024),
+        )
+    };
+    match kind {
+        crate::mitigation::IommuKind::IntelVtd => {
+            if let Some(info) = crate::dmar::parse_dmar_bytes(bytes) {
+                info.rmrrs().iter().for_each(|r| f(r.base, r.limit));
+            }
+        }
+        crate::mitigation::IommuKind::AmdVi => {
+            if let Some(info) = crate::ivrs::parse_ivrs_bytes(bytes) {
+                info.unity().iter().for_each(|r| f(r.base, r.limit));
+            }
+        }
+    }
+}
+
 /// Record the ACPI RSDP so the IOMMU can locate `DMAR` lazily on first attach.
 pub fn set_rsdp(rsdp: u64) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]

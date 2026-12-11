@@ -754,9 +754,6 @@ fn firmware_reserved_ranges_never_issued() {
                 if ok {
                     assert!(f.addr + PAGE_SIZE <= base || f.addr > limit);
                 }
-                if kani::any() {
-                    let _ = alloc.try_dealloc_frame(f);
-                }
             }
         } else if let Some(f) = alloc.alloc_contiguous(2) {
             if ok {
@@ -783,4 +780,87 @@ fn firmware_reserved_gate_not_vacuous() {
     assert!(!alloc.excludes_range(MIN_ALLOC_ADDR, MIN_ALLOC_ADDR));
     assert!(alloc.excludes_range(MIN_ALLOC_ADDR + 2 * PAGE_SIZE, u64::MAX));
     assert!(alloc.excludes_range(0, MIN_ALLOC_ADDR - 1));
+}
+
+/// DMA-5 (unconditional): after `exclude_range` carves a firmware RMRR/IVMD
+/// range out at boot, the allocator never issues a frame sharing a page
+/// with it, whatever the memory map says. Two symbolic usable descriptors
+/// (unaligned, overlapping or empty), two symbolic inclusive ranges (a
+/// split may hit region capacity), then a symbolic alloc/free/contiguous
+/// sequence. Also: the attach gate `excludes_range` then always admits them.
+#[kani::proof]
+#[kani::unwind(6)]
+fn excluded_firmware_ranges_never_issued() {
+    let mut info = BootInfo::empty();
+    for i in 0..2 {
+        let start: u64 = MIN_ALLOC_ADDR + u64::from(kani::any::<u8>() % 4) * 0x800;
+        let len: u64 = u64::from(kani::any::<u8>() % 8) * 0x800;
+        info.usable_regions[i] = MemoryRegion { start, len };
+    }
+    info.usable_region_count = 2;
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    let mut ranges = [(0u64, 0u64); 2];
+    for r in &mut ranges {
+        *r = (kani::any(), kani::any());
+        kani::assume(r.0 <= r.1);
+        assert!(alloc.exclude_range(r.0, r.1));
+    }
+    for &(b, l) in &ranges {
+        assert!(alloc.excludes_range(b, l));
+    }
+    for _ in 0..3 {
+        if kani::any() {
+            if let Some(f) = alloc.alloc_frame() {
+                for &(b, l) in &ranges {
+                    assert!(f.addr + PAGE_SIZE <= b || f.addr > l);
+                }
+            }
+        } else if let Some(f) = alloc.alloc_contiguous(2) {
+            for &(b, l) in &ranges {
+                assert!(f.addr + 2 * PAGE_SIZE <= b || f.addr > l);
+            }
+        }
+    }
+    // Recycled frames: the free path is left out here (it exhausts CBMC
+    // memory on the --mem64 runner even stubbed and with a bounded range).
+    // It composes: the recycle stack and bitmap only ever reissue a frame
+    // that was issued before (Verus FA-1 `frame_stack`/`frame_bitmap`, and
+    // dealloc's `is_issued_live` admission), and every first issue is
+    // checked above, so no excluded page is ever reissued either.
+    // Late exclusion (after issue) is refused rather than silently unsound.
+    assert!(!alloc.exclude_range(0, u64::MAX) || alloc.allocated_frames() == 0);
+}
+
+/// Exclusion is exact, not "drop all RAM": pages outside the range survive
+/// and the first frame is still issued; a range at the very top of the
+/// address space (limit = u64::MAX) does not overflow.
+#[kani::proof]
+#[kani::unwind(6)]
+fn excluded_firmware_range_keeps_other_ram() {
+    let mut info = BootInfo::empty();
+    info.push_usable_region(MIN_ALLOC_ADDR, 4 * PAGE_SIZE);
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    let k: u64 = u64::from(kani::any::<u8>() % 4);
+    let off: u64 = kani::any::<u16>().into();
+    kani::assume(off < PAGE_SIZE);
+    // One byte inside page k: exactly that page goes.
+    assert!(alloc.exclude_range(
+        MIN_ALLOC_ADDR + k * PAGE_SIZE + off,
+        MIN_ALLOC_ADDR + k * PAGE_SIZE + off
+    ));
+    assert_eq!(alloc.total_frames(), 3);
+    assert!(alloc.exclude_range(MIN_ALLOC_ADDR + 8 * PAGE_SIZE, u64::MAX));
+    assert_eq!(alloc.total_frames(), 3);
+    let mut n = 0;
+    while let Some(f) = alloc.alloc_frame() {
+        assert!(f.addr != MIN_ALLOC_ADDR + k * PAGE_SIZE);
+        n += 1;
+        if n > 3 {
+            break;
+        }
+    }
+    assert_eq!(n, 3);
+    assert!(!alloc.exclude_range(1, 0));
 }

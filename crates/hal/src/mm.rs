@@ -661,6 +661,55 @@ impl FrameAllocator {
         true
     }
 
+    /// Permanently remove every page touching the inclusive firmware range
+    /// `[base, limit]` (ACPI DMAR RMRR / IVRS IVMD) from the allocatable
+    /// regions, so `excludes_range(base, limit)` holds unconditionally and no
+    /// frame in it is ever issued. Only valid before any frame is issued
+    /// (returns `false`, changing nothing, otherwise or for an inverted range).
+    /// A region split that finds no free slot drops the upper piece: RAM is
+    /// lost, never aliased (fail closed). Kani:
+    /// `excluded_firmware_ranges_never_issued`.
+    pub fn exclude_range(&mut self, base: u64, limit: u64) -> bool {
+        if base > limit
+            || self.allocated_frames != 0
+            || self.recycled_count != 0
+            || self.bitmap.is_some()
+        {
+            return false;
+        }
+        let lo = base & !(PAGE_SIZE - 1);
+        // Exclusive end; saturates at the top of the address space, where no
+        // page-aligned region end can exceed it.
+        let hi = (limit | (PAGE_SIZE - 1)).saturating_add(1);
+        let mut out = [MemoryRegion::EMPTY; MAX_MEMORY_REGIONS];
+        let mut n = 0;
+        for i in 0..self.region_count.min(MAX_MEMORY_REGIONS) {
+            let (s, e) = (self.regions[i].start, self.regions[i].end());
+            let pieces = if e <= lo || s >= hi {
+                [(s, e), (0, 0)]
+            } else {
+                [(s, lo.min(e)), (hi.max(s), e)]
+            };
+            for (ps, pe) in pieces {
+                if ps < pe && n < MAX_MEMORY_REGIONS {
+                    out[n] = MemoryRegion {
+                        start: ps,
+                        len: pe - ps,
+                    };
+                    n += 1;
+                }
+            }
+        }
+        self.regions = out;
+        self.region_count = n;
+        self.total_frames = 0;
+        for i in 0..n {
+            self.region_starts[i] = self.regions[i].start;
+            self.total_frames += self.regions[i].len / PAGE_SIZE;
+        }
+        true
+    }
+
     /// Physical span `[base, end)` covered by every region (issued or not).
     pub fn span(&self) -> (u64, u64) {
         let mut base = u64::MAX;
@@ -1169,6 +1218,18 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
     }
     let mut alloc = FRAME_ALLOC.lock();
     alloc.init_from_boot_info(boot_info);
+    // DMA-5: firmware RMRR/IVMD blocks stay device-reachable through the
+    // IOMMU, so they must never be issued as frames. Carve them out before
+    // the first allocation (heap, bitmap) rather than trusting the memory map.
+    let mut excluded = 0u32;
+    crate::iommu::for_each_firmware_reserved(boot_info.rsdp_addr.unwrap_or(0), |b, l| {
+        if alloc.exclude_range(b, l) {
+            excluded += 1;
+        }
+    });
+    if excluded != 0 {
+        crate::kprintln!("[rust-kernel] mm: excluded {excluded} firmware-reserved DMA ranges");
+    }
     let total = alloc.total_frames();
     let heap_base = alloc
         .reserve_contiguous(heap_pages)
