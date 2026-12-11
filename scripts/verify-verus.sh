@@ -453,6 +453,8 @@ MUTANTS=(
   "crates/hal/verus/cowref_step.rs|crates/hal/src/cowref_step.rs|    if cur >= MAX_EXTRA {|    if cur > MAX_EXTRA {|CoW share count wraps past the ceiling (premature free)"
   "crates/hal/verus/cowref_step.rs|crates/hal/src/cowref_step.rs|    if cur == 0 {|    if cur <= 1 {|CoW put reports Last while another mapping remains (use-after-free)"
   "crates/hal/verus/cowref_step.rs|crates/hal/src/cowref_step.rs|    if idx >= len as u64 {|    if idx > len as u64 {|CoW count table indexed one past its end"
+  "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|        (s.cnt)((s.tab)(t)[i] \& ADDR) == 0,|        true,|adopt permits multiple references"
+  "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|put_model((s.cnt)(a)).is_none() <==> refs(write(s, t, i, v), a) == 0|put_model((s.cnt)(a)).is_some() <==> refs(write(s, t, i, v), a) == 0|detached table retirement decision inverted"
   "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|        destroy_from(s2, t, lv, i + 1, dec)|        destroy_from(s2, t, lv, i + 2, dec)|CoW teardown walker skips every other entry (leaked references)"
   "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|            Teardown::Private(b) => destroy_from(s1, b, (lv - 1) as nat, 0, dec),|            Teardown::Private(b) => s1,|CoW teardown walker does not descend into a private subtree (orphan tables)"
   "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|                Some(c) => setc(s1, b, c),|                Some(c) => destroy_from(s1, b, (lv - 1) as nat, 0, dec),|CoW teardown frees a shared table another fork still links (use-after-free)"

@@ -1408,4 +1408,43 @@ pub proof fn lemma_break_copy(s: St, t: u64, i: int, shared: bool, r: CowStep, f
     }
 }
 
+/// Successful unshare adoption changes permission bits but neither moves a
+/// reference nor changes a count. Input bit equalities are adopt_link's
+/// postconditions. The production sole-holder test observes zero extra refs.
+pub proof fn lemma_adopt_slot(s: St, t: u64, i: int, v: u64, ex: Set<u64>)
+    requires inv(s, ex), s.live.contains(t), 1 < (s.lvl)(t) <= 4,
+        0 <= i < nslots((s.lvl)(t)), i < 512,
+        counted((s.lvl)(t), i, (s.tab)(t)[i]),
+        (s.cnt)((s.tab)(t)[i] & ADDR) == 0,
+        v & ADDR == (s.tab)(t)[i] & ADDR, v & P == (s.tab)(t)[i] & P,
+        v & HUGE == (s.tab)(t)[i] & HUGE, v & U == (s.tab)(t)[i] & U,
+    ensures inv(write(s, t, i, v), ex), refs(s, v & ADDR) == 1,
+{
+    let lv = (s.lvl)(t);
+    let old = (s.tab)(t)[i];
+    let a = old & ADDR;
+    lemma_in_refs(s, t, i, a);
+    assert(cnt_rel(refs(s, a) + (s.leak)(a), (s.cnt)(a)));
+    assert forall|x: u64| #[trigger] at(lv, i, v, x) == at(lv, i, old, x) by {}
+    lemma_write_same(s, t, i, v, ex);
+}
+
+/// Successful clear (drop_covered), or replacement by a different table
+/// (unshare copy), removes exactly one reference to the old live table. The
+/// observed put result authorizes retirement iff no entry still names it.
+/// This is about the old table only, not recursive destruction or publication
+/// of all entries of the copy.
+pub proof fn lemma_detached_old(s: St, t: u64, i: int, v: u64, a: u64, ex: Set<u64>)
+    requires inv(s, ex), s.live.contains(t), s.live.contains(a),
+        0 <= i < nslots((s.lvl)(t)), i < 512,
+        at((s.lvl)(t), i, (s.tab)(t)[i], a) == 1, at((s.lvl)(t), i, v, a) == 0,
+    ensures refs(write(s, t, i, v), a) + 1 == refs(s, a),
+        put_model((s.cnt)(a)).is_none() <==> refs(write(s, t, i, v), a) == 0,
+        cnt_rel(refs(write(s, t, i, v), a), (put(write(s, t, i, v), a).cnt)(a)),
+{
+    lemma_write_refs(s, t, i, v, a);
+    assert(cnt_rel(refs(s, a) + (s.leak)(a), (s.cnt)(a)));
+    assert((s.leak)(a) == 0);
+}
+
 } // verus!
