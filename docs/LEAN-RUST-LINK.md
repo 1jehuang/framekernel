@@ -162,7 +162,7 @@ The extractor refuses a fact when:
 * its Verus crate root does not include the production file;
 * the file has no mutant in `verify-verus.sh`;
 * for the Kani harness `sigmail::prove_take_only_own_mail`, there is no
-  `scripts/kani-sigmail-mutants.sh` run. That script runs 3 mutants, all
+  `scripts/kani-sigmail-mutants.sh` run. That script runs 4 mutants, all
   must be KILLED.
 
 Results (0 sorry, standard axioms only, checked by `verify-lean-link.sh`):
@@ -224,8 +224,10 @@ are not Lean hypotheses:
   tenant's processes from one `next_pid`, so `cgroup.procs` and the fork
   reply showed a tenant the other tenants' fork rate. It now shows only the
   per-tenant `vpid` (`proc::tests::visible_pids_independent_of_peer_activity`).
-* The `sigmail` fact is a bounded Kani proof (3 ops, 2 pids), not an
-  unbounded Verus proof.
+* The `sigmail` Kani harnesses cover two fixed pids: two signal posts with a
+  symbolic peer mask, and a take from a concrete three-wake queue. Kani
+  substitutes a Vec-backed signal map. Mixed traces and correctness of the
+  standard BTreeMap are not established by these harnesses.
 * The machine's guards and per-tenant updates are extracted (above). The
   composition itself is still hand-written: which state component an op
   touches (`tstep`'s record updates), the DMA and page-table cases (those rest

@@ -165,9 +165,11 @@ echo "[lean-link] isolation mutants (pinned Verus/Kani facts behind RustIsolatio
 # Kani harnesses pinned into isolationFacts (scripts/verus_facts_lean.py); their
 # own semantic mutants live in scripts/kani-sigmail-mutants.sh:
 #   kani:sigmail.rs:prove_take_only_own_mail
+#   kani:sigmail.rs:prove_take_only_own_unparks
 iso_mutants=(
   'kernel|mount_path.rs|s/        path.len() > 0 \&\& path\[0\] == 0x2f$/        path.len() >= 0/'
   'kernel|sigmail.rs|s/        assert!(other.sigs == q_sigs);/        assert!(true);/'
+  'kernel|sigmail.rs|s/        assert!(m.unpark.len() == 2);/        assert!(true);/'
   'hal|dma_ledger.rs|s/exists|i: int| 0 <= i < self.len \&\& self.pfn@\[i\] == p \&\& self.did@\[i\] == d/exists|i: int| 0 <= i < self.len \&\& self.pfn@[i] == p/'
 )
 for e in "${iso_mutants[@]}"; do

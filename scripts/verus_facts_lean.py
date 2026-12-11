@@ -95,6 +95,7 @@ ISO_FACTS = [
     ("hal", "dma_ledger.rs", "revoke", "sig"),
     ("hal", "idle_timer.rs", "idle_timer_plan", "sig"),
     ("kernel", "sigmail.rs", "prove_take_only_own_mail", "kani"),
+    ("kernel", "sigmail.rs", "prove_take_only_own_unparks", "kani"),
 ]
 
 
