@@ -505,7 +505,7 @@ impl ProcessContext {
         if let Err(e) = self.copy_in(msg_ptr, &mut hdr) {
             return e;
         }
-        let word = |o: usize| u64::from_le_bytes(hdr[o..o + 8].try_into().unwrap());
+        let word = |o: usize| decode::u64_at(&hdr, o);
         let (name, namelen, iov, iovlen) = (word(0), word(8) as u32 as u64, word(16), word(24));
         let dst = if name != 0 && namelen != 0 {
             match self.read_sockaddr(name, namelen) {
@@ -548,7 +548,7 @@ impl ProcessContext {
         if let Err(e) = self.copy_in(msg_ptr, &mut hdr) {
             return e;
         }
-        let word = |o: usize| u64::from_le_bytes(hdr[o..o + 8].try_into().unwrap());
+        let word = |o: usize| decode::u64_at(&hdr, o);
         let (name, iov, iovlen) = (word(0), word(16), word(24));
         let iovs = match self.import_iovecs(iov, iovlen, -EMSGSIZE_) {
             Ok(v) => v,

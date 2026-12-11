@@ -3,6 +3,9 @@
 //! caller according to the returned [`Op`].
 
 const EINVAL: i64 = 22;
+const EPERM: i64 = 1;
+/// CAP_LAST_CAP (CAP_CHECKPOINT_RESTORE).
+const CAP_LAST_CAP: u64 = 40;
 
 pub const PR_SET_PDEATHSIG: u64 = 1;
 pub const PR_GET_PDEATHSIG: u64 = 2;
@@ -42,6 +45,8 @@ pub struct PrctlState {
     pub keepcaps: bool,
     pub subreaper: bool,
     pub thp_disable: bool,
+    /// SECCOMP_MODE_* last installed (0 disabled, 1 strict, 2 filter).
+    pub seccomp: u8,
 }
 
 impl PrctlState {
@@ -54,6 +59,7 @@ impl PrctlState {
             keepcaps: false,
             subreaper: false,
             thp_disable: false,
+            seccomp: 0,
         }
     }
 
@@ -132,14 +138,20 @@ pub fn prctl(st: &mut PrctlState, option: u64, a2: u64, a3: u64, a4: u64, a5: u6
         }
         PR_SET_NAME => Op::ReadName(a2),
         PR_GET_NAME => Op::WriteName(a2),
-        PR_GET_SECCOMP => Op::Ret(0),
+        PR_GET_SECCOMP => Op::Ret(i64::from(st.seccomp)),
         // Seccomp filters are not modelled; strict/filter installs are
         // accepted so sandbox launchers proceed (policy lives elsewhere).
         // Linux: only SECCOMP_MODE_STRICT (1) and SECCOMP_MODE_FILTER (2).
-        PR_SET_SECCOMP => Op::Ret(if matches!(a2, 1 | 2) { 0 } else { -EINVAL }),
+        PR_SET_SECCOMP => {
+            if !matches!(a2, 1 | 2) {
+                return Op::Ret(-EINVAL);
+            }
+            st.seccomp = a2 as u8;
+            Op::Ret(0)
+        }
         // A full bounding set (CAP_LAST_CAP 40): read 1 for valid caps.
-        PR_CAPBSET_READ => Op::Ret(if a2 <= 40 { 1 } else { -EINVAL }),
-        PR_CAPBSET_DROP => Op::Ret(if a2 <= 40 { 0 } else { -EINVAL }),
+        PR_CAPBSET_READ => Op::Ret(if a2 <= CAP_LAST_CAP { 1 } else { -EINVAL }),
+        PR_CAPBSET_DROP => Op::Ret(if a2 <= CAP_LAST_CAP { 0 } else { -EINVAL }),
         PR_SET_TIMERSLACK => Op::Ret(0),
         PR_GET_TIMERSLACK => Op::Ret(50_000),
         PR_SET_CHILD_SUBREAPER => {
@@ -174,8 +186,11 @@ pub fn prctl(st: &mut PrctlState, option: u64, a2: u64, a3: u64, a4: u64, a5: u6
             }
             Op::Ret(i64::from(st.thp_disable))
         }
-        // Ambient capability ops: nothing is raised; reads report 0.
-        PR_CAP_AMBIENT => Op::Ret(0),
+        // Ambient set is always empty (no cap is both permitted and
+        // inheritable for a tenant). Argument checks follow kernel/sys.c
+        // + cap_task_prctl: CLEAR_ALL needs a3..a5 == 0; the others need
+        // a valid cap in a3 and a4 == a5 == 0; RAISE is EPERM.
+        PR_CAP_AMBIENT => Op::Ret(cap_ambient(a2, a3, a4, a5)),
         // Anonymous VMA naming is advisory (glibc ignores failure), but the
         // argument checks match prctl_set_vma: only PR_SET_VMA_ANON_NAME (0).
         PR_SET_VMA if a2 != 0 => Op::Ret(-EINVAL),
@@ -194,6 +209,80 @@ pub fn prctl(st: &mut PrctlState, option: u64, a2: u64, a3: u64, a4: u64, a5: u6
     }
 }
 
+/// `PR_CAP_AMBIENT` sub-operations on an always-empty ambient set.
+const fn cap_ambient(op: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    const IS_SET: u64 = 1;
+    const RAISE: u64 = 2;
+    const LOWER: u64 = 3;
+    const CLEAR_ALL: u64 = 4;
+    if op == CLEAR_ALL {
+        return if a3 != 0 || a4 != 0 || a5 != 0 {
+            -EINVAL
+        } else {
+            0
+        };
+    }
+    if a3 > CAP_LAST_CAP || a4 != 0 || a5 != 0 {
+        return -EINVAL;
+    }
+    match op {
+        IS_SET | LOWER => 0,
+        RAISE => -EPERM,
+        _ => -EINVAL,
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any option and arguments from any reachable state: no panic, the
+    /// errno is EINVAL or EPERM, no_new_privs is sticky, pdeathsig stays a
+    /// valid signal, and only the set options mutate state.
+    #[kani::proof]
+    fn prove_prctl_total_and_sticky() {
+        let mut st = PrctlState::new();
+        st.no_new_privs = kani::any();
+        st.pdeathsig = kani::any();
+        kani::assume(st.pdeathsig <= 64);
+        st.seccomp = kani::any();
+        kani::assume(st.seccomp <= 2);
+        let before = st;
+        let (o, a2, a3, a4, a5) = (
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+        );
+        let op = prctl(&mut st, o, a2, a3, a4, a5);
+        if let Op::Ret(r) = op {
+            assert!(r >= -EINVAL);
+            if r < 0 {
+                assert!(r == -EINVAL || r == -EPERM);
+                assert!(st == before);
+            }
+        }
+        assert!(!before.no_new_privs || st.no_new_privs);
+        assert!(st.pdeathsig <= 64 && st.seccomp <= 2 && st.comm == before.comm);
+        if !matches!(
+            o,
+            PR_SET_PDEATHSIG
+                | PR_SET_DUMPABLE
+                | PR_SET_KEEPCAPS
+                | PR_SET_SECCOMP
+                | PR_SET_CHILD_SUBREAPER
+                | PR_SET_NO_NEW_PRIVS
+                | PR_SET_THP_DISABLE
+        ) {
+            assert!(st == before);
+        }
+        if o == PR_CAP_AMBIENT {
+            assert!(op != Op::Ret(0) || a2 != 2);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +293,30 @@ mod tests {
         assert_eq!(prctl(&mut st, PR_SET_SECCOMP, 0, 0, 0, 0), Op::Ret(-EINVAL));
         assert_eq!(prctl(&mut st, PR_SET_SECCOMP, 3, 0, 0, 0), Op::Ret(-EINVAL));
         assert_eq!(prctl(&mut st, PR_SET_SECCOMP, 2, 0, 0, 0), Op::Ret(0));
+    }
+
+    #[test]
+    fn cap_ambient_matches_cap_task_prctl() {
+        let mut st = PrctlState::new();
+        let mut amb = |a2, a3, a4, a5| prctl(&mut st, PR_CAP_AMBIENT, a2, a3, a4, a5);
+        // bwrap / capsh: CLEAR_ALL, IS_SET probes, LOWER.
+        assert_eq!(amb(4, 0, 0, 0), Op::Ret(0));
+        assert_eq!(amb(4, 1, 0, 0), Op::Ret(-EINVAL));
+        assert_eq!(amb(1, 21, 0, 0), Op::Ret(0));
+        assert_eq!(amb(1, 41, 0, 0), Op::Ret(-EINVAL));
+        assert_eq!(amb(3, 0, 0, 0), Op::Ret(0));
+        assert_eq!(amb(2, 12, 0, 0), Op::Ret(-EPERM));
+        assert_eq!(amb(2, 12, 1, 0), Op::Ret(-EINVAL));
+        assert_eq!(amb(9, 0, 0, 0), Op::Ret(-EINVAL));
+    }
+
+    #[test]
+    fn seccomp_mode_is_reported_after_install() {
+        let mut st = PrctlState::new();
+        assert_eq!(prctl(&mut st, PR_GET_SECCOMP, 0, 0, 0, 0), Op::Ret(0));
+        assert_eq!(prctl(&mut st, PR_SET_SECCOMP, 2, 0, 0, 0), Op::Ret(0));
+        assert_eq!(prctl(&mut st, PR_GET_SECCOMP, 0, 0, 0, 0), Op::Ret(2));
+        assert_eq!(st.for_child().seccomp, 2);
     }
 
     #[test]

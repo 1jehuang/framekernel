@@ -112,7 +112,11 @@ pub const fn socketpair_domain(domain: u64) -> Result<(), i64> {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.is_ok() == (flags & 3 != 0), r.is_err() ==> r == Err::<(), i64>(-22i64)))]
 pub const fn mmap_type(flags: u64) -> Result<(), i64> {
-    if flags & 3 == 0 { Err(-EINVAL) } else { Ok(()) }
+    if flags & 3 == 0 {
+        Err(-EINVAL)
+    } else {
+        Ok(())
+    }
 }
 
 /// `ksys_pread64`/`ksys_pwrite64`: a negative `loff_t` is EINVAL (after
@@ -125,6 +129,19 @@ pub const fn file_pos(pos: u64) -> Result<(), i64> {
         assert(((pos as i64) < 0) == !(pos <= 0x7fff_ffff_ffff_ffffu64)) by (bit_vector);
     }
     if (pos as i64) < 0 {
+        Err(-EINVAL)
+    } else {
+        Ok(())
+    }
+}
+
+/// `statx(2)` (`vfs_statx` + `do_statx`): flags beyond AT_SYMLINK_NOFOLLOW |
+/// AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE, SYNC_TYPE equal to
+/// FORCE|DONT, or a mask with STATX__RESERVED (bit 31) set are EINVAL.
+/// Kani-proved below (not yet under Verus).
+pub const fn statx_args(flags: u64, mask: u64) -> Result<(), i64> {
+    let f = flags as u32;
+    if f & !0x7900 != 0 || f & 0x6000 == 0x6000 || mask as u32 & 0x8000_0000 != 0 {
         Err(-EINVAL)
     } else {
         Ok(())
@@ -182,6 +199,18 @@ mod tests {
         assert_eq!(mmap_type(0x21), Ok(()));
         assert_eq!(mmap_type(0x03), Ok(()));
     }
+
+    #[test]
+    fn statx_args_match_vfs_statx() {
+        // glibc stat()/fstatat() via statx: AT_NO_AUTOMOUNT, mask BASIC_STATS.
+        assert_eq!(statx_args(0x800, 0x7ff), Ok(()));
+        assert_eq!(statx_args(0x1000 | 0x100 | 0x2000, 0xfff), Ok(()));
+        assert_eq!(statx_args(0x6000, 0x7ff), Err(-EINVAL));
+        assert_eq!(statx_args(0x200, 0x7ff), Err(-EINVAL));
+        assert_eq!(statx_args(0, 0x8000_0000), Err(-EINVAL));
+        // syscall ints: upper 32 bits are ignored by Linux.
+        assert_eq!(statx_args(1 << 40, 1 << 63), Ok(()));
+    }
 }
 
 /// Panic-freedom for every argument decoder above over all 2^64 inputs, and
@@ -205,6 +234,11 @@ mod kani_proofs {
         assert_eq!(socketpair_domain(a).is_ok(), a == 1);
         assert_eq!(mmap_type(a).is_ok(), a & 3 != 0);
         assert_eq!(file_pos(a).is_ok(), a <= i64::MAX as u64);
+        let (f, m) = (a as u32, b as u32);
+        assert_eq!(
+            statx_args(a, b).is_ok(),
+            f & !0x7900 == 0 && f & 0x6000 != 0x6000 && m < 0x8000_0000
+        );
         for r in [
             iovcnt(a).map(|_| ()),
             getrandom_flags(a),
@@ -212,6 +246,7 @@ mod kani_proofs {
             socketpair_domain(a),
             mmap_type(a),
             file_pos(a),
+            statx_args(a, b),
         ] {
             if let Err(e) = r {
                 assert!(e == -EINVAL || e == -EOPNOTSUPP || e == -EAFNOSUPPORT);

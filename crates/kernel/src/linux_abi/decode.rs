@@ -76,9 +76,94 @@ pub(crate) fn cmsg_next(ctl: &[u8], off: &mut usize) -> Result<Option<Cmsg>, ()>
     Ok(Some(c))
 }
 
+/// One `struct iovec` (base, len) at index `i` of a raw user iovec array.
+#[inline]
+pub(crate) fn iovec_at(raw: &[u8], i: usize) -> (u64, u64) {
+    let o = i.saturating_mul(16);
+    // A truncated trailing entry is not an iovec: decode it as empty.
+    if raw.len() / 16 <= i {
+        return (0, 0);
+    }
+    (u64_at(raw, o), u64_at(raw, o + 8))
+}
+
+/// Linux `import_iovec` length rule: the running sum of `iov_len` must stay
+/// within `ssize_t` (MAX_RW_COUNT clamping happens later), else EINVAL.
+/// Returns the total. Work is one pass over `raw.len() / 16` entries.
+pub(crate) fn iovec_total(raw: &[u8]) -> Result<u64, ()> {
+    let mut total = 0u64;
+    for i in 0..raw.len() / 16 {
+        let (_, len) = iovec_at(raw, i);
+        total = match total.checked_add(len) {
+            Some(t) if t <= i64::MAX as u64 => t,
+            _ => return Err(()),
+        };
+    }
+    Ok(total)
+}
+
+/// Linux x86_64 `struct epoll_event` is packed: `events: u32`, `data: u64`.
+#[inline]
+pub(crate) fn epoll_event(ev: &[u8]) -> (u32, u64) {
+    (u32_at(ev, 0), u64_at(ev, 4))
+}
+
+/// `ioctl(FIONBIO, int *)`: nonzero enables O_NONBLOCK.
+#[inline]
+pub(crate) fn ioctl_int_flag(arg: &[u8]) -> bool {
+    i32_at(arg, 0) != 0
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// iovec decode: any bytes, panic-free, bounded work, and `iovec_total`
+    /// is exactly the ssize_t-checked sum of the entry lengths.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn prove_iovec_total_exact() {
+        let buf: [u8; 48] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let raw = &buf[..len];
+        let n = len / 16;
+        let l0 = if n > 0 { iovec_at(raw, 0).1 as u128 } else { 0 };
+        let l1 = if n > 1 { iovec_at(raw, 1).1 as u128 } else { 0 };
+        let l2 = if n > 2 { iovec_at(raw, 2).1 as u128 } else { 0 };
+        // prefix sums must each fit; with non-negative terms the final sum
+        // fitting implies every prefix fits.
+        let sum = l0 + l1 + l2;
+        match iovec_total(raw) {
+            Ok(t) => assert!(t as u128 == sum && sum <= i64::MAX as u128),
+            Err(()) => assert!(sum > i64::MAX as u128),
+        }
+        let i: usize = kani::any();
+        let (b, l) = iovec_at(raw, i);
+        if i < n {
+            assert!(b == u64::from_le_bytes(buf[i * 16..i * 16 + 8].try_into().unwrap()));
+            assert!(l == u64::from_le_bytes(buf[i * 16 + 8..i * 16 + 16].try_into().unwrap()));
+        } else {
+            assert!(b == 0 && l == 0);
+        }
+    }
+
+    /// epoll_event / ioctl int args: total on any length, exact packed layout.
+    #[kani::proof]
+    fn prove_epoll_ioctl_args_exact() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let (ev, data) = epoll_event(&buf[..len]);
+        if len == 12 {
+            assert!(ev == u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]));
+            assert!(data == u64::from_le_bytes(buf[4..12].try_into().unwrap()));
+        }
+        let on = ioctl_int_flag(&buf[..len]);
+        if len >= 4 {
+            assert!(on == (buf[0] | buf[1] | buf[2] | buf[3] != 0));
+        }
+    }
 
     /// Any slice, any offset: no panic, and an in-range read is the exact
     /// little-endian value (an out-of-range read is 0).
@@ -144,6 +229,25 @@ mod tests {
         assert_eq!(u64_at(&b, 1), 0x0908070605040302);
         assert_eq!(u64_at(&b, 2), 0);
         assert_eq!(u16_at(&b, usize::MAX), 0);
+    }
+
+    #[test]
+    fn iovec_and_epoll() {
+        let mut r = [0u8; 32];
+        r[0] = 0x10;
+        r[8] = 5;
+        r[24..32].copy_from_slice(&(i64::MAX as u64 - 5).to_le_bytes());
+        assert_eq!(iovec_at(&r, 0), (0x10, 5));
+        assert_eq!(iovec_total(&r), Ok(i64::MAX as u64));
+        r[8] = 6;
+        assert_eq!(iovec_total(&r), Err(()));
+        assert_eq!(iovec_at(&r, usize::MAX), (0, 0));
+        let mut e = [0u8; 12];
+        e[0] = 1; // EPOLLIN
+        e[4] = 7;
+        e[11] = 0x80;
+        assert_eq!(epoll_event(&e), (1, 0x8000_0000_0000_0007));
+        assert!(ioctl_int_flag(&[0, 0, 0, 1]) && !ioctl_int_flag(&[0; 4]));
     }
 
     #[test]

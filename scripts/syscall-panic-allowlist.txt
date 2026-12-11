@@ -4,8 +4,7 @@ crates/kernel/src/elf_check.rs | index | 6 | le16/le32 byte reads `b[o + k]`: in
 crates/kernel/src/linux_abi.rs | index | 215 | pre-existing; fd-table indexing follows the EBADF lookup, fixed-size copy_in headers use constant ranges. Not yet individually audited: ratchet only, no new sites
 crates/kernel/src/linux_abi/dock.rs | index | 2 | `ATTACHED[cpu]`/`DOCKS[resolve(..)]`: cpu is the current CPU's index (< MAX_CPUS), resolve returns OWN or a satellite dock < MAX_CPUS + EXTRA; no syscall argument reaches either
 crates/kernel/src/linux_abi/futex_shared.rs | index | 4 | waiter Vec indexed by an `iter().position()` result or under `i < len()` loop guard
-crates/kernel/src/linux_abi/inet_sys.rs | index | 10 | fd-table `[fd]` after EBADF lookup; constant ranges into the fixed msghdr; `[..n]` clamped. Ratchet only
-crates/kernel/src/linux_abi/inet_sys.rs | unwrap | 3 | `hdr[o..o+8].try_into()` on the fixed 56-byte msghdr with constant o (infallible)
+crates/kernel/src/linux_abi/inet_sys.rs | index | 8 | fd-table `[fd]` after EBADF lookup; `[..n]` clamped (msghdr words now read via Kani-proved decode::u64_at). Ratchet only
 crates/kernel/src/linux_abi/mount_sys.rs | index | 4 | `[VER0..]`/`[i*8..]` after the size >= VER0 check and i < fixed word count
 crates/kernel/src/linux_abi/prctl.rs | index | 2 | `[..n]` with n clamped to the buffer length
 crates/kernel/src/linux_abi/procself.rs | index | 2 | `[..base.len().min(15)]` and `[..set]` within the fixed comm buffer
