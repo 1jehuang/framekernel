@@ -4314,9 +4314,6 @@ mod tests {
         // Skipping never passes a mapped page.
         let mut p = va - 0x20_0000 * 3;
         let mut seen = false;
-        #[cfg(kani)]
-        #[path = "paging_cost_proofs.rs"]
-        mod paging_cost_proofs;
         while p < va + 0x40_0000 {
             seen |= p == va;
             p += absent_span_pages(&m, root, p).max(1) * 4096;
@@ -4390,6 +4387,10 @@ mod kstack_guard_proofs;
 #[cfg(kani)]
 #[path = "fork_cost_proofs.rs"]
 mod fork_cost_proofs;
+
+#[cfg(kani)]
+#[path = "paging_cost_proofs.rs"]
+mod paging_cost_proofs;
 
 #[cfg(kani)]
 mod mapping_proofs {
