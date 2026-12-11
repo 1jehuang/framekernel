@@ -4,10 +4,10 @@
 # FormLang/RustIsolation.lean). Base must pass; every mutant must be KILLED.
 # usage: scripts/kani-sigmail-mutants.sh (justrust hosted; scratch copy)
 set -u
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+source "$(dirname "${BASH_SOURCE[0]}")/lib/mutant-scratch.sh"; mutant_scratch_enter
 F=crates/kernel/src/sigmail.rs
 H=prove_take_only_own_mail
-orig=$(mktemp); cp $F "$orig"; trap 'cp "$orig" $F; rm -f "$orig"' EXIT
+orig="$MUTANT_SCRATCH/orig.rs"; cp $F "$orig"
 run() { "${KANI[@]}" -p kernel --lib --harness $H >"$1" 2>&1; }
 if command -v justrust >/dev/null 2>&1; then KANI=(justrust verify); else KANI=(cargo kani); fi
 rc=0

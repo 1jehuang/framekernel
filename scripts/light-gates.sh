@@ -27,6 +27,7 @@ run verify-snapshot-randomness python3 scripts/verify-snapshot-randomness.py --s
 run verify-egress-sites python3 scripts/verify-egress-sites.py --selftest
 run verify-copy-once python3 scripts/verify-copy-once.py
 run check-proof-wiring python3 scripts/check-proof-wiring.py
+run check-mutant-scratch python3 scripts/check-mutant-scratch.py --selftest
 
 lint=$(python3 scripts/lint-syscall-panics.py 2>&1); lrc=$?
 if [ $lrc -ne 0 ]; then

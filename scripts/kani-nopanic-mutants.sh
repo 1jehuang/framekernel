@@ -5,14 +5,13 @@
 # usage: RK_IMAGE=rk-kani scripts/cloud-qemu.sh --mem64 scripts/kani-nopanic-mutants.sh
 #   (or locally with cargo-kani installed). Exit 1 on any failure/survivor.
 set -u
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
-T=${TMPDIR:-/tmp}/rk-nopanic; mkdir -p "$T"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/mutant-scratch.sh"; mutant_scratch_enter
+T="$MUTANT_SCRATCH/.mut"; mkdir -p "$T"
 ELF=crates/kernel/src/elf.rs
 ELFC=crates/kernel/src/elf_check.rs ARG=crates/kernel/src/linux_abi/argcheck.rs
 DEC=crates/kernel/src/linux_abi/decode.rs PRC=crates/kernel/src/linux_abi/prctl.rs
 cp $ELF "$T/elf.rs"; cp $ELFC "$T/elf_check.rs"; cp $ARG "$T/argcheck.rs"; cp $DEC "$T/decode.rs"; cp $PRC "$T/prctl.rs"
 restore() { cp "$T/elf.rs" $ELF; cp "$T/elf_check.rs" $ELFC; cp "$T/argcheck.rs" $ARG; cp "$T/decode.rs" $DEC; cp "$T/prctl.rs" $PRC; }
-trap restore EXIT
 rc=0
 kani() { cargo kani -p kernel --lib --output-format terse --harness "$1" >"$2" 2>&1; }
 HV=prove_elf_validate_panic_free HE=prove_elf_ehdr_parse_panic_free HP=prove_elf_load_phdr_panic_free_and_bounded HA=prove_argcheck_total_and_exact

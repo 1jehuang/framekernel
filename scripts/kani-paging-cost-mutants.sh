@@ -4,11 +4,11 @@
 # page-table work to production code and must be KILLED.
 # usage: RK_IMAGE=rk-kani scripts/cloud-qemu.sh --mem64 scripts/kani-paging-cost-mutants.sh
 set -u
-T=${TMPDIR:-/tmp}
+source "$(dirname "${BASH_SOURCE[0]}")/lib/mutant-scratch.sh"; mutant_scratch_enter
+T="$MUTANT_SCRATCH/.mut"; mkdir -p "$T"
 FILES="crates/hal/src/paging.rs crates/hal/src/pt_core.rs crates/hal/src/mm.rs crates/hal/src/tlb_retire.rs"
 for f in $FILES; do cp "$f" "$T/rkmut-$(basename $f)"; done
 restore() { for f in $FILES; do cp "$T/rkmut-$(basename $f)" "$f"; done; }
-trap restore EXIT
 kani() { cargo kani -p hal --lib --output-format terse -Z stubbing --harness "$1" >"$2" 2>&1; }
 mut() { # name harness file python-expr
   restore

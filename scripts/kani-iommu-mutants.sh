@@ -2,20 +2,21 @@
 # Mutant check for the IOMMU IO-1/2/3 Kani harnesses: each mutant must be KILLED.
 # usage: RK_IMAGE=rk-kani scripts/cloud-qemu.sh --mem64 scripts/kani-iommu-mutants.sh
 set -u
+source "$(dirname "${BASH_SOURCE[0]}")/lib/mutant-scratch.sh"; mutant_scratch_enter
 F=crates/hal/src/iommu.rs
-cp $F ${TMPDIR:-/tmp}/rkmut-orig.rs
+cp $F $MUTANT_SCRATCH/.rkmut-orig.rs
 mut() { # name harness python-expr
-  cp ${TMPDIR:-/tmp}/rkmut-orig.rs $F
+  cp $MUTANT_SCRATCH/.rkmut-orig.rs $F
   python3 - "$3" <<'PY' || { echo "$1 APPLY-FAILED"; return; }
 import sys
 p='crates/hal/src/iommu.rs'; s=open(p).read(); exec(sys.argv[1])
 open(p,'w').write(s)
 PY
-  if cargo kani -p hal --lib --output-format terse -Z stubbing --harness "$2" >${TMPDIR:-/tmp}/rkmut-$1.log 2>&1; then echo "$1 SURVIVED"; else echo "$1 KILLED"; grep -m4 -E "VERIFICATION:|Failed Checks|^error(\[|:)|Check [0-9]+:.*FAILURE" ${TMPDIR:-/tmp}/rkmut-$1.log; fi
+  if cargo kani -p hal --lib --output-format terse -Z stubbing --harness "$2" >$MUTANT_SCRATCH/.rkmut-$1.log 2>&1; then echo "$1 SURVIVED"; else echo "$1 KILLED"; grep -m4 -E "VERIFICATION:|Failed Checks|^error(\[|:)|Check [0-9]+:.*FAILURE" $MUTANT_SCRATCH/.rkmut-$1.log; fi
 }
 H1=prove_vtd_context_install_fail_closed H4=prove_revoke_releases_only_after_invalidation H6=prove_inv_sync_wait_ordering H7=prove_spacewalk_io_mem_contract
-cp ${TMPDIR:-/tmp}/rkmut-orig.rs $F
-for h in $H1 $H4 $H6 $H7; do cargo kani -p hal --lib --output-format terse -Z stubbing --harness $h >${TMPDIR:-/tmp}/rkmut-base-$h.log 2>&1 && echo "BASE $h OK" || { echo "BASE $h FAIL"; tail -5 ${TMPDIR:-/tmp}/rkmut-base-$h.log; }; done
+cp $MUTANT_SCRATCH/.rkmut-orig.rs $F
+for h in $H1 $H4 $H6 $H7; do cargo kani -p hal --lib --output-format terse -Z stubbing --harness $h >$MUTANT_SCRATCH/.rkmut-base-$h.log 2>&1 && echo "BASE $h OK" || { echo "BASE $h FAIL"; tail -5 $MUTANT_SCRATCH/.rkmut-base-$h.log; }; done
 mut M1 $H1 '
 a="        self.mem.write(ctx, devfn as usize * 2 + 1, hi);\n        self.mem.write(ctx, devfn as usize * 2, lo);"
 b="        self.mem.write(ctx, devfn as usize * 2, lo);\n        self.mem.write(ctx, devfn as usize * 2 + 1, hi);"
@@ -55,5 +56,5 @@ assert a in s; s=s.replace(a,"                let _ = e;",1)'
 mut M11 $H7 '
 a="        if self.ledger.owner(t >> 12).is_some() {\n            return Err(DmaError::Conflict);\n        }\n"
 assert a in s; s=s.replace(a,"",1)'
-cp ${TMPDIR:-/tmp}/rkmut-orig.rs $F
-cp ${TMPDIR:-/tmp}/rkmut-orig.rs $F
+cp $MUTANT_SCRATCH/.rkmut-orig.rs $F
+cp $MUTANT_SCRATCH/.rkmut-orig.rs $F
