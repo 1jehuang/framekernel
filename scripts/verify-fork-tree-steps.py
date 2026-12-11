@@ -28,6 +28,12 @@ SITE = re.compile(r"\bm\.set\(|\.cas\(|\bm\.cow_mark\(|\bself\.set\(|slot\.compa
 
 # (function, exact site substring, guards before the site, lemma)
 STEPS = [
+    ("unshare_link", "if let Err(now) = m.cas(t, j, c, n) {",
+     ["crate::pt_share::PushDown::Share(n) => {", "if !m.cow_share(c & ADDRESS) {", "if c != n {"], "lemma_shared_child_copy / lemma_share_retry"),
+    ("unshare_link", "m.set(new, j, n);",
+     ["crate::pt_share::PushDown::Share(n) => {", "if !m.cow_share(c & ADDRESS) {", "m.cow_put(c & ADDRESS);"], "lemma_shared_child_copy"),
+    ("unshare_link", ".cas(table, i, e, crate::pt_share::adopt_link(e))",
+     ["let t = e & ADDRESS;", "if !m.cow_is_shared(t) {"], "lemma_adopt_slot"),
     ("populate_slot", "match m.cow_mark(src, i, e) {",
      ["while cow_candidate(e) && m.cow_share(e & ADDRESS)"], "lemma_cow_alias"),
     ("populate_slot", "m.set(dst, i, marked);",
@@ -60,12 +66,9 @@ STEPS = [
 OPEN = [
     ("walk", "if m.cas(t, i, e, 0).is_err() {", "lazy-share unmap (drop_covered) not yet modelled"),
     ("unshare_link", "m.set(new, j, c);", "unshare_link copy (push_down) not yet modelled"),
-    ("unshare_link", "if let Err(now) = m.cas(t, j, c, n) {", "unshare_link copy (push_down) not yet modelled"),
-    ("unshare_link", "m.set(new, j, n);", "unshare_link copy (push_down) not yet modelled"),
     ("unshare_link", "match m.cas(table, i, e, crate::pt_share::private_link(e, new)) {",
      "unshare_link install not yet modelled"),
-    ("unshare_link", ".cas(table, i, e, crate::pt_share::adopt_link(e))",
-     "adopt_link: lemma_write_same with refs == 1, not yet tied"),
+
 ]
 EXEMPT = [
     ("cow_mark", "self.set(table, index, marked);", "ForkMemory primitive (the CAS of lemma_cow_alias)"),
@@ -151,6 +154,7 @@ def check(src):
 
 
 MUTANTS = [
+    ("if !m.cow_share(c & ADDRESS) {", "if false {", "push-down duplicates a child without taking its reference"),
     ("if !m.cow_is_shared(t) {", "if m.cow_is_shared(t) {", "adopt while still shared"),
     ("m.cow_put(c & ADDRESS);", "m.cow_put(new);", "rollback drops the wrong child"),
     ("if !m.cow_put(t) {", "if m.cow_put(t) {", "retire still-referenced old table"),

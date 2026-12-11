@@ -1163,12 +1163,31 @@ pub proof fn lemma_share_slot(s: St, src: u64, dst: u64, i: usize, r: RootSlot, 
             && e & 0x80u64 == 0 && n & 2u64 == 0 && n & (1u64 | 0x80u64 | 0x800u64) == (1u64 | 0x800u64))
         by (bit_vector);
     assert(counted(4, j, e) && counted(4, j, n) && n & ADDR == a && shared_link_spec(n));
-    assert forall|x: u64| #[trigger] at(4, j, n, x) == at(4, j, e, x) by {}
+    lemma_shared_child_copy(s, src, dst, j, n, sh, ex);
+}
+
+/// Successful push_down(Share) in an unshare copy uses the same two writes
+/// and one cowref increment as root sharing, at the child table's level.
+/// `counted` and address equality express the present, non-huge preserved
+/// link. `shared_link_spec` requires the installed link to be non-writable.
+pub proof fn lemma_shared_child_copy(s: St, src: u64, dst: u64, j: int, n: u64, sh: Option<u32>, ex: Set<u64>)
+    requires inv(s, ex), s.live.contains(src), s.live.contains(dst), src != dst,
+        1 < (s.lvl)(src) <= 4, (s.lvl)(dst) == (s.lvl)(src),
+        0 <= j < nslots((s.lvl)(src)), j < 512, (s.tab)(dst)[j] == 0,
+        counted((s.lvl)(src), j, (s.tab)(src)[j]), counted((s.lvl)(src), j, n),
+        n & ADDR == (s.tab)(src)[j] & ADDR, shared_link_spec(n),
+        share_post((s.cnt)(n & ADDR), sh), sh is Some,
+    ensures inv(share_link_step(s, src, dst, j, n), ex),
+{
+    let lv = (s.lvl)(src);
+    let e = (s.tab)(src)[j];
+    let a = e & ADDR;
+    assert forall|x: u64| #[trigger] at(lv, j, n, x) == at(lv, j, e, x) by {}
     lemma_write_same(s, src, j, n, ex);
     let s1 = write(s, src, j, n);
     assert(link_ok(s, src, j));
     lemma_in_refs(s1, src, j, a);
-    lemma_zero_uncounted(4, j);
+    lemma_zero_uncounted(lv, j);
     assert((s1.tab)(dst)[j] == 0);
     assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < nslots((s1.lvl)(t2)) && (s1.lvl)(t2) > 1
         && counted((s1.lvl)(t2), i2, #[trigger] (s1.tab)(t2)[i2]) && (s1.tab)(t2)[i2] & ADDR == n & ADDR
