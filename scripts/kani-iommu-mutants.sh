@@ -37,13 +37,13 @@ a="        if !self.clear(dom, frame) || !invalidate(self) {\n            return
 b="        if !self.clear(dom, frame) {\n            return false;\n        }\n        let r = self.release(dom, frame);\n        if !invalidate(self) {\n            return false;\n        }\n        r"
 assert a in s; s=s.replace(a,b,1)'
 mut M6 $H6 '
-a="InvPoll::Error => return Err(\"IOMMU: invalidation queue error\"),"
-assert a in s; s=s.replace(a,"InvPoll::Error => {}",1)'
+a="                InvEv::Polled(p)\n"
+assert a in s; s=s.replace(a,"                InvEv::Polled(if p == InvPoll::Error { InvPoll::Pending } else { p })\n",1)'
 mut M7 $H6 '
-a="    q.arm();\n    for &d in descs {"
-assert a in s; s=s.replace(a,"    for &d in descs {",1)
-a="    q.ring();\n    let mut n = 0;"
-assert a in s; s=s.replace(a,"    q.ring();\n    q.arm();\n    let mut n = 0;",1)'
+a="            InvStep::Arm => {\n                q.arm();\n                InvEv::Ok"
+assert a in s; s=s.replace(a,"            InvStep::Arm => {\n                InvEv::Ok",1)
+a="                q.ring();\n                InvEv::Ok"
+assert a in s; s=s.replace(a,"                q.ring();\n                q.arm();\n                InvEv::Ok",1)'
 mut M8 $H7 '
 a="if t & (PAGE - 1) != 0 || t & !PTE_ADDR_MASK != 0 {"
 assert a in s; s=s.replace(a,"if t & (PAGE - 1) != 0 {",1)'
