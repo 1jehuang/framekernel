@@ -17,7 +17,10 @@ every production file of `crates/hal/src` and `crates/kernel/src`
   tenant/driver frames) are called only by `map_dma` / `unmap_dma`;
 * `space.map(` / `.clear(` / `.release(` / `.revoke_after(` sit only in
   `hw::map` / `hw::unmap`, or install firmware-reserved unity/RMRR regions
-  at attach (EXEMPT, never allocator frames);
+  at attach (EXEMPT, never allocator frames), and each such firmware
+  site is preceded in its function by the `mm::firmware_range_excluded`
+  gate whose refusal returns before the map (Kani DMA-5:
+  `firmware_reserved_ranges_never_issued`);
 * every table row still matches a call (no stale rows).
 
 `--mutants` re-runs the check on in-memory mutations (each must FAIL).
@@ -150,6 +153,14 @@ def check(srcs):
             errs.append("unmap_dma no longer gates the unpin on its own revocation result")
         if re.search(r"let invalidated = \{[^}]*\btrue\b", body) and "not(all(target_arch" not in body:
             errs.append("unmap_dma treats revocation as complete unconditionally")
+    for fw in ("amd_attach", "vtd_build"):
+        if fw not in sp:
+            continue
+        body = io[sp[fw][0]:sp[fw][1]]
+        g = re.search(r"if !crate::mm::firmware_range_excluded\(r\.base, r\.limit\) \{[^}]*return Err\(", body)
+        m = re.search(r"\bspace\s*\.\s*map\(", body)
+        if not g or not m or g.start() > m.start():
+            errs.append(f"{fw} maps a firmware RMRR/IVMD range without the firmware_range_excluded gate first")
     for pat, allowed in ALLOWED.items():
         for key in allowed:
             if (pat, key) not in seen:
@@ -175,6 +186,15 @@ MUTANTS = [
     ("map_dma installs the translation before pinning",
      IOMMU, "    if !crate::mm::dma_pin(frame) {\n        return Err(\"DMA map of a frame that is not allocated (or pin table full)\");\n    }\n    #[cfg(all(target_arch = \"x86_64\", any(target_os = \"uefi\", target_os = \"none\")))]\n    let r = hw::map(dev, frame.addr(), write);",
      "    #[cfg(all(target_arch = \"x86_64\", any(target_os = \"uefi\", target_os = \"none\")))]\n    let r = hw::map(dev, frame.addr(), write);\n    if !crate::mm::dma_pin(frame) {\n        return Err(\"DMA map of a frame that is not allocated (or pin table full)\");\n    }"),
+    ("RMRR installed without the allocator-exclusion gate",
+     IOMMU, "                if !crate::mm::firmware_range_excluded(r.base, r.limit) {\n                    return Err(\"IOMMU: RMRR overlaps allocatable RAM; device refused\");\n                }\n",
+     ""),
+    ("IVMD gate result ignored",
+     IOMMU, "                    return Err(\"IOMMU: IVMD block overlaps allocatable RAM; device refused\");",
+     "                    let _ = 0;"),
+    ("RMRR gate checks a constant range",
+     IOMMU, "                if !crate::mm::firmware_range_excluded(r.base, r.limit) {\n                    return Err(\"IOMMU: RMRR",
+     "                if !crate::mm::firmware_range_excluded(0, 0) {\n                    return Err(\"IOMMU: RMRR"),
 ]
 
 

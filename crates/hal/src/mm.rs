@@ -639,6 +639,28 @@ impl FrameAllocator {
         self.charge_limit = frames;
     }
 
+    /// True iff no frame this allocator can ever issue (or take back) touches
+    /// a page of the inclusive firmware range `[base, limit]` (an ACPI DMAR
+    /// RMRR or IVRS IVMD block, widened to whole pages exactly as the IOMMU
+    /// maps it). Issued frames lie in `[region_starts[i], regions[i].end())`.
+    /// An inverted range is refused (fail closed). Kani:
+    /// `firmware_reserved_ranges_never_issued`.
+    pub fn excludes_range(&self, base: u64, limit: u64) -> bool {
+        if base > limit {
+            return false;
+        }
+        let lo = base & !(PAGE_SIZE - 1);
+        let hi = limit | (PAGE_SIZE - 1);
+        for i in 0..self.region_count.min(MAX_MEMORY_REGIONS) {
+            let s = self.region_starts[i];
+            let e = self.regions[i].start.saturating_add(self.regions[i].len);
+            if s < e && s <= hi && lo < e {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Physical span `[base, end)` covered by every region (issued or not).
     pub fn span(&self) -> (u64, u64) {
         let mut base = u64::MAX;
@@ -1093,6 +1115,14 @@ const _: () = assert!(crate::frame_scrub::PAGE == PAGE_SIZE);
 const _: () = assert!(crate::mm_plan::PAGE == PAGE_SIZE);
 
 static FRAME_ALLOC: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::empty());
+
+/// Whether the firmware-reserved range `[base, limit]` (inclusive, RMRR/IVMD)
+/// is disjoint from every frame the global allocator can issue. The IOMMU
+/// refuses to install such a range into a device domain otherwise, so a
+/// firmware block that overlaps allocatable RAM never aliases a tenant frame.
+pub fn firmware_range_excluded(base: u64, limit: u64) -> bool {
+    FRAME_ALLOC.lock().excludes_range(base, limit)
+}
 
 /// One-shot guard for global allocator and heap initialization.
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]

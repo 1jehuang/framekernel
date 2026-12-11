@@ -1404,6 +1404,12 @@ mod hw {
         // Firmware unity-mapped blocks (IVMD) this device must keep reaching.
         for r in info.unity() {
             if r.all || (r.devs.start <= sid && sid <= r.devs.end) {
+                // Never alias an allocator frame (Kani:
+                // firmware_reserved_ranges_never_issued).
+                if !crate::mm::firmware_range_excluded(r.base, r.limit) {
+                    st.space.destroy_domain(&dom);
+                    return Err("IOMMU: IVMD block overlaps allocatable RAM; device refused");
+                }
                 let mut a = r.base & !(PAGE - 1);
                 while a <= r.limit {
                     if let Err(e) = st.space.map(&dom, a, r.write) {
@@ -1586,6 +1592,11 @@ mod hw {
                 .iter()
                 .any(|s| s.covers(&PciBridges, dev.bus, dev.dev, dev.func))
             {
+                // Never alias an allocator frame (Kani:
+                // firmware_reserved_ranges_never_issued).
+                if !crate::mm::firmware_range_excluded(r.base, r.limit) {
+                    return Err("IOMMU: RMRR overlaps allocatable RAM; device refused");
+                }
                 let mut a = r.base & !(PAGE - 1);
                 while a <= r.limit {
                     st.space.map(dom, a, true).map_err(DmaError::as_str)?;

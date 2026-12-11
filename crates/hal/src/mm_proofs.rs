@@ -708,3 +708,65 @@ fn parsed_reservation_disjoint_handoff() {
     }
     assert!(allocator.alloc_frame().is_none());
 }
+
+/// DMA-5: firmware-reserved (RMRR/IVMD) ranges admitted by the IOMMU attach
+/// gate are never handed out. Two symbolic usable descriptors (unaligned,
+/// overlapping or empty), a symbolic inclusive range, then a symbolic
+/// alloc/free/contiguous sequence: if `excludes_range` admits the range, no
+/// issued frame shares a page with it. Inverted ranges are always refused.
+/// Discharges the disjointness premise of `parsed_reservation_disjoint_handoff`
+/// at runtime instead of trusting firmware.
+#[kani::proof]
+#[kani::unwind(6)]
+fn firmware_reserved_ranges_never_issued() {
+    let mut info = BootInfo::empty();
+    for i in 0..2 {
+        let start: u64 = MIN_ALLOC_ADDR + u64::from(kani::any::<u8>() % 4) * 0x800;
+        let len: u64 = u64::from(kani::any::<u8>() % 4) * 0x800;
+        info.usable_regions[i] = MemoryRegion { start, len };
+    }
+    info.usable_region_count = 2;
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    let base: u64 = kani::any();
+    let limit: u64 = kani::any();
+    let ok = alloc.excludes_range(base, limit);
+    if base > limit {
+        assert!(!ok);
+    }
+    for _ in 0..3 {
+        if kani::any() {
+            if let Some(f) = alloc.alloc_frame() {
+                if ok {
+                    assert!(f.addr + PAGE_SIZE <= base || f.addr > limit);
+                }
+                if kani::any() {
+                    let _ = alloc.try_dealloc_frame(f);
+                }
+            }
+        } else if let Some(f) = alloc.alloc_contiguous(2) {
+            if ok {
+                assert!(f.addr + 2 * PAGE_SIZE <= base || f.addr > limit);
+            }
+        }
+    }
+}
+
+/// The gate is exact at page granularity, not vacuous: any byte inside an
+/// allocatable region is refused (before and after issue), ranges entirely
+/// below or above it are admitted.
+#[kani::proof]
+#[kani::unwind(4)]
+fn firmware_reserved_gate_not_vacuous() {
+    let mut info = BootInfo::empty();
+    info.push_usable_region(MIN_ALLOC_ADDR, 2 * PAGE_SIZE);
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    let off: u64 = kani::any();
+    kani::assume(off < 2 * PAGE_SIZE);
+    assert!(!alloc.excludes_range(MIN_ALLOC_ADDR + off, MIN_ALLOC_ADDR + off));
+    let _ = alloc.alloc_frame();
+    assert!(!alloc.excludes_range(MIN_ALLOC_ADDR, MIN_ALLOC_ADDR));
+    assert!(alloc.excludes_range(MIN_ALLOC_ADDR + 2 * PAGE_SIZE, u64::MAX));
+    assert!(alloc.excludes_range(0, MIN_ALLOC_ADDR - 1));
+}
