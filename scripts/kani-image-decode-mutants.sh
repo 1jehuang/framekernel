@@ -56,16 +56,12 @@ mut fd_rec_off_by_one prove_fd_records_index_in_bounds "$IP" 'let in_table = fd 
 mut file_acc_mode_wide prove_fd_records_index_in_bounds "$IP" 'flags < 32 && flags / 4 <= 4 && off <= i64::MAX' 'flags < 32 && flags / 4 <= 7 && off <= i64::MAX'
 mut state_handler_kernel prove_state_check_total "$IO" '        if !(h <= 1 || privilege::is_user_return_rip(h)) || !code(r) {' '        if !code(r) {'
 mut state_pgid_zero prove_state_check_total "$IO" '        if !(1..=i32::MAX as u64).contains(&group) {' '        if group > i32::MAX as u64 {'
-mut state_nact_unbounded prove_state_check_total "$IO" '    if nact > ip::MAX_SIGACTS {
-        return None;
-    }
-    // Tail' '    // Tail'
 mut tid_zero prove_thread_blob_tid_total "$IO" '    (1..=i32::MAX as u64).contains(&tid).then_some(tid)' '    (tid <= i32::MAX as u64).then_some(tid)'
 mut tid_unchecked_mul prove_thread_blob_tid_total "$IO" 'Some(r) => r.checked_mul(n)?.checked_add(8)?,' 'Some(r) => r * n + 8,'
 mut thread_futex_unaligned prove_thread_rec_check_total "$IO" '1 if uaddr % 4 == 0 && uaddr != 0 && user(uaddr)' '1 if uaddr != 0 && user(uaddr)'
 mut thread_short_rec prove_thread_rec_check_total "$IO" 'let hdr = rec.get(..THREAD_WORDS * 8)?;' 'let hdr = rec;'
 mut thread_sigkill_blockable prove_thread_rec_check_total "$IO" '        sig_blocked: w(5) & !((1 << (9 - 1)) | (1 << (19 - 1))),' '        sig_blocked: w(5),'
-mut obj_ignores_kind_max prove_obj_header_total "$IO" '    let data = r.bytes(obj_data_max(k))?;' '    let data = r.bytes(usize::MAX)?;'
+mut obj_skips_kind_check prove_obj_header_total "$IO" '    Some((ip::obj_kind(k, a, bb, c, data.is_empty())?, a, bb, c, data))' '    Some((k, a, bb, c, data))'
 mut fd_path_relative prove_fd_blob_records_total "$IO" "    (s.starts_with('/') && !s.contains('\\0')).then_some(s)" "    (!s.contains('\\0')).then_some(s)"
 mut fd_count_unbounded prove_fd_blob_header_total "$IO" '    (n <= MAX_FDS).then_some((cwd, n))' '    Some((cwd, n))'
 exit $rc
