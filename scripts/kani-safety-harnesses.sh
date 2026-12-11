@@ -20,6 +20,9 @@ HAL=(
   prove_coresched_inv_boot
   prove_coresched_inv_step
   prove_coresched_exit_releases_claim
+  prove_efi_memory_map_parser_bounded
+  prove_madt_parser_panic_free_and_bounded
+  root_table_entries_match_complete_words
 )
 rc=0
 run() { # crate harness...

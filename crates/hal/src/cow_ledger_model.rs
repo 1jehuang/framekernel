@@ -45,7 +45,9 @@
 //! [`lemma_break_in_place`] (which also proves the frame was the sole
 //! mapping) and copy [`lemma_break_copy`] (`break_post`, acked put or leak).
 //! Error paths free the partial child root through [`lemma_destroy`].
-//! Still open: `unshare_link`'s copy (`push_down`) and `drop_covered`.
+//! `drop_covered` with its recursive retirement [`lemma_drop_covered`] and
+//! `unshare_link`'s commit plus retirement [`lemma_unshare_commit`] (both
+//! over [`lemma_unlink`]). Still open: `unshare_link`'s fill loop (`push_down`).
 //!
 //! Call-site refinement (lint, not proof): `scripts/verify-fork-tree-steps.py`
 //! requires every page-table write in `paging::fork_tree` and `cow_fault`
@@ -1464,6 +1466,196 @@ pub proof fn lemma_detached_old(s: St, t: u64, i: int, v: u64, a: u64, ex: Set<u
     lemma_write_refs(s, t, i, v, a);
     assert(cnt_rel(refs(s, a) + (s.leak)(a), (s.cnt)(a)));
     assert((s.leak)(a) == 0);
+}
+
+/// Clearing a counted table link `t[i]` (to `a`, one level down) and putting
+/// `a`'s count: the shared step of `drop_covered` (clear) and
+/// `unshare_link`'s commit (replace). Either another link still holds `a`
+/// (count decremented, ledger exact) or this was its last reference and `a`
+/// is live, unreferenced and owed retirement (`ex.insert(a)`).
+pub proof fn lemma_unlink(s: St, t: u64, i: int, ex: Set<u64>)
+    requires
+        inv(s, ex), s.live.contains(t), 2 <= (s.lvl)(t) <= 4, 0 <= i < nslots((s.lvl)(t)),
+        counted((s.lvl)(t), i, (s.tab)(t)[i]), !ex.contains((s.tab)(t)[i] & ADDR),
+    ensures ({
+        let a = (s.tab)(t)[i] & ADDR;
+        let s1 = write(s, t, i, 0);
+        &&& s.live.contains(a) && (s.lvl)(a) == (s.lvl)(t) - 1 && a != t
+        &&& inv_struct(s1) && cnt_rel(refs(s, a), (s.cnt)(a))
+        &&& refs(s1, a) + 1 == refs(s, a)
+        &&& forall|x: u64| x != a ==> #[trigger] refs(s1, x) == refs(s, x)
+        &&& s1.live == s.live && s1.roots == s.roots && s1.cnt == s.cnt && s1.leak == s.leak
+        &&& s1.lvl == s.lvl && s1.order == s.order
+        &&& (s.cnt)(a) == 0 ==> refs(s1, a) == 0 && inv(s1, ex.insert(a))
+        &&& (s.cnt)(a) != 0 ==> inv(setc(s1, a, ((s.cnt)(a) - 1) as u32), ex)
+    }),
+{
+    let lv = (s.lvl)(t);
+    let e = (s.tab)(t)[i];
+    let a = e & ADDR;
+    let s1 = write(s, t, i, 0);
+    lemma_clear(s, t, i, ex);
+    assert(link_ok(s, t, i));
+    assert(cnt_rel(refs(s, a) + (s.leak)(a), (s.cnt)(a)));
+    assert(refs(s1, a) + 1 == refs(s, a));
+    assert forall|x: u64| x != a implies #[trigger] refs(s1, x) == refs(s, x) by {
+        assert(refs(s1, x) + rc(lv, i, e, x) == refs(s, x));
+    }
+    assert(s.live.contains(a) && (s.leak)(a) == 0);
+    if (s.cnt)(a) != 0 {
+        let n = ((s.cnt)(a) - 1) as u32;
+        let s2 = setc(s1, a, n);
+        lemma_cnt_only(s1, s2);
+        assert forall|x: u64| #[trigger] refs(s2, x) == refs(s1, x) by { lemma_refs_eq(s1, s2, x); }
+        assert(refs(s, a) >= 2);
+        assert forall|f: u64| #[trigger] cnt_rel(refs(s2, f) + (s2.leak)(f), (s2.cnt)(f)) by {
+            assert(cnt_rel(refs(s, f) + (s.leak)(f), (s.cnt)(f)));
+            lemma_refs_eq(s1, s2, f);
+        }
+        assert forall|y: u64| #[trigger] s2.live.contains(y) && refs(s2, y) == 0 implies s2.roots.contains(y) || ex.contains(y) by {
+            assert(s.live.contains(y) && refs(s, y) == 0);
+        }
+        assert forall|f: u64| #[trigger] s2.live.contains(f) implies (s2.leak)(f) == 0 by { assert(s.live.contains(f)); }
+        assert forall|t2: u64, i2: int| s2.live.contains(t2) && 0 <= i2 < nslots((s2.lvl)(t2)) implies #[trigger] link_ok(s2, t2, i2) by {
+            assert(link_ok(s, t2, i2));
+            let e2 = (s1.tab)(t2)[i2];
+            if counted((s1.lvl)(t2), i2, e2) && e2 & ADDR == a {
+                assert(!(t2 == t && i2 == i)) by { lemma_zero_uncounted(lv, i); }
+                assert((s1.tab)(t2)[i2] == (s.tab)(t2)[i2]);
+                assert(refs(s2, a) == refs(s1, a));
+                assert((s.lvl)(t2) > 1);
+                assert(shared_link_spec(e2));
+            }
+            if !(counted(lv, i, e) && e2 & ADDR == a) { assert(link_ok(s1, t2, i2)); }
+        }
+        assert forall|t2: u64, i2: int| s2.live.contains(t2) && 0 <= i2 < 512 implies #[trigger] leaf_ok(s2, t2, i2) by {
+            assert(leaf_ok(s1, t2, i2));
+        }
+        assert(inv(s2, ex));
+    } else {
+        assert(refs(s, a) == 1);
+        assert(refs(s1, a) == 0);
+        let ex2 = ex.insert(a);
+        assert forall|f: u64| #[trigger] cnt_rel(refs(s1, f) + (s1.leak)(f), (s1.cnt)(f)) by {
+            assert(cnt_rel(refs(s, f) + (s.leak)(f), (s.cnt)(f)));
+        }
+        assert forall|y: u64| #[trigger] s1.live.contains(y) && refs(s1, y) == 0 implies s1.roots.contains(y) || ex2.contains(y) by {
+            if y != a { assert(s.live.contains(y) && refs(s, y) == 0); }
+        }
+        assert forall|f: u64| #[trigger] s1.live.contains(f) implies (s1.leak)(f) == 0 by { assert(s.live.contains(f)); }
+        assert forall|t2: u64, i2: int| s1.live.contains(t2) && 0 <= i2 < nslots((s1.lvl)(t2)) implies #[trigger] link_ok(s1, t2, i2) by {
+            let e2 = (s1.tab)(t2)[i2];
+            if counted((s1.lvl)(t2), i2, e2) && e2 & ADDR == a {
+                lemma_in_refs(s1, t2, i2, a);
+            }
+        }
+        assert(inv(s1, ex2));
+    }
+}
+
+/// `drop_covered`, one dropped link with its recursive retirement: the
+/// cleared slot `t[i]` (`m.cas(t, i, e, 0)`), then `cow_put(a)`, and on its
+/// `false` (last reference) `retire_subtree(a, level - 1)`, which runs
+/// `destroy` (modelled by [`destroy_from`]) after the flush. The ledger stays
+/// exact and `a` is freed exactly when nothing links it any more.
+pub proof fn lemma_drop_covered(s: St, t: u64, i: int, dec: spec_fn(nat, int, u64) -> Teardown)
+    requires
+        dec_ok(dec), inv(s, Set::empty()), s.live.contains(t), 2 <= (s.lvl)(t) <= 4,
+        0 <= i < nslots((s.lvl)(t)), counted((s.lvl)(t), i, (s.tab)(t)[i]),
+    ensures ({
+        let a = (s.tab)(t)[i] & ADDR;
+        let s1 = write(s, t, i, 0);
+        let r = match put_model((s1.cnt)(a)) {
+            Some(c) => setc(s1, a, c),
+            None => destroy_from(s1, a, ((s.lvl)(t) - 1) as nat, 0, dec),
+        };
+        &&& inv(r, Set::empty())
+        &&& (put_model((s1.cnt)(a)).is_none() <==> refs(s1, a) == 0)
+        &&& (put_model((s1.cnt)(a)).is_none() ==> !r.live.contains(a))
+    }),
+{
+    let ex: Set<u64> = Set::empty();
+    let a = (s.tab)(t)[i] & ADDR;
+    let lv = (s.lvl)(t);
+    let s1 = write(s, t, i, 0);
+    lemma_unlink(s, t, i, ex);
+    assert((s1.cnt)(a) == (s.cnt)(a));
+    if (s.cnt)(a) == 0 {
+        assert(put_model((s1.cnt)(a)).is_none());
+        assert forall|y: u64| #[trigger] ex.contains(y) implies (s1.lvl)(y) > (lv - 1) as nat && s1.live.contains(y) by {}
+        lemma_destroy_from(s1, a, (lv - 1) as nat, 0, dec, ex);
+        assert(!destroy_from(s1, a, (lv - 1) as nat, 0, dec).live.contains(a));
+    } else {
+        assert(refs(s, a) >= 2);
+        assert(refs(s1, a) >= 1);
+    }
+}
+
+/// `unshare_link`'s commit with its recursive retirement: the filled private
+/// copy `n` (live, unreferenced: `ex = {n}`) replaces the shared link to `a`
+/// (`m.cas(table, i, e, private_link(e, new))`), then `cow_put(a)` and, on
+/// the last reference, `retire_subtree(a, child)`. Modelled as clear, put,
+/// publish (the publish touches only `t[i]`, the put only `a`'s count, and
+/// retirement only `a`'s subtree, below `t`). The ledger stays exact: the
+/// children pushed down into `n` keep the extra reference the copy took,
+/// and retiring `a` returns the one `a` held.
+pub proof fn lemma_unshare_commit(s: St, t: u64, i: int, v: u64, dec: spec_fn(nat, int, u64) -> Teardown)
+    requires
+        dec_ok(dec), inv(s, Set::empty().insert(v & ADDR)), s.live.contains(t), 2 <= (s.lvl)(t) <= 4,
+        0 <= i < nslots((s.lvl)(t)), counted((s.lvl)(t), i, (s.tab)(t)[i]),
+        counted((s.lvl)(t), i, v), !shared_link_spec(v),
+        s.live.contains(v & ADDR), (s.lvl)(v & ADDR) == (s.lvl)(t) - 1,
+        refs(s, v & ADDR) == 0, (s.cnt)(v & ADDR) == 0,
+    ensures ({
+        let a = (s.tab)(t)[i] & ADDR;
+        let s1 = write(s, t, i, 0);
+        let r = match put_model((s1.cnt)(a)) {
+            Some(c) => write(setc(s1, a, c), t, i, v),
+            None => destroy_from(write(s1, t, i, v), a, ((s.lvl)(t) - 1) as nat, 0, dec),
+        };
+        &&& a != v & ADDR
+        &&& inv(r, Set::empty())
+        &&& (put_model((s1.cnt)(a)).is_none() ==> !r.live.contains(a) && r.live.contains(v & ADDR))
+    }),
+{
+    let n = v & ADDR;
+    let lv = (s.lvl)(t);
+    let e = (s.tab)(t)[i];
+    let a = e & ADDR;
+    let em: Set<u64> = Set::empty();
+    let exn = em.insert(n);
+    let s1 = write(s, t, i, 0);
+    lemma_in_refs(s, t, i, a);
+    assert(a != n);
+    lemma_unlink(s, t, i, exn);
+    lemma_zero_uncounted(lv, i);
+    assert((s1.tab)(t)[i] == 0);
+    if (s.cnt)(a) != 0 {
+        let c = ((s.cnt)(a) - 1) as u32;
+        let s2 = setc(s1, a, c);
+        lemma_cnt_only(s1, s2);
+        assert(refs(s2, n) == refs(s1, n)) by { lemma_refs_eq(s1, s2, n); }
+        assert(exn =~= em.insert(n));
+        lemma_add_fresh(s2, t, i, v, em);
+    } else {
+        let ea = em.insert(a);
+        assert(exn.insert(a) =~= ea.insert(n));
+        lemma_add_fresh(s1, t, i, v, ea);
+        let s3 = write(s1, t, i, v);
+        lemma_write_refs(s1, t, i, v, a);
+        assert(refs(s3, a) == 0);
+        assert forall|y: u64| #[trigger] em.contains(y) implies (s3.lvl)(y) > (lv - 1) as nat && s3.live.contains(y) by {}
+        lemma_destroy_from(s3, a, (lv - 1) as nat, 0, dec, em);
+        let r = destroy_from(s3, a, (lv - 1) as nat, 0, dec);
+        // `n` is now linked, so an exact ledger keeps it live.
+        lemma_write_refs(s1, t, i, v, n);
+        assert(refs(s3, n) == 1);
+        assert(link_ok(r, t, i) || !r.live.contains(t));
+        assert((s3.lvl)(t) > lv - 1);
+        assert((r.tab)(t) == (s3.tab)(t) && r.live.contains(t));
+        assert(link_ok(r, t, i));
+        assert(r.live.contains(n));
+    }
 }
 
 } // verus!

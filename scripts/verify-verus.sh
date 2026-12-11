@@ -467,6 +467,8 @@ MUTANTS=(
   "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|    setc(write(write(s, src, i, m), dst, i, m), m \& ADDR, ((s.cnt)(m \& ADDR) + 1) as u32)|    write(write(s, src, i, m), dst, i, m)|fork CoW-aliases a leaf without a cowref reference (frame freed while mapped)"
   "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|    if acked { put(s1, old) }|    if acked { put(put(s1, old), old) }|CoW break drops the old frame's reference twice"
   "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|if x == old { (s1.leak)(x) + 1 }|if x == old { (s1.leak)(x) }|unacknowledged CoW break forgets the old frame's reference (ledger drifts)"
+  "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|            None => destroy_from(s1, a, ((s.lvl)(t) - 1) as nat, 0, dec),|            None => s1,|drop_covered drops the last link without retiring the subtree (orphan table)"
+  "crates/hal/verus/cow_ledger.rs|crates/hal/src/cow_ledger_model.rs|            Some(c) => write(setc(s1, a, c), t, i, v),|            Some(c) => write(s1, t, i, v),|unshare commit keeps the old table's count after unlinking it (ledger drifts)"
   "crates/hal/verus/pt_share.rs|crates/hal/src/pt_share.rs|let r = (e & !W)|let r = (e & !0)|shared table link stays writable (child writes parent memory)"
   "crates/hal/verus/pt_share.rs|crates/hal/src/pt_share.rs|let r = (e & !TBL_SHARED)|let r = (e & !0)|adopted table link keeps the shared marker (double unshare)"
   "crates/hal/verus/pt_share.rs|crates/hal/src/pt_share.rs|(e & !(TBL_SHARED |(e & !(W |private table copy link keeps the shared marker"

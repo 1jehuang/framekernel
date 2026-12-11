@@ -932,7 +932,53 @@ mod mem_quota_kani {
             let mut b = [0u8; 8];
             b.copy_from_slice(&buf[..8]);
             let bytes = u64::from_le_bytes(b);
-            assert!(frames >= 1 && frames * PAGE_SIZE <= bytes && bytes - frames * PAGE_SIZE < PAGE_SIZE);
+            assert!(
+                frames >= 1
+                    && frames * PAGE_SIZE <= bytes
+                    && bytes - frames * PAGE_SIZE < PAGE_SIZE
+            );
+        }
+    }
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod efi_map_kani {
+    use super::{efi_desc_offset, efi_map_count};
+
+    /// @proves_module:boot
+    /// Proof: the UEFI memory-map parser is panic-free over symbolic firmware
+    /// `map_size`/`desc_size`/`desc_ver` and any descriptor index. When the
+    /// map is accepted, descriptor `i` is readable exactly when `i < count`,
+    /// sits at `i * desc_size`, and its `desc_min` bytes lie inside both the
+    /// reported map and our buffer, so the consumer's slice read cannot fault.
+    #[kani::proof]
+    fn prove_efi_memory_map_parser_bounded() {
+        let buf: [u8; 96] = kani::any();
+        let buf_len: usize = kani::any();
+        kani::assume(buf_len <= buf.len());
+        let (map_size, desc_size, desc_min, i): (usize, usize, usize, usize) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(desc_min >= 1 && desc_min <= 40);
+        let ver: u32 = kani::any();
+        let off = efi_desc_offset(map_size, buf_len, desc_size, desc_min, i);
+        if let Some(off) = off {
+            assert!(off == i * desc_size && off + desc_min <= map_size && map_size <= buf_len);
+            let d = &buf[off..off + desc_min];
+            assert!(d.len() == desc_min);
+        }
+        match efi_map_count(map_size, buf_len, desc_size, desc_min, ver) {
+            Some(n) => {
+                assert!(ver == 1 && n * desc_size == map_size && map_size <= buf_len);
+                assert_eq!(off.is_some(), i < n);
+            }
+            None => assert!(
+                ver != 1
+                    || map_size == 0
+                    || map_size > buf_len
+                    || desc_size < desc_min
+                    || map_size % desc_size != 0
+            ),
         }
     }
 }
