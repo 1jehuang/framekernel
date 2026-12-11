@@ -255,18 +255,23 @@ pub const fn state_layout_ok(len: usize, nact: usize, n_word: u64) -> bool {
 
 /// Thread blob: an 8-byte active tid, then whole `rec`-byte records, at
 /// most `MAX_IMAGE_THREADS`. `Some(k)`: exactly `k` full records, so every
-/// `chunks(rec)` piece is a full record.
+/// `chunks(rec)` piece is a full record. Total: `rec == 0` (a corrupt
+/// record size) is rejected, never divided by, and `None` happens exactly
+/// when no such `k` exists, so every well-formed blob is accepted and
+/// every malformed count is refused (the importer maps `None` to EINVAL).
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires rec > 0,
     ensures match r {
-        Some(k) => len >= 8 && k <= MAX_IMAGE_THREADS && (len - 8) as int == k as int * rec as int,
-        None => true,
+        Some(k) => rec > 0 && len >= 8 && k <= MAX_IMAGE_THREADS
+            && (len - 8) as int == k as int * rec as int,
+        None => rec == 0 || len < 8
+            || (len - 8) as int % rec as int != 0
+            || (len - 8) as int / rec as int > MAX_IMAGE_THREADS as int,
     },
 ))]
 pub const fn threads_count(len: usize, rec: usize) -> Option<usize> {
-    if len < 8 {
+    if rec == 0 || len < 8 {
         return None;
     }
     let body = len - 8;
