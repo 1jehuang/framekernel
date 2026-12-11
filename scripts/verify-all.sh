@@ -60,6 +60,7 @@ GATES=(
   "check-frame-mints|light|bash scripts/check-frame-mints.sh|frame-alloc"
   "verify-copy-once|light|python3 scripts/verify-copy-once.py --mutants|usercopy"
   "check-proof-wiring|light|python3 scripts/check-proof-wiring.py --selftest|proof-replay"
+  "kani-coresched-mutants|kani|scripts/kani-coresched-mutants.sh|coresched production gate and inductive step"
   "kani-coresched-induct-mutants|local|scripts/kani-coresched-induct-mutants.sh|coresched (justrust hosted Kani)"
   "kani-tenant-reach-mutants|local|scripts/kani-tenant-reach-mutants.sh|tenancy (justrust hosted Kani)"
   "verify-miri|mem64|scripts/verify-miri.sh|ub (C8 OPEN: discovery)"
