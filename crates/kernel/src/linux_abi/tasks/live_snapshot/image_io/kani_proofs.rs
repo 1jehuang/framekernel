@@ -164,17 +164,9 @@ fn prove_thread_blob_tid_total() {
     }
 }
 
-/// `threads_count` justifies the blob walk in `reserve_thread_ids` and
-/// `apply_threads`: every id slot `0..=k` and every record is in bounds.
-#[kani::proof]
-fn prove_threads_count_bounds_records() {
-    let (len, n): (usize, usize) = kani::any();
-    kani::assume(n > 0);
-    if let Some(k) = ip::threads_count(len, n) {
-        assert!(k <= ip::MAX_IMAGE_THREADS && len >= 8);
-        assert_eq!(len - 8, k * n);
-    }
-}
+// `threads_count` (whole records, `len >= 8`, `len - 8 == k * n`) is
+// proved for all inputs by Verus `image_parse::threads_count`; Kani on its
+// symbolic division does not terminate, so it is not re-proved here.
 
 /// Thread record header: arbitrary bytes of any length never panic; an
 /// accepted record has a valid tid, a user clear-tid pointer, u32 flags,
@@ -217,22 +209,35 @@ fn prove_obj_header_total() {
     }
 }
 
-/// FD blob header and records: arbitrary bytes never panic; the count is
-/// bounded, an accepted record indexes the table in bounds with a 0/1
-/// close-on-exec word, and file kinds carry an absolute NUL-free path.
+/// FD blob header: arbitrary bytes (cwd up to 3 bytes, as UTF-8 and
+/// NUL scans unwind per byte) never panic; an accepted header has an
+/// absolute NUL-free cwd and at most `MAX_FDS` records.
 #[kani::proof]
-#[kani::unwind(4)]
-fn prove_fd_blob_records_total() {
-    const N: usize = 6 * 8 + 2;
+#[kani::unwind(6)]
+fn prove_fd_blob_header_total() {
+    const N: usize = 8 + 3 + 8;
     let buf: [u8; N] = kani::any();
     let len: usize = kani::any();
     kani::assume(len <= N);
     let mut r = Rd::new(&buf[..len]);
-    if kani::any() {
-        if let Some((cwd, n)) = fd_table_header(&mut r) {
-            assert!(n <= MAX_FDS && cwd.starts_with('/') && !cwd.contains('\0'));
-        }
-    } else if let Some(rec) = fd_record(&mut r) {
+    if let Some((cwd, n)) = fd_table_header(&mut r) {
+        assert!(n <= MAX_FDS && r.i <= len);
+        assert!(cwd.starts_with('/') && !cwd.contains('\0'));
+    }
+}
+
+/// FD record: arbitrary bytes (path up to 3 bytes) never panic; an
+/// accepted record indexes the table in bounds with a 0/1 close-on-exec
+/// word, and file kinds (only they) carry an absolute NUL-free path.
+#[kani::proof]
+#[kani::unwind(6)]
+fn prove_fd_blob_records_total() {
+    const N: usize = 6 * 8 + 3;
+    let buf: [u8; N] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= N);
+    let mut r = Rd::new(&buf[..len]);
+    if let Some(rec) = fd_record(&mut r) {
         assert!(rec.fd < MAX_FDS && r.i <= len);
         let file = rec.kind == FD_FILE || rec.kind == FD_FILE_OFD || rec.kind == FD_ORPHAN;
         assert_eq!(rec.path.is_some(), file);
