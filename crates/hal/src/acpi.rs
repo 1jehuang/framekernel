@@ -363,6 +363,36 @@ mod tests {
 mod proofs {
     use super::*;
 
+    /// Production root walkers use only these two widths. Include bad signatures,
+    /// partial final entries, and indices all the way through usize::MAX.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn root_table_entries_match_complete_words() {
+        let bytes: [u8; 60] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let table = &bytes[..len];
+        let (width, sig) = if kani::any() {
+            (4, b"RSDT")
+        } else {
+            (8, b"XSDT")
+        };
+        let count = len.saturating_sub(36) / width;
+        assert_eq!(
+            root::root_entries(table, sig, width),
+            (len >= 36 && &bytes[..4] == sig).then_some(count)
+        );
+        let index: usize = kani::any();
+        let entry = root::root_entry(table, width, index);
+        assert_eq!(entry.is_some(), index < count);
+        if index < count {
+            let start = 36 + width * index;
+            let mut word = [0u8; 8];
+            word[..width].copy_from_slice(&bytes[start..start + width]);
+            assert_eq!(entry, Some(u64::from_le_bytes(word)));
+        }
+    }
+
     /// @proves_module:acpi
     /// Proof: the production MADT parser is panic-free on arbitrary firmware
     /// bytes (bounded to a 44-byte header plus 24 entry bytes), never reads
