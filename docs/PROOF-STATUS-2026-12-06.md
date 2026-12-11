@@ -4,7 +4,7 @@
 
 | Area | What can be claimed | What blocks closure |
 |---|---|---|
-| P0 memory and privilege | Implementation-level proofs for page/usercopy decisions, PCID reuse and shootdown logic. `4c80ad0` adds the production root-filter decision (broadcast/kernel roots never narrowed). | Mapping lifetimes during access, root publication through the pinned CR3 load, actual privilege transitions, DMA revocation and complete teardown. |
+| P0 memory and privilege | Implementation-level proofs for page/usercopy decisions, PCID reuse and shootdown logic. `4c80ad0` adds the production root-filter decision (broadcast/kernel roots never narrowed). 2026-12-11: the shootdown pin gate (`tlb_pin`) and the allocator's DMA pin table with its bucket filter (`dma_pins::*_b`) are now the verified code (see [P0 log](P0-VERIFICATION.md#pin-gate-and-dma-pin-table-refinement-2026-12-11-branch-codevp0-closure)). | Mapping lifetimes during access, root publication through the pinned CR3 load, actual privilege transitions, DMA revocation and complete teardown. |
 | P1 authority and quotas | Specific pathwalk, namespace view and charge decisions proved. `7ec7987` covers numeric cpu.weight admission. | Every-path composition, object and secret isolation; a validated weight does not imply scheduler fairness. |
 | P2 concurrency and snapshots | Protocol proofs, bounded concurrency checks and snapshot reader proofs have different scopes. | Complete freeze/restore composition, concurrent shared writeback and mapper coverage. |
 | P3 availability and cost | H1–H9 carry named cost proofs; individual syscall cost tests are not universal latency proofs. | H10 exact IPI count, snapshot O(1), idle BSP work, dispatcher-wide no-panic and scheduler progress. |
