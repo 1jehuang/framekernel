@@ -637,3 +637,28 @@ fn boot_map_normalization_exact() {
         });
     assert_eq!(in_out, in_in, "normalization invented or dropped RAM");
 }
+
+/// Check firmware-controlled map geometry and the subsequent descriptor read
+/// together. Capacity and stride vary independently; the index is unbounded.
+#[kani::proof]
+fn uefi_map_descriptor_reads_in_bounds() {
+    use crate::boot::{efi_desc_offset, efi_map_count};
+    let buf: [u8; 96] = kani::any();
+    let size = usize::from(kani::any::<u8>());
+    let stride = usize::from(kani::any::<u8>());
+    let version: u32 = kani::any();
+    let i: usize = kani::any();
+    let count = efi_map_count(size, buf.len(), stride, 40, version);
+    let valid = version == 1 && size > 0 && size <= buf.len() && stride >= 40 && size % stride == 0;
+    assert_eq!(count.is_some(), valid);
+    if let Some(n) = count {
+        assert_eq!(n * stride, size);
+        let off = efi_desc_offset(size, buf.len(), stride, 40, i);
+        assert_eq!(off.is_some(), i < n);
+        if let Some(start) = off {
+            assert_eq!(start, i * stride);
+            assert!(start + 40 <= size);
+            assert_eq!(buf[start..start + 40].len(), 40);
+        }
+    }
+}
