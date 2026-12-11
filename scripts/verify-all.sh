@@ -30,6 +30,7 @@ GATES=(
   "verify-unsafe|kani|scripts/verify-unsafe.sh|asm-unsafe"
   "kani-nopanic-mutants|kani|scripts/kani-nopanic-mutants.sh|nopanic"
   "kani-iommu-mutants|kani|scripts/kani-iommu-mutants.sh|iommu-dma"
+  "kani-image-decode-mutants|kani|scripts/kani-image-decode-mutants.sh|nopanic"
   "kani-paging-cost-mutants|kani|scripts/kani-paging-cost-mutants.sh|perf-proofs"
   "kani-sigmail-mutants|kani|scripts/kani-sigmail-mutants.sh|tenancy"
   "kani-safety-harnesses|kani|scripts/kani-safety-harnesses.sh|proof-replay"
