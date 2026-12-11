@@ -14,7 +14,8 @@ HS=(prove_image_rd_reader_never_overreads prove_zombies_from_blob_rejects_malfor
     prove_regs_from_blob_user_only prove_epoll_watch_rows_fit_item
     prove_fd_records_index_in_bounds prove_state_check_total prove_thread_blob_tid_total
     prove_thread_rec_check_total prove_obj_header_total
-    prove_fd_blob_header_total prove_fd_blob_records_total)
+    prove_fd_blob_header_total prove_fd_blob_records_total
+    prove_fd_refs_resolve_in_image prove_reserve_tids_rejects_duplicates)
 args=(); for h in "${HS[@]}"; do args+=(--harness "$h"); done
 cp "$IO" io.orig; cp "$IP" ip.orig
 L="$MUTANT_SCRATCH/logs"; mkdir -p "$L"
@@ -34,6 +35,16 @@ assert s.count(a)==1, a; s=s.replace(a,b,1); open(p,'w').write(s)
 PY
   if run "$L/$1.log" --harness "$2"; then echo "$1 SURVIVED"; rc=1; else echo "$1 KILLED"; fi
 }
+mut fdref_any_kind prove_fd_refs_resolve_in_image "$IO" '(*kinds.get(i)? == want).then_some(i)' 'kinds.get(i).map(|_| i)'
+mut fdref_orphan_file_kind prove_fd_refs_resolve_in_image "$IO" 'Some(at(y >> 1, OBJ_FILE)?)' 'Some(at(y >> 1, OBJ_ORPHAN)?)'
+mut fdref_pair_side prove_fd_refs_resolve_in_image "$IO" 'FD_PAIR if y < 2 =>' 'FD_PAIR if y < 3 =>'
+mut fdref_unknown_kind prove_fd_refs_resolve_in_image "$IO" '        _ => return None,
+    })
+}' '        _ => [None, None],
+    })
+}'
+mut tids_dup_ignored prove_reserve_tids_rejects_duplicates "$IO" '        } else if !claim(tid as i64) {' '        } else if !claim(tid as i64) && false {'
+mut tids_leader_twice prove_reserve_tids_rejects_duplicates "$IO" '            if core::mem::replace(&mut leader_seen, true) {' '            if false {'
 mut rd_unchecked_word prove_image_rd_reader_never_overreads "$IO" 'let s = self.b.get(self.i..self.i.checked_add(8)?)?;' 'let s = &self.b[self.i..self.i + 8];'
 mut rd_bytes_ignores_max prove_image_rd_reader_never_overreads "$IO" '        if n > max {
             return None;

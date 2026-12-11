@@ -371,7 +371,20 @@ fn threads_blob(p: &ProcessContext, frozen: u64) -> Result<Vec<u8>, i64> {
 /// Process and zombie IDs are already reserved. A group may claim its own
 /// reserved leader exactly once, whether active or in a saved queue.
 fn reserve_thread_ids(ids: &mut BTreeMap<i64, ()>, leader: i64, b: &[u8], v2: bool) -> Option<()> {
-    let n = thread_rec_len(v2);
+    reserve_tids(
+        |t| ids.insert(t, ()).is_none(),
+        leader,
+        b,
+        thread_rec_len(v2),
+    )
+}
+
+/// The id-claiming walk of `reserve_thread_ids` over `n`-byte records, with
+/// the identity set behind `claim` (true = newly claimed). Kani
+/// `prove_reserve_tids_rejects_duplicates` (Vec-backed `claim`): `Some`
+/// iff every tid is valid, the leader appears at most once and no other
+/// tid repeats or was already claimed.
+fn reserve_tids(mut claim: impl FnMut(i64) -> bool, leader: i64, b: &[u8], n: usize) -> Option<()> {
     let k = ip::threads_count(b.len(), n)?;
     let mut leader_seen = false;
     for i in 0..=k {
@@ -380,7 +393,7 @@ fn reserve_thread_ids(ids: &mut BTreeMap<i64, ()>, leader: i64, b: &[u8], v2: bo
             if core::mem::replace(&mut leader_seen, true) {
                 return None;
             }
-        } else if ids.insert(tid as i64, ()).is_some() {
+        } else if !claim(tid as i64) {
             return None;
         }
     }
@@ -929,6 +942,44 @@ enum Obj {
     Orphan(FileRef, u16),
 }
 
+impl Obj {
+    /// The `OBJ_*` kind word this object was decoded from (both orphan
+    /// encodings decode to `OBJ_ORPHAN`).
+    fn kind(&self) -> u64 {
+        match self {
+            Obj::Pair(_) => ip::OBJ_PAIR,
+            Obj::Epoll(_) => ip::OBJ_EPOLL,
+            Obj::Pipe(..) => OBJ_PIPE,
+            Obj::Event(_) => OBJ_EVENT,
+            Obj::File(_) => OBJ_FILE,
+            Obj::Orphan(..) => OBJ_ORPHAN,
+        }
+    }
+}
+
+/// The object-table slots an fd record `(kind, x, y)` references, resolved
+/// against `kinds` (the kind of each object of THIS image, in order).
+/// Total (Kani `prove_fd_refs_resolve_in_image`): `Some([p, s])` means
+/// every returned slot is `< kinds.len()` and holds exactly the kind the fd
+/// kind requires; any unknown fd kind, out-of-table or wrong-kind
+/// reference, or bad endpoint/flag word is `None` (import `EINVAL`).
+fn fd_refs(kind: u64, x: u64, y: u64, kinds: &[u64]) -> Option<[Option<usize>; 2]> {
+    let at = |i: u64, want: u64| -> Option<usize> {
+        let i = usize::try_from(i).ok()?;
+        (*kinds.get(i)? == want).then_some(i)
+    };
+    Some(match kind {
+        FD_CONSOLE | FD_RESET | FD_FILE => [None, None],
+        FD_FILE_OFD if y <= 1 => [Some(at(x, OBJ_FILE)?), None],
+        FD_ORPHAN => [Some(at(x, OBJ_ORPHAN)?), Some(at(y >> 1, OBJ_FILE)?)],
+        FD_PIPE_R | FD_PIPE_W => [Some(at(x, OBJ_PIPE)?), None],
+        FD_EPOLL if y == 0 => [Some(at(x, ip::OBJ_EPOLL)?), None],
+        FD_EVENT => [Some(at(x, OBJ_EVENT)?), None],
+        FD_PAIR if y < 2 => [Some(at(x, ip::OBJ_PAIR)?), None],
+        _ => return None,
+    })
+}
+
 /// `bodies`: the image's page bodies; `budget`: most bytes all orphans
 /// together may hold (the importer's free quota, checked before allocating;
 /// `over_quota` is set when that is what refused the blob).
@@ -1192,6 +1243,7 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
     let (cwd, n) = fd_table_header(&mut r)?;
     let mut fds: Vec<Option<FdEntry>> = alloc::vec![None; MAX_FDS];
     let mut cloexec = [false; MAX_FDS];
+    let kinds: Vec<u64> = objs.iter().map(Obj::kind).collect();
     for _ in 0..n {
         let FdRec {
             fd,
@@ -1204,7 +1256,8 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
         if fds.get(fd)?.is_some() {
             return None;
         }
-        let obj = || objs.get(usize::try_from(x).ok()?);
+        let [primary, second] = fd_refs(kind, x, y, &kinds)?;
+        let obj = || objs.get(primary?);
         fds[fd] = Some(match kind {
             FD_CONSOLE => FdEntry::ConsoleOut,
             FD_FILE | FD_FILE_OFD => {
@@ -1234,11 +1287,8 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
             }
             FD_ORPHAN => {
                 let path = path?;
-                if y >> 1 > usize::MAX as u64 {
-                    return None;
-                }
                 let (Obj::Orphan(data, mode), Some(Obj::File(offset))) =
-                    (obj()?, objs.get((y >> 1) as usize))
+                    (obj()?, objs.get(second?))
                 else {
                     return None;
                 };

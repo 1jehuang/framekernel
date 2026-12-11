@@ -253,3 +253,94 @@ fn prove_fd_blob_records_total() {
 // out of memory on BTreeMap/Arc). Every untrusted word they consume first
 // passes one of the total validators proved above; the remaining logic is
 // covered by host tests (`threads_roundtrip_and_reject_forgeries` etc.).
+
+/// Object/fd reference resolution (`fd_refs`, routed from `apply_fds`):
+/// for ANY fd record words and ANY object-kind table of this image, an
+/// accepted record references only in-table slots of exactly the kind its
+/// fd kind requires (so restored fds can only alias objects decoded from
+/// the same image, never a dangling or foreign one), and every well-formed
+/// reference is accepted.
+#[kani::proof]
+#[kani::unwind(4)]
+fn prove_fd_refs_resolve_in_image() {
+    let tbl: [u64; 3] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= tbl.len());
+    let kinds = &tbl[..len];
+    let (kind, x, y): (u64, u64, u64) = kani::any();
+    let ok = |i: u64, want: u64| i < len as u64 && kinds[i as usize] == want;
+    let want: Option<[Option<(u64, u64)>; 2]> = match kind {
+        FD_CONSOLE | FD_RESET | FD_FILE => Some([None, None]),
+        FD_FILE_OFD if y <= 1 => Some([Some((x, OBJ_FILE)), None]),
+        FD_ORPHAN => Some([Some((x, OBJ_ORPHAN)), Some((y >> 1, OBJ_FILE))]),
+        FD_PIPE_R | FD_PIPE_W => Some([Some((x, OBJ_PIPE)), None]),
+        FD_EPOLL if y == 0 => Some([Some((x, ip::OBJ_EPOLL)), None]),
+        FD_EVENT => Some([Some((x, OBJ_EVENT)), None]),
+        FD_PAIR if y < 2 => Some([Some((x, ip::OBJ_PAIR)), None]),
+        _ => None,
+    };
+    let got = fd_refs(kind, x, y, kinds);
+    match want {
+        None => assert!(got.is_none()),
+        Some(spec) => {
+            let accept = spec.iter().flatten().all(|&(i, k)| ok(i, k));
+            assert_eq!(got.is_some(), accept);
+            if let Some(slots) = got {
+                for (s, w) in slots.iter().zip(spec.iter()) {
+                    match (s, w) {
+                        (None, None) => {}
+                        (Some(i), Some((j, k))) => {
+                            assert!(*i as u64 == *j && *i < len && kinds[*i] == *k)
+                        }
+                        _ => panic!("slot shape"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Duplicate tids (`reserve_tids`, routed from `reserve_thread_ids` with a
+/// Vec-backed identity set instead of the BTreeMap CBMC cannot hold): an
+/// active tid plus two 8-byte records is accepted iff every tid is valid,
+/// the leader appears at most once and the non-leader tids are pairwise
+/// distinct and not already reserved; rejection is `None` (import EINVAL).
+#[kani::proof]
+#[kani::unwind(5)]
+fn prove_reserve_tids_rejects_duplicates() {
+    let t: [u64; 3] = kani::any();
+    let mut buf = [0u8; 24];
+    for (i, v) in t.iter().enumerate() {
+        buf[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let leader: i64 = kani::any();
+    let pre: i64 = kani::any();
+    let mut set: Vec<i64> = Vec::with_capacity(4);
+    set.push(pre);
+    let got = reserve_tids(
+        |id| {
+            if set.contains(&id) {
+                false
+            } else {
+                set.push(id);
+                true
+            }
+        },
+        leader,
+        &buf,
+        8,
+    );
+    let valid = t.iter().all(|&v| (1..=i32::MAX as u64).contains(&v));
+    let leaders = t.iter().filter(|&&v| v as i64 == leader).count();
+    let others: Vec<i64> = t
+        .iter()
+        .map(|&v| v as i64)
+        .filter(|&v| v != leader)
+        .collect();
+    let distinct = others
+        .iter()
+        .enumerate()
+        .all(|(i, a)| others[..i].iter().all(|b| b != a))
+        && !others.contains(&pre);
+    assert_eq!(got.is_some(), valid && leaders <= 1 && distinct);
+}
