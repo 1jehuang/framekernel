@@ -7,8 +7,9 @@ For each one the kernel either has no `SYS_*` constant with that number (the
 dispatcher falls through to ENOSYS), or the constant is classified here and
 its handler has the required shape:
 
-* self:     the pid is compared with the caller's own pid/vpid (0 = self)
-            and anything else is ESRCH.
+* self:     the answer is computed by a function taking an
+            `ownership::OwnTarget` token, minted only by the Verus-proved
+            `reach::own_target` (pid 0, own pid or own vpid); else ESRCH.
 * constant: the pid argument is never read, so the result is the same for
             every pid (cannot probe another tenant).
 * kill:     single targets go through `tasks::kill_other` and `resolve_vpid`;
@@ -16,8 +17,10 @@ its handler has the required shape:
             `signal_real_pid`, which checks `may_reach` before it
             touches a parked or running task, and `may_reach_zombie` before
             it reports a zombie (`ownership.rs`, Kani-proved).
-* wait:     `prepare_wait` matches only zombies/live tasks whose parent is
-            the caller (`z.0 == me`, `parent == me`).
+* wait:     `prepare_wait` reaps/reports only through an `ownership::Child`
+            token, minted only by `reach::child` (parent == caller).
+* group:    `signal_group` delivers only to `Reached` tokens minted by
+            `reach::reach_group_member` (same namespace and PGID).
 
 `--mutants` re-runs the check on in-memory mutations (each must FAIL).
 """
@@ -101,10 +104,15 @@ def check(abi, tasks, own):
             m = re.search(r"self\.(sys_\w+)\(", a)
             if m:
                 h = fn_body(abi, m.group(1), errs)
-            if c == "SYS_SETPGID" and not re.search(r"pid != 0 && pid != self\.vpid \{\s*-crate::proc::ESRCH", h):
-                errs.append("setpgid: reject every non-self pid before changing caller group")
-            if not re.search(r"[!=]= self\.v?pid", h) or not re.search(r"-crate::proc::ESRCH|-3; // ESRCH|-ESRCH", h):
-                errs.append(f"{c}: self-only handler must compare self.pid and return ESRCH otherwise")
+            if c == "SYS_SETPGID" and not re.search(r"None => -crate::proc::ESRCH,\s*Some\(t\) if pgid == 0 \|\| pgid == self\.vpid => \{\s*tasks::set_own_group\(self, t,", h):
+                errs.append("setpgid: change the caller group only with the OwnTarget token")
+            if not re.search(r"crate::ownership::own_target\((?!0,)[^)]*, self\.v?pid, self\.vpid\)", h) \
+                    or not re.search(r"-crate::proc::ESRCH|-3; // ESRCH|-ESRCH", h):
+                errs.append(f"{c}: self-only handler must mint ownership::own_target from self ids and return ESRCH otherwise")
+            if c == "SYS_PRLIMIT64" and "self.prlimit_own(t, " not in h:
+                errs.append("prlimit64: limits must be read/written only via prlimit_own(OwnTarget)")
+            if c in ("SYS_GETPGID", "SYS_GETSID") and "Some(t) => self.own_ids(t, " not in h:
+                errs.append(f"{c}: answer must come from own_ids(OwnTarget)")
         elif cls == "constant":
             m = re.search(r"self\.(sys_\w+)\(([^)]*)\)", a)
             if (m and "args.a1" in m.group(2)) or (not m and "args.a1" in a):
@@ -115,11 +123,25 @@ def check(abi, tasks, own):
             m = re.search(r"self\.(sys_\w+)\(", a)
             h = fn_body(abi, m.group(1), errs) if m else ""
             ch = fn_body(abi, "cap_header", errs)
-            if "self.cap_header(" not in h or not re.search(r"pid != 0 && pid as i64 != self\.pid && pid as i64 != self\.vpid \{\s*return Err\(-1", ch):
+            if "let (n, t) = match self.cap_header(" not in h or "self.own_caps(t)" not in h \
+                    or not re.search(r"let Some\(t\) = crate::ownership::own_target\(pid as i64, self\.pid, self\.vpid\) else \{\s*return Err\(-1", ch):
                 errs.append(f"{c}: must reject every non-self header pid with constant EPERM via cap_header")
         elif cls == "kill":
             if "queue_self_signal" not in a and "sys_rt_sigqueueinfo" not in a:
                 errs.append(f"{c}: dispatch must go to queue_self_signal / sys_rt_sigqueueinfo")
+    # OwnTarget-gated effects: the self state behind each self-only handler
+    # is reachable only through a token parameter.
+    for fn, sig in (("prlimit_own", "_t: crate::ownership::OwnTarget"), ("own_ids", "_t: crate::ownership::OwnTarget"),
+                    ("own_caps", "_t: crate::ownership::OwnTarget")):
+        b = fn_body(abi, fn, errs)
+        if sig not in b[: b.find("{")]:
+            errs.append(f"{fn}: must take an OwnTarget token")
+    so = fn_body(tasks, "set_own_group", errs)
+    if "_t: crate::ownership::OwnTarget" not in so[: so.find("{")]:
+        errs.append("set_own_group: must take an OwnTarget token")
+    oc = fn_body(abi, "own_caps", errs)
+    if "&mut self.caps" not in oc:
+        errs.append("own_caps: must return the caller's caps")
     # kill family: other-process targets only through tasks::kill_other.
     if len(re.findall(r"tasks::kill_other\(", abi)) < 2:
         errs.append("kill/rt_sigqueueinfo to another pid must route through tasks::kill_other")
@@ -174,9 +196,12 @@ def check(abi, tasks, own):
     if not re.search(r"let pid = resolve_vpid\(&s, cur.task.ns, pid\);\s*signal_real_pid\(cur, &mut s, pid, sig\)", single):
         errs.append("kill_other: must resolve a namespace-visible PID before delivery")
     group = fn_body(tasks, "signal_group", errs)
-    for guard in ("p.proc.task.ns == ns && p.proc.task.pgid == group", "pid != cur.pid && n == ns && pgid == group", "signal_real_pid(cur, s, pid, sig)"):
-        if guard not in group:
-            errs.append("signal_group: missing same-namespace membership or checked delivery: " + guard)
+    if group.count("crate::ownership::reach_group_member(us, them, ") != 2 \
+            or "signal_reached(cur, s, t, running, sig)" not in group \
+            or re.search(r"signal_real_pid|post_signal|s\.doom\[|kill_parked", group) \
+            or not re.search(r"let us = crate::ownership::Owner \{\s*pid: cur\.pid,\s*ns,\s*parent: cur\.task\.parent,", group) \
+            or "let ns = cur.task.ns;" not in group:
+        errs.append("signal_group: deliver only to Reached tokens from reach_group_member with the caller's identity")
     # Typed admission (replaces the old lookup-then-may_reach regex): every
     # side effect on another process lives in signal_reached, whose target is
     # an ownership::Reached token (private field, minted only by the
@@ -197,34 +222,48 @@ def check(abi, tasks, own):
     rs = (ROOT / "crates/kernel/src/reach.rs").read_text() if REACH is None else REACH
     if not re.search(r"pub struct Reached \{\s*pid: i64,\s*\}", rs) or rs.count("Reached { pid") != 1:
         errs.append("reach.rs: Reached must keep a private field and a single constructor in reach()")
+    if not re.search(r"pub struct OwnTarget \{\s*_own: \(\),\s*\}", rs) or rs.count("OwnTarget { _own") != 1:
+        errs.append("reach.rs: OwnTarget must keep a private field and a single constructor in own_target()")
+    if not re.search(r"pub struct Child \{\s*parent: i64,\s*pid: i64,\s*\}", rs) or rs.count("Child { parent") != 1:
+        errs.append("reach.rs: Child must keep private fields and a single constructor in child()")
     zb = ko.find("s.zombies")
     if zb >= 0 and "may_reach_zombie(" not in ko[zb: zb + 200]:
         errs.append("kill_other: zombie lookup must be filtered by may_reach_zombie")
     pw = fn_body(tasks, "prepare_wait", errs)
-    predicates = (".position(|z| z.0 == me && (matches(z.1) || z.3 == vwant))",
-                  ".any(|p| p.proc.task.parent == me && matches(p.proc.pid))",
-                  ".any(|e| e.1 == me && matches(e.0))")
-    if not all(p in pw for p in predicates):
-        errs.append("prepare_wait: must match only the caller's own children")
+    predicates = (".find_map(|z| crate::ownership::child(me, z.0, z.1))",
+                  ".find_map(|p| crate::ownership::child(me, p.proc.task.parent, p.proc.pid))",
+                  ".find_map(|e| crate::ownership::child(me, e.1, e.0))",
+                  "reap_child(s, proc, c, ", "let me = proc.pid;")
+    if not all(p in pw for p in predicates) or re.search(r"zombies\.remove|zombies\[|last_child_status = Some", pw):
+        errs.append("prepare_wait: must reap/report only the caller's children via a Child token")
+    rc = fn_body(tasks, "reap_child", errs)
+    if "c: crate::ownership::Child" not in rc[: rc.find("{")] or ".position(|z| z.0 == c.parent() && z.1 == c.pid())" not in rc:
+        errs.append("reap_child: must locate the zombie solely by its Child token")
+    if tasks.count("zombies.remove(") != rc.count("zombies.remove("):
+        errs.append("zombies may be removed only in reap_child (behind a Child token)")
     return errs
 
 
 MUTANTS = [
-    (TASKS, "parent == me && matches(p.proc.pid)", "parent == me || matches(p.proc.pid)", "parked wait weakens ownership"),
-    (TASKS, "e.1 == me && matches(e.0)", "e.1 == me || matches(e.0)", "running wait weakens ownership"),
-    (TASKS, "z.0 == me && (matches(z.1) || z.3 == vwant)", "(z.0 == me && matches(z.1)) || z.3 == vwant", "virtual zombie pid skips parent check"),
-    (TASKS, "p.proc.task.ns == ns && p.proc.task.pgid == group", "p.proc.task.pgid == group", "PGID hits parked peer namespace"),
-    (TASKS, "pid != cur.pid && n == ns && pgid == group", "pid != cur.pid && pgid == group", "PGID hits running peer namespace"),
-    (ABI, "pid != 0 && pid != self.vpid {", "false {", "setpgid changes group on foreign pid request"),
+    (TASKS, "child(me, p.proc.task.parent, p.proc.pid)", "child(me, me, p.proc.pid)", "parked wait mints Child for any task"),
+    (TASKS, "child(me, e.1, e.0)", "child(me, me, e.0)", "running wait mints Child for any task"),
+    (TASKS, "child(me, z.0, z.1)", "child(z.0, z.0, z.1)", "wait mints Child for a foreign zombie"),
+    (TASKS, "reach_group_member(us, them, p.proc.task.pgid, group)", "reach(us, them)", "PGID hits parked peer namespace"),
+    (TASKS, "reach_group_member(us, them, pgid, group)", "reach(us, them)", "PGID hits running peer namespace"),
+    (TASKS, "            ok |= signal_reached(cur, s, t, running, sig) == 0;", "            ok |= signal_real_pid(cur, s, t.pid(), sig) == Some(0);", "group delivery leaves the typed token path"),
+    (TASKS, "            reap_child(s, proc, c, nr == SYS_WAITID && args.a4 & WNOWAIT != 0);", "            let _ = c;\n            s.zombies.remove(0);", "wait reaps outside reap_child"),
+    (TASKS, ".position(|z| z.0 == c.parent() && z.1 == c.pid())", ".position(|z| z.1 == vwant_any)", "reap_child locates a zombie not by its token"),
+    (TASKS, "    _t: crate::ownership::OwnTarget,\n    pgid: i64,", "    pgid: i64,", "set_own_group without OwnTarget"),
+    (ABI, "own_target(pid, self.vpid, self.vpid)", "own_target(0, self.vpid, self.vpid)", "setpgid changes group on foreign pid request"),
+    (ABI, "    fn own_caps(&mut self, _t: crate::ownership::OwnTarget)", "    fn own_caps(&mut self)", "caps reachable without OwnTarget"),
     (TASKS, "z.1 == pid && crate::ownership::may_reach_zombie(us, pid, z.0, task_ns(s, z.0))", "z.1 == pid", "kill probes any zombie"),
     (TASKS, "    let Some(t) = crate::ownership::reach(us, them) else {\n        return Some(-crate::proc::ESRCH);\n    };\n    Some(signal_reached(cur, s, t, None, sig))", "    s.parked.get_mut(&pid).expect(\"x\").proc.post_signal(sig, None);\n    Some(0)", "kill delivers to a parked task without a Reached token"),
     (TASKS, "    let pid = t.pid();\n    if let Some(c) = running {", "    let pid = cur.task.parent;\n    if let Some(c) = running {", "signal_reached targets a pid not from the token"),
     (TASKS, "    t: crate::ownership::Reached,\n    running", "    t: crate::ownership::Reached,\n    victim: i64,\n    running", "signal_reached gains a raw pid parameter"),
     (TASKS, "            return Some(signal_reached(cur, s, t, Some(c), sig));", "            s.doom[c] = Some(pid);\n            return Some(signal_reached(cur, s, t, Some(c), sig));", "running kill dooms outside signal_reached"),
-    (TASKS, ".position(|z| z.0 == me &&", ".position(|z| true &&", "wait reaps a foreign zombie"),
-    (ABI, "if args.a1 == 0 || args.a1 == self.vpid as u64 {", "if true {", "getpgid answers for any pid"),
-    (ABI, "if pid != 0 && pid != self.pid as u64 && pid != self.vpid as u64 {", "if false {", "prlimit64 on another pid"),
-    (ABI, "if pid != 0 && pid as i64 != self.pid && pid as i64 != self.vpid {", "if false {", "capget reads another pid's caps"),
+    (ABI, "own_target(arg, self.vpid, self.vpid) {", "own_target(0, self.vpid, self.vpid) {", "getpgid answers for any pid"),
+    (ABI, "own_target(arg, self.pid, self.vpid) else {", "own_target(0, self.pid, self.vpid) else {", "prlimit64 on another pid"),
+    (ABI, "own_target(pid as i64, self.pid, self.vpid)", "own_target(0, self.pid, self.vpid)", "capget reads another pid's caps"),
     (OWN, "if tgid != pid && tgid != vpid {", "if false {", "tgkill to a foreign tgid"),
     (OWN, "if !own_thread(tid.unwrap_or(active_tid)) {", "if false {", "tkill to a foreign tid"),
     (ABI, "(proc.pid, proc.vpid, proc.active_tid),", "(proc.pid, args.a1 as i64, proc.active_tid),", "self-signal ids taken from the request"),

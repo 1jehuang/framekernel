@@ -9,7 +9,10 @@
 //! another tenant's processes.
 
 // Verus-proved reach predicates (crates/kernel/verus/reach.rs).
-pub use crate::reach::{Owner, Reached, may_reach, may_reach_zombie, reach};
+pub use crate::reach::{
+    Child, OwnTarget, Owner, Reached, child, may_reach, may_reach_zombie, own_target, reach,
+    reach_group_member,
+};
 
 /// Fork/exec fd inheritance over a copied table: on `exec`, every
 /// `O_CLOEXEC` slot is closed and its flag cleared; `keep` runs once for

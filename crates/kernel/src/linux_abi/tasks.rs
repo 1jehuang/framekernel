@@ -2199,35 +2199,33 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
         let matches = |pid: i64| want == -1 || want == pid;
         // A child's vpid is unique among its siblings (frozen pids, or its
         // global pid), so a dead frozen child is found by its vpid.
-        if let Some(i) = s
+        // Ownership is typed: only an `ownership::Child` token (minted iff
+        // the zombie's parent is the caller) can be reaped or reported.
+        if let Some(c) = s
             .zombies
             .iter()
-            .position(|z| z.0 == me && (matches(z.1) || z.3 == vwant))
+            .filter(|z| matches(z.1) || z.3 == vwant)
+            .find_map(|z| crate::ownership::child(me, z.0, z.1))
         {
             // `waitid(WNOWAIT)` reports a zombie but leaves it waitable.
             const WNOWAIT: u64 = 0x0100_0000;
-            if nr == SYS_WAITID && args.a4 & WNOWAIT != 0 {
-                let z = s.zombies[i];
-                proc.last_child_status = Some((z.3, z.2));
-                return None;
-            }
-            let z = s.zombies.remove(i);
-            // Reaped: the task's pids charge is released exactly once.
-            s.pids.reap();
-            s.mailbox.retain(|e| e.0 != z.1);
-            proc.last_child_status = Some((z.3, z.2));
+            reap_child(s, proc, c, nr == SYS_WAITID && args.a4 & WNOWAIT != 0);
             return None;
         }
         // A child current on another CPU is alive too (not parked).
         let live = s
             .parked
             .values()
-            .any(|p| p.proc.task.parent == me && matches(p.proc.pid))
-            || s.running
-                .iter()
-                .flatten()
-                .any(|e| e.1 == me && matches(e.0));
-        if !live {
+            .filter(|p| matches(p.proc.pid))
+            .find_map(|p| crate::ownership::child(me, p.proc.task.parent, p.proc.pid))
+            .or_else(|| {
+                s.running
+                    .iter()
+                    .flatten()
+                    .filter(|e| matches(e.0))
+                    .find_map(|e| crate::ownership::child(me, e.1, e.0))
+            });
+        if live.is_none() {
             return None;
         }
         Some(if nohang {
@@ -2245,6 +2243,29 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
         return Some(block_and_retry(nr, &[WaitOn::ChildOf(me)], None));
     }
     Some(r)
+}
+
+/// Report (and unless `keep`, reap) the caller's zombie child `c`. The
+/// zombie is located by the token's `(parent, pid)`, so only a child of the
+/// caller is ever removed or reported.
+fn reap_child(s: &mut Sched, proc: &mut ProcessContext, c: crate::ownership::Child, keep: bool) {
+    let Some(i) = s
+        .zombies
+        .iter()
+        .position(|z| z.0 == c.parent() && z.1 == c.pid())
+    else {
+        return;
+    };
+    let z = if keep {
+        s.zombies[i]
+    } else {
+        let z = s.zombies.remove(i);
+        // Reaped: the task's pids charge is released exactly once.
+        s.pids.reap();
+        s.mailbox.retain(|e| e.0 != z.1);
+        z
+    };
+    proc.last_child_status = Some((z.3, z.2));
 }
 
 /// Linux `do_notify_parent`: a parent whose SIGCHLD disposition is SIG_IGN
@@ -2404,7 +2425,11 @@ fn publish_group(s: &mut Sched, pid: i64, pgid: i64) {
     }
 }
 
-pub(super) fn set_own_group(proc: &mut ProcessContext, pgid: i64) {
+pub(super) fn set_own_group(
+    proc: &mut ProcessContext,
+    _t: crate::ownership::OwnTarget,
+    pgid: i64,
+) {
     let mut s = SCHED.lock();
     proc.task.pgid = pgid;
     publish_group(&mut s, proc.pid, pgid);
@@ -2430,22 +2455,39 @@ pub(super) fn signal_group(group: i64, sig: u64) -> Option<(i64, bool)> {
         {
             return (-ENOMEM, false);
         }
+        // Membership is typed: only `ownership::reach_group_member` (same
+        // namespace and PGID, Verus-proved to imply the reach policy) mints
+        // the `Reached` token each delivery needs.
+        let us = crate::ownership::Owner {
+            pid: cur.pid,
+            ns,
+            parent: cur.task.parent,
+        };
         for p in s.parked.values() {
-            if p.proc.task.ns == ns && p.proc.task.pgid == group {
-                members.push(p.proc.pid);
+            let them = crate::ownership::Owner {
+                pid: p.proc.pid,
+                ns: p.proc.task.ns,
+                parent: p.proc.task.parent,
+            };
+            if let Some(t) = crate::ownership::reach_group_member(us, them, p.proc.task.pgid, group) {
+                members.push((t, None));
             }
         }
-        for (entry, pgid) in s.running.iter().zip(s.running_pgid) {
-            if let Some((pid, _, _, (n, _))) = *entry {
-                if pid != cur.pid && n == ns && pgid == group {
-                    members.push(pid);
+        for (c, (entry, pgid)) in s.running.iter().zip(s.running_pgid).enumerate() {
+            if let Some((pid, parent, _, (n, _))) = *entry {
+                if pid == cur.pid || s.parked.contains_key(&pid) {
+                    continue;
+                }
+                let them = crate::ownership::Owner { pid, ns: n, parent };
+                if let Some(t) = crate::ownership::reach_group_member(us, them, pgid, group) {
+                    members.push((t, Some(c)));
                 }
             }
         }
         let myself = cur.task.pgid == group;
         let mut ok = myself;
-        for pid in members {
-            ok |= signal_real_pid(cur, s, pid, sig) == Some(0);
+        for (t, running) in members {
+            ok |= signal_reached(cur, s, t, running, sig) == 0;
         }
         (if ok { 0 } else { -crate::proc::ESRCH }, myself)
     })

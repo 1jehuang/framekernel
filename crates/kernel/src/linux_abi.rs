@@ -2535,23 +2535,25 @@ impl ProcessContext {
             SYS_GETPPID => tasks::parent_pid_seen(self),
             SYS_GETPGRP => self.task.pgid,
             SYS_SETSID => {
-                tasks::set_own_group(self, self.vpid);
+                let own = crate::ownership::own_target(0, self.vpid, self.vpid);
+                if let Some(t) = own {
+                    tasks::set_own_group(self, t, self.vpid);
+                }
                 self.vpid
             }
             SYS_SETPGID => {
                 let pid = args.a1 as i32 as i64;
                 let pgid = args.a2 as i32 as i64;
-                if pgid < 0 {
-                    -EINVAL
-                } else if pid != 0 && pid != self.vpid {
-                    -crate::proc::ESRCH
-                } else if pgid == 0 || pgid == self.vpid {
-                    tasks::set_own_group(self, self.vpid);
-                    0
-                } else if pgid == self.task.pgid {
-                    0
-                } else {
-                    -1
+                let own = crate::ownership::own_target(pid, self.vpid, self.vpid);
+                match own {
+                    _ if pgid < 0 => -EINVAL,
+                    None => -crate::proc::ESRCH,
+                    Some(t) if pgid == 0 || pgid == self.vpid => {
+                        tasks::set_own_group(self, t, self.vpid);
+                        0
+                    }
+                    Some(_) if pgid == self.task.pgid => 0,
+                    Some(_) => -1,
                 }
             }
             SYS_UTIMENSAT => 0,
@@ -2595,14 +2597,10 @@ impl ProcessContext {
             SYS_MADVISE => self.sys_madvise(args.a1, args.a2, args.a3),
             SYS_MSYNC => self.sys_msync(args.a1, args.a2, args.a3),
             SYS_GETPGID | SYS_GETSID => {
-                if args.a1 == 0 || args.a1 == self.vpid as u64 {
-                    if args.nr == SYS_GETPGID {
-                        self.task.pgid
-                    } else {
-                        self.vpid
-                    }
-                } else {
-                    -crate::proc::ESRCH
+                let arg = i64::try_from(args.a1).unwrap_or(-1);
+                match crate::ownership::own_target(arg, self.vpid, self.vpid) {
+                    Some(t) => self.own_ids(t, args.nr == SYS_GETPGID),
+                    None => -crate::proc::ESRCH,
                 }
             }
             SYS_TIME => self.sys_time(args.a1),
@@ -4988,9 +4986,21 @@ impl ProcessContext {
     /// sandbox runs as root in its user namespace, so raising `rlim_max` is
     /// allowed; `cur > max` is `EINVAL`, other pids are `ESRCH`.
     fn sys_prlimit64(&mut self, pid: u64, resource: u64, new_ptr: u64, old_ptr: u64) -> i64 {
-        if pid != 0 && pid != self.pid as u64 && pid != self.vpid as u64 {
+        let arg = i64::try_from(pid).unwrap_or(-1);
+        let Some(t) = crate::ownership::own_target(arg, self.pid, self.vpid) else {
             return -3; // ESRCH
-        }
+        };
+        self.prlimit_own(t, resource, new_ptr, old_ptr)
+    }
+
+    /// `prlimit64` on the caller itself; the token proves the pid was ours.
+    fn prlimit_own(
+        &mut self,
+        _t: crate::ownership::OwnTarget,
+        resource: u64,
+        new_ptr: u64,
+        old_ptr: u64,
+    ) -> i64 {
         let r = resource as usize;
         if r >= RLIM_NLIMITS {
             return -EINVAL;
@@ -5654,14 +5664,14 @@ impl ProcessContext {
     /// `capget(hdr, data)`: unknown version writes the preferred one back
     /// and fails EINVAL; a NULL `data` is a version probe.
     fn sys_capget(&mut self, hdr: u64, data: u64) -> i64 {
-        let n = match self.cap_header(hdr) {
-            Ok(n) => n,
+        let (n, t) = match self.cap_header(hdr) {
+            Ok(v) => v,
             Err(e) => return e,
         };
         if data == 0 {
             return 0;
         }
-        let b = crate::caps::encode(&self.caps, n);
+        let b = crate::caps::encode(self.own_caps(t), n);
         self.copy_out(data, &b[..12 * n])
             .map(|()| 0)
             .unwrap_or_else(|e| e)
@@ -5669,8 +5679,8 @@ impl ProcessContext {
 
     /// `capset(hdr, data)`: only the caller itself (pid 0 or own pid).
     fn sys_capset(&mut self, hdr: u64, data: u64) -> i64 {
-        let n = match self.cap_header(hdr) {
-            Ok(n) => n,
+        let (n, t) = match self.cap_header(hdr) {
+            Ok(v) => v,
             Err(e) => return e,
         };
         let mut b = [0u8; 24];
@@ -5678,11 +5688,16 @@ impl ProcessContext {
             return e;
         }
         let (e, p, i) = crate::caps::decode(&b, n);
-        self.caps.capset(e, p, i).map(|()| 0).unwrap_or_else(|e| e)
+        self.own_caps(t).capset(e, p, i).map(|()| 0).unwrap_or_else(|e| e)
+    }
+
+    /// The caller's capability sets; the token proves the header pid was ours.
+    fn own_caps(&mut self, _t: crate::ownership::OwnTarget) -> &mut crate::caps::Caps {
+        &mut self.caps
     }
 
     /// Validate a `__user_cap_header_struct`; returns the data word count.
-    fn cap_header(&mut self, hdr: u64) -> Result<usize, i64> {
+    fn cap_header(&mut self, hdr: u64) -> Result<(usize, crate::ownership::OwnTarget), i64> {
         let mut h = [0u8; 8];
         self.copy_in(hdr, &mut h)?;
         let version = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
@@ -5694,10 +5709,16 @@ impl ProcessContext {
         if pid < 0 {
             return Err(-EINVAL);
         }
-        if pid != 0 && pid as i64 != self.pid && pid as i64 != self.vpid {
+        let Some(t) = crate::ownership::own_target(pid as i64, self.pid, self.vpid) else {
             return Err(-1 /* EPERM */);
-        }
-        Ok(n)
+        };
+        Ok((n, t))
+    }
+
+    /// `getpgid`/`getsid` answer for the caller; the token proves the pid
+    /// argument named it.
+    fn own_ids(&self, _t: crate::ownership::OwnTarget, pgid: bool) -> i64 {
+        if pgid { self.task.pgid } else { self.vpid }
     }
 
     /// `prctl` capability and no_new_privs options; others succeed as no-ops.
