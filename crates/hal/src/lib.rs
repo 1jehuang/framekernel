@@ -47,6 +47,7 @@ pub mod dmaguard_step;
 pub mod dmar;
 pub mod e1000;
 pub mod ena;
+pub mod form_leaf;
 pub(crate) mod frame_bitmap;
 pub(crate) mod frame_bump;
 pub(crate) mod frame_charge;

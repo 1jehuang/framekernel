@@ -19,3 +19,6 @@ nmi-user-test = []
 kpti-fatal-test = []
 # Audit build (K-b1): per-syscall copied-range ledger, reports double fetches.
 uaccess-ledger = []
+# FORM-CODEV G4: link the FormLang frame copy/zero leaf object when present
+# (see build.rs and src/form_leaf.rs).
+form-leaf = []
