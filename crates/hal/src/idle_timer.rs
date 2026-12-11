@@ -2,8 +2,8 @@
 //!
 //! This exact file is compiled by rustc into `hal` and verified by Verus
 //! (`scripts/verify-verus.sh`, crate root `crates/hal/verus/idle_timer.rs`).
-//! `trap::idle_until_deadline` asks [`idle_timer_plan`] before every idle
-//! `hlt` and programs exactly the returned LAPIC timer state; once the CPU
+//! `trap::idle_until_deadline` asks [`idle_halt`] (plan + register values)
+//! before every idle `hlt` and writes exactly the returned LAPIC values; once the CPU
 //! wakes it restores the periodic preempt tick so a running task stays
 //! preemptible.
 //!
@@ -109,15 +109,115 @@ pub fn idle_timer_plan(left_ns: Option<u64>, counts_per_ms: u32) -> IdleTimer {
     }
 }
 
-/// The LAPIC `(register, value)` writes that arm `plan` before the halt
-/// (`None`: [`IdleTimer::Keep`], nothing written and nothing to restore).
-/// `trap::idle_until_deadline` performs exactly these, then two restore
-/// writes iff this is `Some`.
-pub fn idle_lapic_arm(plan: IdleTimer, vector: u32) -> Option<[(usize, u32); 2]> {
+/// LAPIC LVT timer register (MMIO offset).
+pub const LVT_TIMER: usize = 0x320;
+/// LAPIC initial-count register (MMIO offset).
+pub const TIMER_INIT: usize = 0x380;
+/// LVT mask bit: timer delivers no interrupt.
+pub const LVT_MASKED: u32 = 1 << 16;
+/// LVT periodic-mode bit.
+pub const LVT_PERIODIC: u32 = 1 << 17;
+
+/// The two LAPIC values one idle halt arms (`lvt` -> [`LVT_TIMER`], then
+/// `count` -> [`TIMER_INIT`]) and the two it writes back on wake.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LapicArm {
+    pub lvt: u32,
+    pub count: u32,
+    pub restore_lvt: u32,
+    pub restore_count: u32,
+}
+
+/// Everything `trap::idle_until_deadline` does to the LAPIC timer for one
+/// idle halt: `plan` (for statistics only) and the register values. The
+/// production arm writes only `arm`'s fields (lint:
+/// `scripts/verify-idle-arm.py`), so this spec is the production timer.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IdleHalt {
+    pub plan: IdleTimer,
+    pub arm: Option<LapicArm>,
+}
+
+/// Register values that arm `plan` with timer `vector` and restore the
+/// periodic preempt tick of `period` counts (`None`: [`IdleTimer::Keep`],
+/// nothing written).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires vector < 0x100,
+    ensures
+        (r is None) <==> (plan == IdleTimer::Keep),
+        plan == IdleTimer::Off ==> r == Some(LapicArm {
+            lvt: 0x1_0000, count: 0, restore_lvt: (0x2_0000 + vector) as u32, restore_count: period }),
+        (match plan {
+            IdleTimer::OneShot(c) => r == Some(LapicArm {
+                lvt: vector, count: c, restore_lvt: (0x2_0000 + vector) as u32, restore_count: period }),
+            _ => true,
+        }),
+))]
+pub fn lapic_arm(plan: IdleTimer, vector: u32, period: u32) -> Option<LapicArm> {
+    let restore_lvt = 0x2_0000 | vector; // LVT_PERIODIC | vector
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((0x2_0000u32 | vector) == 0x2_0000 + vector) by (bit_vector)
+            requires vector < 0x100u32;
+    }
     match plan {
         IdleTimer::Keep => None,
-        IdleTimer::Off => Some([(0x320, 1 << 16), (0x380, 0)]),
-        IdleTimer::OneShot(c) => Some([(0x320, vector), (0x380, c)]),
+        IdleTimer::Off => Some(LapicArm {
+            lvt: 0x1_0000, // LVT_MASKED
+            count: 0,
+            restore_lvt,
+            restore_count: period,
+        }),
+        IdleTimer::OneShot(c) => {
+            let lvt = vector;
+            let count = c;
+            Some(LapicArm {
+                lvt,
+                count,
+                restore_lvt,
+                restore_count: period,
+            })
+        }
+    }
+}
+
+/// The production BSP idle decision: [`idle_timer_plan`] for `left_ns` at
+/// `counts_per_ms`, armed by [`lapic_arm`]. For every input (symbolic
+/// calibration): uncalibrated writes nothing; no deadline masks the timer
+/// (count 0, never periodic); a deadline arms a non-periodic, unmasked
+/// one-shot of `c >= 1` counts firing by the deadline; every armed halt
+/// restores exactly the periodic `vector` tick of `period` counts.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires vector < 0x100,
+    ensures
+        counts_per_ms == 0 <==> r.arm is None,
+        counts_per_ms != 0 ==> (match r.arm {
+            Some(a) => a.restore_lvt == 0x2_0000 + vector && a.restore_count == period
+                && (left_ns.is_none() ==> a.lvt == 0x1_0000 && a.count == 0)
+                && (left_ns.is_some() ==> a.lvt == vector && a.count >= 1 && (a.count == 1
+                    || (a.count as int) * 1_000_000
+                        <= (left_ns.unwrap() as int) * (counts_per_ms as int))),
+            None => false,
+        }),
+))]
+pub fn idle_halt(left_ns: Option<u64>, counts_per_ms: u32, vector: u32, period: u32) -> IdleHalt {
+    let plan = idle_timer_plan(left_ns, counts_per_ms);
+    IdleHalt {
+        plan,
+        arm: lapic_arm(plan, vector, period),
+    }
+}
+
+/// The LAPIC `(register, value)` arm writes of [`lapic_arm`] (`None`:
+/// [`IdleTimer::Keep`]), as checked by the Kani harnesses below.
+pub fn idle_lapic_arm(plan: IdleTimer, vector: u32) -> Option<[(usize, u32); 2]> {
+    match lapic_arm(plan, vector, 0) {
+        None => None,
+        Some(a) => Some([(LVT_TIMER, a.lvt), (TIMER_INIT, a.count)]),
     }
 }
 

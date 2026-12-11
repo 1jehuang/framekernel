@@ -1887,34 +1887,39 @@ pub(crate) mod x86_64 {
     /// then the periodic preempt tick restored. `false`: the BSP tick is not
     /// armed on this CPU (caller falls back to `idle_until_interrupt`).
     pub(super) fn idle_until_deadline(left_ns: Option<u64>) -> bool {
-        use crate::idle_timer::{IdleTimer, idle_timer_plan};
+        use crate::idle_timer::{IdleTimer, LVT_TIMER, TIMER_INIT, idle_halt};
         let base = LAPIC_BASE.load(Ordering::Relaxed);
         let armed = TIMER_ARMED.load(Ordering::Acquire);
         if armed == 0 || apic_id(base) + 1 != armed {
             return false;
         }
-        let period = BSP_PERIOD.load(Ordering::Relaxed);
-        let plan = idle_timer_plan(left_ns, LAPIC_PER_MS.load(Ordering::Relaxed));
-        let kind = match plan {
+        // Every LAPIC value below comes from Verus-proved `idle_halt`
+        // (symbolic calibration); `scripts/verify-idle-arm.py` checks no
+        // other timer write or plan reaches this halt.
+        let halt = idle_halt(
+            left_ns,
+            LAPIC_PER_MS.load(Ordering::Relaxed),
+            LAPIC_TIMER_VECTOR as u32,
+            BSP_PERIOD.load(Ordering::Relaxed),
+        );
+        let kind = match halt.plan {
             IdleTimer::Keep => 0,
             IdleTimer::Off => 1,
             IdleTimer::OneShot(_) => 2,
         };
-        // Exactly the writes the Kani cost harness bounds.
-        if let Some(arm) = crate::idle_timer::idle_lapic_arm(plan, LAPIC_TIMER_VECTOR as u32) {
-            for (reg, val) in arm {
-                crate::lapic::write(base, reg, val);
-            }
+        if let Some(a) = halt.arm {
+            crate::lapic::write(base, LVT_TIMER, a.lvt);
+            crate::lapic::write(base, TIMER_INIT, a.count);
         }
         IDLE_ARMS[kind].fetch_add(1, Ordering::Relaxed);
         // SAFETY: as `idle_until_interrupt`: the Ring 0 timer/IPI/device
         // paths ack and return, `sti; hlt` is atomic w.r.t. the interrupt
         // window and `cli` restores the caller's IF=0.
         unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) };
-        if kind != 0 {
+        if let Some(a) = halt.arm {
             // Back to the periodic preempt tick before any task runs.
-            crate::lapic::write(base, 0x320, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
-            crate::lapic::write(base, 0x380, period);
+            crate::lapic::write(base, LVT_TIMER, a.restore_lvt);
+            crate::lapic::write(base, TIMER_INIT, a.restore_count);
         }
         true
     }

@@ -254,6 +254,10 @@ MUTANTS=(
   "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|        None => IdleTimer::Off,|        None => IdleTimer::Keep,|idle CPU with no timers keeps a periodic tick (K-d)"
   "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|            let frac = lo * cpm / 1_000_000;|            let frac = (lo * cpm + 999_999) / 1_000_000;|idle one-shot rounds up and fires after the deadline"
   "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|                IdleTimer::OneShot(1)|                IdleTimer::OneShot(0)|zero one-shot count never fires (sleeper hangs)"
+  "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|            let lvt = vector;|            let lvt = vector \| 0x2_0000;|idle one-shot arm sets the periodic bit (K-d production arm)"
+  "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|            lvt: 0x1_0000, // LVT_MASKED|            lvt: vector,|no-deadline idle leaves the timer unmasked"
+  "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|            let count = c;|            let count = c.saturating_add(1);|idle arm count exceeds the proved deadline count"
+  "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|    let restore_lvt = 0x2_0000 \| vector;|    let restore_lvt = vector;|wake from idle does not restore the periodic preempt tick"
   "crates/kernel/verus/vfs_index_step.rs|crates/kernel/src/vfs_index_step.rs|    if level < LEVELS - 1 {|    if level < LEVELS {|merged-index descent goes past the last trie level (unbounded lookup cost)"
   "crates/kernel/verus/vfs_index_step.rs|crates/kernel/src/vfs_index_step.rs|    ((hash >> (level * BITS) as u64) \& 31) as u32|    ((hash >> (level * BITS) as u64) \& 63) as u32|merged-index child slot outside the 32-way branch"
   "crates/kernel/verus/vfs_index_step.rs|crates/kernel/src/vfs_index_step.rs|                steps += 1;|                steps += 2;|ghost lookup step count drifts from trie depth"
@@ -877,6 +881,7 @@ python3 scripts/verify-fork-tree-steps.py --mutants || { echo "[verus] FAIL veri
 python3 scripts/verify-frame-alloc-sites.py --mutants || { echo "[verus] FAIL verify-frame-alloc-sites.py" >&2; fail=1; }
 python3 scripts/verify-dma-sites.py --mutants || { echo "[verus] FAIL verify-dma-sites.py" >&2; fail=1; }
 python3 scripts/verify-shootdown-sites.py --mutants || { echo "[verus] FAIL verify-shootdown-sites.py" >&2; fail=1; }
+python3 scripts/verify-idle-arm.py --mutants || { echo "[verus] FAIL verify-idle-arm.py" >&2; fail=1; }
 python3 scripts/verify-switch-barriers.py --mutants || { echo "[verus] FAIL verify-switch-barriers.py" >&2; fail=1; }
 python3 scripts/verify-secret-flow.py --mutants || { echo "[verus] FAIL verify-secret-flow.py" >&2; fail=1; }
 [[ $fail == 0 ]] && echo "[verus] OK" || { echo "[verus] FAILED" >&2; exit 1; }
