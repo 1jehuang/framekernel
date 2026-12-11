@@ -940,6 +940,39 @@ mod resolve_containment_sweep {
         }
     }
 
+    /// Independent reference for `resolve_with`: the last mount on the
+    /// longest covering target, its effective source, the backing path
+    /// `source + (path minus target)`, refused for a non-tmpfs mount into
+    /// the private store. Pins exactness and liveness, not only containment.
+    fn reference(ms: &[Mount], path: &str, ren: Option<&str>) -> Result<(u32, String), i64> {
+        let m = ms
+            .iter()
+            .filter(|m| is_under(path, &m.target))
+            .fold(None::<&Mount>, |b, m| match b {
+                Some(b) if b.target.len() > m.target.len() => Some(b),
+                _ => Some(m),
+            })
+            .unwrap();
+        let src: &str = match m.source_id {
+            Some(_) => ren.ok_or(-ENOENT)?,
+            None => &m.source,
+        };
+        let rest = match &*m.target {
+            t if t == path => "",
+            "/" => path,
+            t => &path[t.len()..],
+        };
+        let backing = match (rest, src) {
+            ("", _) => String::from(src),
+            (_, "/") => String::from(rest),
+            _ => format!("{src}{rest}"),
+        };
+        if m.kind != Kind::Tmpfs && is_under(&backing, PRIVATE_ROOT) {
+            return Err(-ENOENT);
+        }
+        Ok((m.id, backing))
+    }
+
     /// Exhaustive host sweep of production `resolve_with` (the bounded
     /// companion of Kani `prove_resolve_contained`): every table of the root
     /// bind plus up to two mounts drawn from nested, sibling, byte-prefix and
@@ -966,7 +999,14 @@ mod resolve_containment_sweep {
                     }
                     for path in P {
                         for ren in [None, Some("/"), Some("/a"), Some("/.rk-mnt/1"), Some("/b")] {
-                            let Ok(r) = t.resolve_with(path, |_| ren) else {
+                            let got = t.resolve_with(path, |_| ren);
+                            assert_eq!(
+                                got.as_ref().map(|r| (r.mount, r.backing.as_str())),
+                                reference(&t.mounts, path, ren).as_ref().map(|(i, b)| (*i, b.as_str())),
+                                "{path} {ren:?} {:?}",
+                                t.mounts
+                            );
+                            let Ok(r) = got else {
                                 continue;
                             };
                             let m = t.mounts.iter().find(|m| m.id == r.mount).unwrap();
