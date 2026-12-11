@@ -182,6 +182,21 @@ MUTANTS = [
     ("expect", "crates/kernel/src/linux_abi/argcheck.rs", "pub const UIO_MAXIOV", "fn _m() { let _ = Some(1).expect(\"x\"); }\npub const UIO_MAXIOV"),
     ("panic", "crates/kernel/src/linux_abi/argcheck.rs", "pub const UIO_MAXIOV", "fn _m() { unreachable!() }\npub const UIO_MAXIOV"),
     ("index", "crates/kernel/src/elf.rs", "fn read_n<", "fn _m(v: &[u8], i: usize) -> u8 { v[i] }\nfn read_n<"),
+    # Revert mutants: each restores a panicking site removed by 45a02958.
+    ("revert-epoll-fd-index", "crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs",
+     "fds.get(usize::try_from(i.fd).ok()?)?", "fds[i.fd as usize]"),
+    ("revert-pair-side-index", "crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs",
+     "pair.get(usize::try_from(y).ok()?)?", "pair[y as usize]"),
+    ("revert-heap-page-unreachable", "crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs",
+     ".map_err(|_| -ENOMEM)", ".unwrap_or_else(|_| unreachable!())"),
+    ("revert-session-store-expect", "crates/kernel/src/linux_abi/tasks/live_snapshot.rs",
+     "let Some(store) = s.life.snapshots.clone() else {", "let store = s.life.snapshots.clone().expect(\"x\"); if false {"),
+    ("revert-pipe-wake-direct-index", "crates/kernel/src/linux_abi/pipe_wake.rs",
+     "cpu_slot(&NONEMPTY, hal::percpu::cpu_id())", "NONEMPTY[hal::percpu::cpu_id()]"),
+    ("revert-census-assert", "crates/kernel/src/linux_abi/tasks/live_snapshot/retained_probe.rs",
+     "            self.exhausted = true;", "            assert!(false);"),
+    ("revert-at-random-slice", "crates/kernel/src/elf.rs",
+     "    let lo = draw();", "    let mut b = [0u8; 16]; let k = 8; b[..k].fill(0);\n    let lo = draw();"),
 ]
 
 
