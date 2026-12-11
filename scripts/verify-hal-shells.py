@@ -164,7 +164,7 @@ def check_kstack(s, errs):
         fail(errs, "kstack", "boot stack must be entered at most once (ENTERED swap)")
     if "(PAGE + BOOT_STACK_BYTES) % 4096 == 0" not in s or "align(4096)" not in s:
         fail(errs, "kstack", "stack top alignment const-assert missing")
-    if "guard_hit(rsp, g)" not in s or "guard_slot(i, AP_GUARDS.len())" not in s:
+    if "guard_hit(crate::phys::v2p(rsp), crate::phys::v2p(g))" not in s or "guard_slot(i, AP_GUARDS.len())" not in s:
         fail(errs, "kstack", "guard lookup/registration must use the proved guard_hit/guard_slot")
 
 
@@ -253,6 +253,10 @@ MUTANTS = [
     ("memtype.rs", ".min(MAX_VAR)", "", "memtype: nvar unclamped"),
     ("hwcap.rs", "nomem, nostack, preserves_flags", "nostack, preserves_flags", "hwcap: asm may touch memory"),
     ("kstack.rs", "!ENTERED.swap(true", "!ENTERED.load(", "kstack: entered twice"),
+    ("kstack.rs", "guard_hit(crate::phys::v2p(rsp), crate::phys::v2p(g))",
+     "crate::phys::v2p(rsp) == crate::phys::v2p(g)", "kstack: guard lookup bypasses guard_hit"),
+    ("kstack.rs", "match guard_slot(i, AP_GUARDS.len())", "match Some(i)",
+     "kstack: registration bypasses guard_slot"),
     ("pagebuf.rs", "const LEN: usize = PAGE_SIZE as usize;", "const LEN: usize = 2 * PAGE_SIZE as usize;", "pagebuf: view past the frame"),
     ("e1000.rs", "self.gate(addr, u64::from(len))", "self.gate(addr, 1)", "e1000: TX grant shorter than descriptor"),
     ("e1000.rs", "ring.addr() + self::ring::desc_offset(i)", "ring.addr() + (i * 16) as u64", "e1000: unreduced descriptor index"),
