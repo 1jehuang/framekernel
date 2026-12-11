@@ -41,6 +41,7 @@ pub mod cowref_step;
 pub mod debugreg;
 pub mod dev_retire;
 pub mod dma_isolation;
+pub(crate) mod dma_pins;
 pub mod dma_ledger;
 pub mod dmaguard;
 pub mod dmaguard_step;

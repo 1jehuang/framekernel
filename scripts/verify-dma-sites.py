@@ -21,6 +21,9 @@ every production file of `crates/hal/src` and `crates/kernel/src`
   site is preceded in its function by the `mm::firmware_range_excluded`
   gate whose refusal returns before the map (Kani DMA-5:
   `firmware_reserved_ranges_never_issued`);
+* the frame allocator's DMA pin table (`dma_pins`, `pin_buckets`,
+  `pins_hw`) is never indexed, iterated or assigned directly: only the Verus
+  `dma_pins::{find_b, pin_b, unpin_b, defer_free_b}` operations touch it;
 * every table row still matches a call (no stale rows).
 
 `--mutants` re-runs the check on in-memory mutations (each must FAIL).
@@ -57,6 +60,11 @@ ALLOWED = {
     },
     r"\bspace\s*\.\s*(?:clear|release)\(": {(IOMMU, "map"): "failed-map rollback (plan::map_flush_end)"},
     r"\bspace\s*\.\s*revoke_after\(": {(IOMMU, "unmap"): "hw::unmap (reached only from unmap_dma)"},
+    # The allocator's DMA pin table and bucket filter change and are read only
+    # through the Verus `dma_pins` operations (find_b/pin_b/unpin_b/defer_free_b).
+    r"\b(?:dma_pins|pin_buckets)\s*\[": {},
+    r"\.\s*(?:dma_pins|pin_buckets)\s*\.\s*(?:iter|iter_mut|get|get_mut|fill|copy_from_slice)\(": {},
+    r"\bpins_hw\s*(?:[+\-]?=)(?!=)": {},
 }
 
 
@@ -153,6 +161,12 @@ def check(srcs):
             errs.append("unmap_dma no longer gates the unpin on its own revocation result")
         if re.search(r"let invalidated = \{[^}]*\btrue\b", body) and "not(all(target_arch" not in body:
             errs.append("unmap_dma treats revocation as complete unconditionally")
+    mm = strip_comments(srcs[MM])
+    msp = {n: (a, b) for n, a, b in fn_spans(mm)}
+    for fn, need in (("pin_slot", "crate::dma_pins::find_b(&self.dma_pins, self.pins_hw, &self.pin_buckets, addr)"),
+                     ("coalesce_into_bump", "|a| crate::dma_pins::find_b(pins, hw, buckets, a).is_some()")):
+        if fn not in msp or need not in re.sub(r"\s+", " ", mm[msp[fn][0]:msp[fn][1]]):
+            errs.append(f"{MM}: `{fn}` no longer asks the pin table only through the Verus find_b")
     for fw in ("amd_attach", "vtd_build"):
         if fw not in sp:
             continue
@@ -192,6 +206,15 @@ MUTANTS = [
     ("IVMD gate result ignored",
      IOMMU, "                    return Err(\"IOMMU: IVMD block overlaps allocatable RAM; device refused\");",
      "                    let _ = 0;"),
+    ("allocator drops a pin bucket count outside dma_pins::unpin_b",
+     MM, "    pub fn dma_unpin(&mut self, addr: u64) -> bool {\n",
+     "    pub fn dma_unpin(&mut self, addr: u64) -> bool {\n        self.pin_buckets[0] = 0;\n"),
+    ("allocator scans the pin table without the verified filter",
+     MM, "crate::dma_pins::find_b(pins, hw, buckets, a).is_some()",
+     "{ let _ = buckets; pins[..hw].iter().any(|p| p.addr == a) }"),
+    ("allocator moves the pin high-water mark by hand",
+     MM, "    pub fn is_dma_pinned(&self, addr: u64) -> bool {\n",
+     "    pub fn is_dma_pinned(&mut self, addr: u64) -> bool {\n        self.pins_hw = 0;\n"),
     ("RMRR gate checks a constant range",
      IOMMU, "                if !crate::mm::firmware_range_excluded(r.base, r.limit) {\n                    return Err(\"IOMMU: RMRR",
      "                if !crate::mm::firmware_range_excluded(0, 0) {\n                    return Err(\"IOMMU: RMRR"),
