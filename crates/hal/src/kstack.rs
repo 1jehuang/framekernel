@@ -76,13 +76,18 @@ mod ap_guard_proofs {
     #[kani::proof]
     fn ap_guard_registration_and_hit_are_distinct() {
         let ap: usize = kani::any();
-        let other: usize = kani::any();
+        let before: usize = kani::any();
+        let earlier_group: usize = kani::any();
         let kind: usize = kani::any();
         let other_kind: usize = kani::any();
-        kani::assume(ap < MAX_CPUS && other < MAX_CPUS && ap != other);
-        kani::assume(kind < GUARDS_PER_AP && other_kind < GUARDS_PER_AP);
-        let index = ap * GUARDS_PER_AP + kind;
-        let other_index = other * GUARDS_PER_AP + other_kind;
+        kani::assume(ap < MAX_CPUS - 1);
+        // `before` is the actual append cursor, not ap * GUARDS_PER_AP:
+        // a failed optional stack allocation appends no entries.
+        kani::assume(before <= ap * GUARDS_PER_AP);
+        kani::assume(earlier_group >= 1 && earlier_group <= GUARDS_PER_AP);
+        kani::assume(kind < earlier_group && other_kind < GUARDS_PER_AP);
+        let index = before + kind;
+        let other_index = before + earlier_group + other_kind;
         assert_eq!(guard_slot(index, GUARD_CAP), Some(index));
         assert_eq!(guard_slot(other_index, GUARD_CAP), Some(other_index));
         assert_ne!(index, other_index);
