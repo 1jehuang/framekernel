@@ -8,7 +8,7 @@
 //!   `TenantLedger::destroy`, which commits `Destroy` to each `plan()`
 //!   entry, releases every kind and none twice;
 //! - [`first_residue`] is `None` iff every cell of a row is zero, and a
-//!   `Some(k)` names a kind whose cell is nonzero, so the QEMU teardown
+//!   `Some(k)` names the earliest nonzero cell in destruction order, so the QEMU teardown
 //!   audit (`TenantLedger::residue`) cannot pass a tenant holding any kind.
 //!
 //! Adding a kind means adding a variant, bumping `KINDS` and extending the
@@ -102,6 +102,7 @@ pub fn plan() -> [Kind; KINDS] {
     ensures
         r.is_none() <==> forall|j: int| 0 <= j < KINDS ==> #[trigger] row[j] == 0,
         r matches Some(k) ==> row[idx(k)] != 0,
+        r matches Some(k) ==> (forall|j: int| 0 <= j < idx(k) ==> #[trigger] row[j] == 0),
 ))]
 pub fn first_residue(row: &[u32; KINDS]) -> Option<Kind> {
     let mut i = 0;
@@ -134,5 +135,6 @@ mod tests {
         assert_eq!(first_residue(&[0; KINDS]), None);
         assert_eq!(first_residue(&[0, 3]), Some(Kind::DmaGrants));
         assert_eq!(first_residue(&[1, 0]), Some(Kind::Mounts));
+        assert_eq!(first_residue(&[1, 3]), Some(Kind::Mounts));
     }
 }
