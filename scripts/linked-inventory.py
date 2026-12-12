@@ -2,7 +2,9 @@
 """Partition executable virtual ranges. Debug names are not proof evidence.
 
 Generate a candidate ledger with --output FILE. For --require-map FILE supply
-{efi_sha256, pdb_sha256, obligations: [{rva, size, kind, reference}, ...]}.
+{efi_sha256, pdb_sha256, obligations: [{rva, size, procedure, kind, reference}, ...]}.
+One row per procedure index per span, or null for an unnamed span.
+Any trusted alias makes the whole interval count as trusted, once.
 Kinds are proof-obligation and trust-assumption. References name review items,
 not proof results. Every interval, even unnamed padding, must be classified.
 """
@@ -73,23 +75,30 @@ def check_map(report, ledger):
     for key in ('efi_sha256', 'pdb_sha256'):
         if ledger[key] != report[key]:
             raise ValueError('stale ' + key)
-    pending = {(s['rva'], s['size']) for s in report['spans']}
+    pending = {(s['rva'], s['size'], proc) for s in report['spans']
+               for proc in s['procedures'] or [None]}
+    trusted = set()
     if not isinstance(ledger['obligations'], list):
         raise ValueError('expected obligation list')
     counts = {'proof-obligation': 0, 'trust-assumption': 0}
     for item in ledger['obligations']:
-        if (not isinstance(item, dict) or set(item) != {'rva', 'size', 'kind', 'reference'}
+        if (not isinstance(item, dict) or set(item) != {'rva', 'size', 'procedure', 'kind', 'reference'}
+                or (item['procedure'] is not None and type(item['procedure']) is not int)
                 or type(item['rva']) is not int or type(item['size']) is not int
                 or not isinstance(item['kind'], str) or item['kind'] not in counts
                 or not isinstance(item['reference'], str) or not item['reference'].strip()):
             raise ValueError('malformed obligation')
-        key = (item['rva'], item['size'])
+        key = (item['rva'], item['size'], item['procedure'])
         if key not in pending:
-            raise ValueError(f'duplicate or unknown interval {key}')
+            raise ValueError(f'duplicate or unknown interval/alias {key}')
         pending.remove(key)
-        counts[item['kind']] += item['size']
+        if item['kind'] == 'trust-assumption':
+            trusted.add(item['rva'])
     if pending:
-        raise ValueError(f'{len(pending)} unmapped executable intervals')
+        raise ValueError(f'{len(pending)} unmapped executable obligations')
+    for span in report['spans']:
+        kind = 'trust-assumption' if span['rva'] in trusted else 'proof-obligation'
+        counts[kind] += span['size']
     return counts
 
 

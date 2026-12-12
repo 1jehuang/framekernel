@@ -26,11 +26,21 @@ class Coverage(unittest.TestCase):
     def test_map(self):
         spans, _ = partition(self.sections, self.procs)
         report = dict(efi_sha256='a', pdb_sha256='b', spans=spans)
-        items = [dict(rva=s['rva'], size=s['size'], kind='proof-obligation' if s['procedures']
-                      else 'trust-assumption', reference='fixture') for s in spans]
+        items = [dict(rva=s['rva'], size=s['size'], procedure=i,
+                      kind='proof-obligation' if s['procedures']
+                      else 'trust-assumption', reference='fixture')
+                 for s in spans for i in s['procedures'] or [None]]
         ledger = dict(efi_sha256='a', pdb_sha256='b', obligations=items)
         self.assertEqual(check(report, ledger), {'proof-obligation': 11, 'trust-assumption': 3})
-        for bad in [dict(ledger, efi_sha256='x'), dict(ledger, pdb_sha256='x'),
+        mixed = items.copy()
+        mixed[3] = dict(items[3], kind='trust-assumption')
+        for order in (mixed, mixed[::-1]):
+            self.assertEqual(check(report, dict(ledger, obligations=order)),
+                             {'proof-obligation': 9, 'trust-assumption': 5})
+        for bad in [dict(ledger, obligations=items[:3] + items[4:]),
+                    *[dict(ledger, obligations=items[:3] + [dict(items[3], procedure=p)] + items[4:])
+                      for p in (True, None, 0, 2, 1.0)],
+                    dict(ledger, efi_sha256='x'), dict(ledger, pdb_sha256='x'),
                     dict(ledger, obligations=items[1:]), dict(ledger, obligations=items + items[:1]),
                     *[dict(ledger, obligations=[dict(items[0], **edit)] + items[1:])
                       for edit in (dict(reference=' '), dict(size=True), dict(rva=4095),
