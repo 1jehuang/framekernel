@@ -35,16 +35,30 @@ pub fn handle_http_request(
     vfs: &mut CowVfs,
     rng: &mut SandboxRng,
 ) -> String {
-    let first_line = req.lines().next().unwrap_or("");
-    let body = if first_line.starts_with("GET /health") {
+    // This fixture handles one complete, bodyless message. Never dispatch a
+    // prefix from a short TCP read or silently consume a second request.
+    let first_line = req.split_once("\r\n").and_then(|(line, headers)| {
+        if headers != "\r\n" {
+            let field = headers.strip_suffix("\r\n\r\n")?;
+            let (name, value) = field.split_once(':')?;
+            if !name.eq_ignore_ascii_case("host")
+                || value.trim().is_empty()
+                || value.bytes().any(|b| b.is_ascii_control())
+            {
+                return None;
+            }
+        }
+        Some(line)
+    });
+    let body = if first_line == Some("GET /health HTTP/1.1") {
         format!(
             "{{\"status\":\"ok\",\"kernel\":\"rust-kernel\",\"procs\":{}}}",
             procs.tenant_pid_count(TenantId(1))
         )
-    } else if first_line.starts_with("POST /snapshot") {
+    } else if first_line == Some("POST /snapshot HTTP/1.1") {
         let _snap = vfs.snapshot();
         String::from("{\"ok\":true,\"op\":\"snapshot\"}")
-    } else if first_line.starts_with("POST /fork") {
+    } else if first_line == Some("POST /fork HTTP/1.1") {
         rng.reseed_on_fork();
         let child_pid = match procs.spawn_root(TenantId(1), vfs.fork(), SandboxRng::from_hardware()) {
             Ok(pid) => pid,
@@ -53,7 +67,7 @@ pub fn handle_http_request(
         // The tenant-visible id (its own pid space), never the host handle.
         let vpid = procs.vpid(child_pid).unwrap_or(0);
         format!("{{\"ok\":true,\"op\":\"fork\",\"pid\":{}}}", vpid)
-    } else if first_line.starts_with("POST /exec") {
+    } else if first_line == Some("POST /exec HTTP/1.1") {
         // Enforce per-tenant PID quota before spawning a Ring 3 sandbox.
         let child_pid = match procs.spawn_root(TenantId(1), vfs.fork(), SandboxRng::from_hardware())
         {
@@ -209,6 +223,23 @@ pub fn selftest() -> Result<(), &'static str> {
     let resp_str = core::str::from_utf8(&resp_buf[..resp_len]).unwrap_or("");
     if !resp_str.contains("200 OK") || !resp_str.contains("\"op\":\"fork\"") {
         return Err("control-plane HTTP/1.1 POST /fork failed");
+    }
+    for invalid in [
+        "GET /health-extra HTTP/1.1\r\n\r\n",
+        "POST /snapshot-old HTTP/1.1\r\n\r\n",
+        "POST /fork HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        "POST /fork HTTP/1.1\r\nContent-Length: 1\r\n\r\nx",
+        "POST /forked HTTP/1.1\r\n\r\n",
+        "POST /exec?x HTTP/1.1\r\n\r\n",
+        "POST /fork HTTP/1.1\r\n",
+        "POST /fork HTTP/1.1\r\nHost: localhost\r\n",
+        "POST /fork HTTP/1.1\n\n",
+        "POST /fork HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\n\r\n",
+    ] {
+        let response = handle_http_request(invalid, &mut procs, &mut vfs, &mut rng);
+        if !response.starts_with("HTTP/1.1 404 ") || procs.tenant_pid_count(TenantId(1)) != 1 {
+            return Err("control-plane dispatched a malformed request");
+        }
     }
     // Verify GET /health, POST /snapshot, and 404 routing in-kernel.
     let health = handle_http_request(
