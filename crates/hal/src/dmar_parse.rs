@@ -136,6 +136,7 @@ verus! {
 pub open spec fn scope_ok(s: DeviceScope) -> bool {
     1 <= s.path_len <= MAX_PATH
         && s.dev < 32 && s.func < 8
+        && s.dev == s.path@[0].0 && s.func == s.path@[0].1
         && forall|h: int| 0 <= h < s.path_len ==> s.path@[h].0 < 32 && s.path@[h].1 < 8
 }
 
