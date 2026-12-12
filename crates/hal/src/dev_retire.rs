@@ -230,7 +230,8 @@ pub const fn step(s: Retire, e: Ev) -> Retire {
 /// The device's frames may be revoked from the IOMMU (reset acknowledged).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r ==> (s.phase == Phase::Reset && !device_may_dma(s)),
+    ensures r == (s.phase == Phase::Reset),
+        r ==> (s.phase == Phase::Reset && !device_may_dma(s)),
 ))]
 pub const fn may_invalidate(s: Retire) -> bool {
     matches!(s.phase, Phase::Reset)

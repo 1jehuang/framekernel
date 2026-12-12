@@ -272,6 +272,7 @@ pub const fn nvme_retire_reset(outstanding: bool, reset_ok: bool) -> Retire {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures
+        ok == (s.phase == Phase::Reset && (!pinned || (revoked && s.outstanding == 0))),
         ok ==> s.phase == Phase::Reset && !device_may_dma(s),
         ok && pinned ==> revoked && s.outstanding == 0
             && unpin_safe(Retire { phase: Phase::Invalidated, ..s }),

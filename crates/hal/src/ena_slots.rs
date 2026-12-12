@@ -26,7 +26,7 @@ pub(crate) fn probe_tx_drained(slot_owned: bool, inflight: usize) -> bool {
 /// and DMA frames may be revoked and returned only if the device acknowledged
 /// reset (H1, `dev_retire`). Otherwise every frame and pin is retained.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r ==> reset_ok))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == reset_ok))]
 pub(crate) fn retire_reclaims(reset_ok: bool) -> bool {
     use crate::dev_retire::{Ev, Phase, Retire, may_invalidate, step};
     let live = Retire {
