@@ -248,6 +248,22 @@ pub proof fn lemma_pte_set_pkey(m: Mach, a: int, va: u64, e: u64, wr: bool, w0: 
 {
 }
 
+/// PKRU WD alone makes an otherwise writable user mapping read-only.
+/// A denied write must not dirty a clean leaf.
+pub proof fn lemma_pte_set_pkey_write_disable(m: Mach, a: int, va: u64, e: u64)
+    requires
+        walk_slot(m.mem.insert(a, e), va) == Some((a, true, true)),
+        present(e), w_bit(e), u_bit(e), m.cpl == 3,
+        m.pkru / pow2(2 * pk_of(e)) % 2 == 0,
+        m.pkru / pow2(2 * pk_of(e) + 1) % 2 == 1,
+    ensures
+        xlate(pte_set_post(m, a, va, e), va, false) == Some(frame_of(e) + va % 4096),
+        xlate(pte_set_post(m, a, va, e), va, true) is None,
+        d_bit(access_mem(pte_set_post(m, a, va, e), va, true)[a]) == d_bit(e),
+{
+    assert(((e | 32) & 64) == (e & 64)) by (bit_vector);
+}
+
 /// A/D: a walk that reaches a present leaf sets its A bit, and a write it
 /// permits also sets D.
 pub proof fn lemma_walk_sets_ad(m: Mach, va: u64, wr: bool)
