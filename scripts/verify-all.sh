@@ -88,6 +88,7 @@ GATES=(
   "release-gate-selftest|light|scripts/release-gate.sh --selftest|release"
   "linked-inventory-tests|light|python3 scripts/test-linked-inventory.py|release"
   "linked-spans-lean|mem64|scripts/verify-linked-spans-lean.sh|release"
+  "worker-ranks-lean|mem64|python3 scripts/verify-worker-ranks.py|acceptance-worker"
   "release-attempts|light|python3 scripts/test-release-attempts.py|release"
   "run-qemu-smp4-loop|std|scripts/run-qemu-smp4-loop.sh 5|smp"
   "run-qemu-smp4-entry|std|scripts/run-qemu-smp4-entry.sh|tlb-kpti"
