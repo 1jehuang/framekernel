@@ -319,6 +319,7 @@ pub const fn dest_allowed(dests: &[u64; 4], dest: u8) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures dest_in(r@, dest),
+        forall|other: u8| #[trigger] dest_in(r@, other) ==> other == dest,
 ))]
 pub const fn dest_mask_one(dest: u8) -> [u64; 4] {
     let s = (dest % 64) as u64;
@@ -326,6 +327,12 @@ pub const fn dest_mask_one(dest: u8) -> [u64; 4] {
     #[cfg(verus_keep_ghost)]
     proof! {
         assert((b >> s) & 1 == 1) by (bit_vector) requires b == 1u64 << s, s < 64;
+        assert forall|t: u64| t < 64 && ((b >> t) & 1 == 1) implies t == s by {
+            assert(t == s) by (bit_vector) requires b == 1u64 << s, s < 64, t < 64, (b >> t) & 1 == 1;
+        }
+        assert forall|t: u64| t < 64 implies ((0u64 >> t) & 1 != 1) by {
+            assert((0u64 >> t) & 1 != 1) by (bit_vector) requires t < 64;
+        }
     }
     match dest / 64 {
         0 => [b, 0, 0, 0],
