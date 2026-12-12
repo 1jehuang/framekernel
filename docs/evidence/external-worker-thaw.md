@@ -82,3 +82,16 @@ c07d2c4d47a58a0064c1666578b1e83b6460e4210ddcc86cd3f8529a14811a55  missing-quota.
 3c9beb6ca096b42a8112db7576c0996d71d72df85f0871bf3a72fa1b3d4ce6a5  host.log
 bffdfe4fbdaf27b3950fb23ac426a88c8f73ba5ef8c26661967b5e209b1dcf1a  serial.log
 ```
+
+## Post-thaw memory pressure
+
+At `650d00c7f46c82eacce6bb8474ed200ef3642e85`, the two-vCPU host gate also checks the restored controller after worker exit. After four host replies (`536313949 1887571977 2085737540 1772556034`), it wrote `max` to its own cgroup limit and forked a child that attempted to dirty 520 MiB. With the 512 MiB firmware ceiling the kernel recorded a memcg OOM, the controller reaped the child with SIGKILL and successfully dirtied and read back 16 MiB. The checker requires these receipts in order before `REBIND-PASS`.
+
+A separate development control with the launch ceiling doubled to 1 GiB reached all four RPCs but failed the expected-kill assertion and triggered the fixture's nonzero-status panic. The positive test checks continued enforcement in a restored descendant, not the exact accounting of shared pages or reclamation of every charge.
+
+```text
+bced1276f593b01569ca9c2fbd43fbdd42fa1d5ca23e706aa2b5b6e43222b4d2  esp/EFI/BOOT/BOOTX64.EFI
+d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
+e76fd4a83c9939e2cf6c2dd24e678a2a0a3c91f6c9761722650cbb5848a6257d  host.log
+78b10bb7725110b0cc50f5a9579ea2d74d5b26c2f2ff7d645455a0a68562b536  serial.log
+```
