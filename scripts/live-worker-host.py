@@ -96,7 +96,7 @@ def check_logs(host, serial):
         raise ValueError('invalid worker challenge IDs')
     rows = [r for r in serial.splitlines() if r.startswith(('REBIND-', 'LIVE-', 'RESTORED-LIMIT', '[memcg] memory.max reached:'))]
     first = re.fullmatch(r'LIVE-RPC controller=([1-9]\d*) id=1 ok', rows[0]) if rows else None
-    if not first or rows[1:] != ['REBIND-REAP', 'REBIND-REFUSED-PIPES-INTACT', *(
+    if not first or rows[1:] != ['REBIND-REAP', 'REBIND-SCM-STALE-REFUSED', 'REBIND-REFUSED-PIPES-INTACT', *(
         f'LIVE-RPC controller={first[1]} id={i} ok' for i in ids),
             'LIVE-CANCEL hook and child gone, peer completed', '[memcg] memory.max reached: OOM kill (SIGKILL)',
             'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']:

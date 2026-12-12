@@ -160,6 +160,46 @@ static void concurrent_cancel(FILE *tx, FILE *rx, FILE *host) {
   dprintf(1, "LIVE-CANCEL hook and child gone, peer completed\n");
 }
 
+// A separate task supplies both fresh pipes and a stale alias in one message.
+// The receiver waits for sender exit before installing the queued rights.
+static int transferred_pipes(int stale, int a[2], int b[2]) {
+  int sock[2], rights[5], status;
+  CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sock));
+  union { struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof rights)]; } ctl = {0};
+  char tag = 'P';
+  struct iovec iov = {&tag, 1};
+  struct msghdr msg = {.msg_iov=&iov, .msg_iovlen=1, .msg_control=ctl.data,
+                       .msg_controllen=sizeof ctl.data};
+  pid_t sender = fork();
+  CHECK(sender >= 0);
+  if (!sender) {
+    CHECK(!close(sock[0]) && !pipe(rights) && !pipe(rights + 2));
+    rights[4] = stale;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof rights);
+    memcpy(CMSG_DATA(c), rights, sizeof rights);
+    CHECK(sendmsg(sock[1], &msg, 0) == 1);
+    _exit(0);
+  }
+  CHECK(!close(sock[1]) && waitpid(sender, &status, 0) == sender && status == 0);
+  tag = 0;
+  CHECK(recvmsg(sock[0], &msg, 0) == 1 && tag == 'P' && !(msg.msg_flags & MSG_CTRUNC));
+  struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+  CHECK(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+        c->cmsg_len == CMSG_LEN(sizeof rights));
+  memcpy(rights, CMSG_DATA(c), sizeof rights);
+  CHECK(!close(sock[0]));
+  for (int i = 0; i < 5; ++i) {
+    CHECK(rights[i] >= 0 && rights[i] != stale);
+    for (int j = 0; j < i; ++j) CHECK(rights[i] != rights[j]);
+  }
+  memcpy(a, rights, 2 * sizeof(int));
+  memcpy(b, rights + 2, 2 * sizeof(int));
+  return rights[4];
+}
+
 // Run inside the restored controller, not its original supervisor. Wait for
 // worker exit first so a quota fault cannot make RPC success timing-dependent.
 static void restored_limit(void) {
@@ -235,7 +275,11 @@ int main(void) {
   // The original client never enters the restored tree. A new transport is
   // delegated only after both pipes exist and both worker ends are validated.
   int a[2], b[2];
+#ifdef HOST_WORKER_PROBE
+  int old_alias = transferred_pipes(fileno(tx), a, b);
+#else
   CHECK(!pipe(a) && !pipe(b));
+#endif
   struct {
     unsigned long long id;
     unsigned input, output;
@@ -251,6 +295,12 @@ int main(void) {
   CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EBADF);
   req.output = fileno(tx);
   CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EINVAL);
+#ifdef HOST_WORKER_PROBE
+  req.output = old_alias;
+  CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EINVAL);
+  CHECK(!close(old_alias));
+  dprintf(1, "REBIND-SCM-STALE-REFUSED\n");
+#endif
   req.output = a[1]; /* Correct directions, but both ends of the same pipe. */
   CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EINVAL);
   req.output = b[0]; /* A read capability cannot supply a worker output. */

@@ -133,7 +133,9 @@ if [[ ${LIVE_TRANSPORT:-internal} == portable ]]; then
 elif [[ ${LIVE_TRANSPORT:-internal} == footprint ]]; then
   python3 scripts/check-worker-footprint.py "$D/serial.log"
 elif [[ $fixture == rebind_worker_thaw ]]; then
-  diff -u <(printf '%s\n' REBIND-REAP REBIND-REFUSED-PIPES-INTACT REBIND-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^REBIND-')
+  expected=(REBIND-REAP)
+  if [[ ${LIVE_TRANSPORT:-internal} == host ]]; then expected+=(REBIND-SCM-STALE-REFUSED); fi
+  diff -u <(printf '%s\n' "${expected[@]}" REBIND-REFUSED-PIPES-INTACT REBIND-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^REBIND-')
 elif [[ $fixture == external_worker_thaw ]]; then
   diff -u <(printf '%s\n' EXT-RPC-1 EXT-THAW-EOF-EPIPE EXT-RESTORED-WORKER-EXIT-0 EXT-RPC-2 EXT-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^EXT-')
 else

@@ -13,7 +13,7 @@ loop = host[host.index('    pending = '):host.index('    if stream.read(1):')]
 if hashlib.sha256(loop.encode()).hexdigest() != 'e8c38a9d2803356fd7d476c186499b30b4620cd790e0fd0deb1b6298460280ce':
     raise SystemExit('review batch model against the host checker')
 guest = Path('../../crates/usertest/rebind_worker_thaw.c').read_bytes()
-if hashlib.sha256(guest).hexdigest() != '3e8c48e4c16af7c5fafd64a28b4b55e617f75a00f9c3f6708363dc2bea2b9291':
+if hashlib.sha256(guest).hexdigest() != '60729c76c57e1973ff99f9a4df813d56a4f0d3b6a2d25ef860f1a7339dfa1749':
     raise SystemExit('review guest RPC namespaces against Lean bounds')
 p = Path('RkProofs/WorkerBatch.lean')
 subprocess.run(['lean', '-DwarningAsError=true', str(p)], check=True)

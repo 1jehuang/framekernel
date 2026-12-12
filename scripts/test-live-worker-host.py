@@ -48,7 +48,7 @@ class HostChallenge(unittest.TestCase):
     def test_restored_quota_after_replies(self):
         receipt = 'host verified 16 batch reads, cancel follow-up and overlapping peer\nhost verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP and Python Git Node\nhost verified restored worker RPC ids: 2 3 4 5\n'
         rows = ['LIVE-RPC controller=120 id=1 ok', 'REBIND-REAP',
-                'REBIND-REFUSED-PIPES-INTACT',
+                'REBIND-SCM-STALE-REFUSED', 'REBIND-REFUSED-PIPES-INTACT',
                 *(f'LIVE-RPC controller=120 id={i} ok' for i in range(2, 6)),
                 'LIVE-CANCEL hook and child gone, peer completed', '[memcg] memory.max reached: OOM kill (SIGKILL)',
                 'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']
@@ -57,7 +57,7 @@ class HostChallenge(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 check_logs(receipt.replace('4 5', '4 ' + invalid),
                            '\n'.join(rows).replace('id=5 ', f'id={invalid} '))
-        for bad in (rows[:-4] + rows[-3:], rows[:-3] + rows[-1:], rows[:-3] + rows[-2:],
+        for bad in (rows[:2] + rows[3:], rows[:-4] + rows[-3:], rows[:-3] + rows[-1:], rows[:-3] + rows[-2:],
                     rows[:-2] + rows[-1:], rows[:-2] + rows[-3:],
                     rows[:-3] + rows[-2:-1] + rows[-3:-2] + rows[-1:]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
