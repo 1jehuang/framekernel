@@ -1,4 +1,5 @@
 """Exercise scope pinning in an independent synthetic repository."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -28,10 +29,12 @@ class Scope(unittest.TestCase):
 
             def run(action, error='', stage='operator', *, record=pin, image=rootfs, hardware=hw):
                 result = subprocess.run([sys.executable, 'scripts/serverless-scope.py', action,
-                    '--stage', stage, '--efi', efi, '--rootfs', image, '--hardware', hardware, '--record', record],
+                    '--stage', stage, '--efi', efi, '--rootfs', image, '--hardware', hardware, '--record', record, '--review', base / 'review.json'],
                     cwd=repo, text=True, capture_output=True)
                 self.assertEqual(result.returncode, int(bool(error)), result.stderr)
                 self.assertIn(error, result.stderr)
+                if not error:
+                    self.assertIn('Admission CLOSED', result.stdout)
 
             ignored = repo / 'ignored-pin'
             run('prepare', 'outside', record=ignored)
@@ -48,6 +51,19 @@ class Scope(unittest.TestCase):
 
             run('prepare')
             run('check')
+            run('template')
+            run('template', 'File exists')
+            run('review', 'incomplete review')
+            review = base / 'review.json'
+            data = json.loads(review.read_text())
+            data['charge_domain'].update(reuse='supported', enforcement='fixture', test_reference='fixture')
+            for row in data['exclusions'].values():
+                row.update(evidence='fixture', exposure='fixture')
+                for role in ('owner', 'reviewer'):
+                    row[role].update(name='fixture ' + role, date='2026-01-01', decision='accept', reference='fixture')
+            review.write_text(json.dumps(data))
+            run('review')
+            run('review', 'differ', 'untrusted')
             run('prepare', 'File exists')
             run('check', 'differ', 'untrusted')
             for path in (efi, rootfs, hw, pin):

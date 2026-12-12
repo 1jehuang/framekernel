@@ -1,5 +1,6 @@
 """Prepare or replay a pre-measurement scope pin. Never authorizes admission."""
 import argparse
+from datetime import date
 import hashlib
 import json
 from pathlib import Path
@@ -29,6 +30,11 @@ def digest(path):
 
 
 def record(efi, rootfs, hardware, stage):
+    inputs = (efi, rootfs, hardware)
+    if not all(path.is_file() for path in inputs):
+        raise ValueError('expected regular candidate files')
+    if any(a.samefile(b) for i, a in enumerate(inputs) for b in inputs[:i]):
+        raise ValueError('candidate files must be distinct')
     rev = git('rev-parse', 'HEAD').decode().strip()
     if git('status', '--porcelain', '--untracked-files=normal'):
         raise ValueError('use a clean candidate checkout with evidence outside the tree')
@@ -39,14 +45,72 @@ def record(efi, rootfs, hardware, stage):
                 intended_stage=stage, admission='closed')
 
 
+def worksheet(encoded):
+    # Extract the rows only from the digest-pinned contract.
+    contract = (ROOT / CONTRACT).read_bytes()
+    check_contract(contract)
+    rows = [line.split('|')[1].strip() for line in contract.decode().splitlines()
+            if line.endswith('| Pending | Pending | Pending |')]
+    if len(set(rows)) != 4 or len(rows) != 4:
+        raise ValueError('expected four distinct exclusions')
+    def pending():
+        return dict(name='', decision='pending', date='', reference='')
+    return dict(pin_sha256=hashlib.sha256(encoded).hexdigest(), admission='closed',
+                charge_domain=dict(reuse='', enforcement='', test_reference=''),
+                exclusions={row: dict(evidence='', exposure='', owner=pending(), reviewer=pending())
+                            for row in rows})
+
+
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate worksheet field')
+    return result
+
+
+def check_review(data, template):
+    # Shape and consistency only. Names and references are not authenticated.
+    def check_fields(value, expected):
+        if isinstance(expected, dict):
+            if not isinstance(value, dict) or value.keys() != expected.keys():
+                raise ValueError('missing or unexpected review fields')
+            for key, child in expected.items():
+                check_fields(value[key], child)
+        elif not isinstance(value, str) or value.strip().casefold() in ('', 'pending', 'tbd'):
+            raise ValueError('incomplete review')
+    check_fields(data, template)
+    if data['pin_sha256'] != template['pin_sha256'] or data['admission'] != 'closed':
+        raise ValueError('review does not match closed candidate')
+    if data['charge_domain']['reuse'] not in ('forbidden', 'supported'):
+        raise ValueError('specify charge-domain reuse policy')
+    identities = set()
+    for row in data['exclusions'].values():
+        for role in ('owner', 'reviewer'):
+            decision = row[role]
+            if decision['decision'] != 'accept':
+                raise ValueError('not all exclusions accepted')
+            if date.fromisoformat(decision['date']).isoformat() != decision['date']:
+                raise ValueError('expected YYYY-MM-DD')
+        names = tuple(' '.join(row[r]['name'].casefold().split()) for r in ('owner', 'reviewer'))
+        if any(name in {'owner', 'reviewer', 'security reviewer', 'release owner',
+                        'independent security reviewer'} for name in names):
+            raise ValueError('name the people, not just their roles')
+        if names[0] == names[1]:
+            raise ValueError('independent reviewer required')
+        identities.add(names)
+    if len(identities) != 1:
+        raise ValueError('inconsistent release owner or reviewer')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['selftest', 'prepare', 'check'])
+    parser.add_argument('action', choices=['selftest', 'prepare', 'check', 'template', 'review'])
     parser.add_argument('--efi', type=Path)
     parser.add_argument('--rootfs', type=Path, help='exact boot root image containing the worker and tools')
     parser.add_argument('--hardware', type=Path)
     parser.add_argument('--stage', choices=['operator', 'allowlist', 'untrusted'])
     parser.add_argument('--record', type=Path)
+    parser.add_argument('--review', type=Path, help='separate, unsigned review worksheet')
     args = parser.parse_args()
     check_contract((ROOT / CONTRACT).read_bytes())
     if args.action == 'selftest':
@@ -57,6 +121,8 @@ def main():
         raise ValueError('threshold change survived')
     if not all((args.efi, args.rootfs, args.hardware, args.stage, args.record)):
         parser.error('provide --efi, --rootfs, --hardware, --stage and --record')
+    if args.record.resolve().is_relative_to(ROOT) or args.record.parent.resolve().is_relative_to(ROOT):
+        raise ValueError('keep the scope record outside the checkout')
     data = record(args.efi, args.rootfs, args.hardware, args.stage)
     encoded = (json.dumps(data, sort_keys=True, indent=2) + '\n').encode()
     if args.action == 'prepare':
@@ -64,6 +130,17 @@ def main():
             out.write(encoded)
     elif args.record.read_bytes() != encoded:
         raise ValueError('candidate or inputs differ from scope pin')
+    if args.action in ('template', 'review'):
+        if not args.review or args.review.resolve().is_relative_to(ROOT):
+            parser.error('provide --review outside the checkout')
+        template = worksheet(encoded)
+        if args.action == 'template':
+            with args.review.open('x') as out:
+                json.dump(template, out, indent=2)
+                out.write('\n')
+        else:
+            check_review(json.loads(args.review.read_text(), object_pairs_hook=unique_keys), template)
+            print('Unsigned review fields consistent. Verify evidence and identities independently.')
     print('Scope identity only. Admission CLOSED. Separate approvals and evidence required.')
 
 
