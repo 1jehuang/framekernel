@@ -42,6 +42,86 @@ pub const fn sigbit(sig: u64) -> u64 {
     1 << (sig - 1)
 }
 
+/// Number of signal dispositions (`_NSIG` on x86_64).
+pub const NSIG: usize = 64;
+
+/// Table slot of signal `sig`: `sig - 1` for every valid signal `1..=64`,
+/// and in `0..NSIG` for every `u64` (total, never panics).
+/// Kani `prove_sig_slot_total_and_exact`.
+#[inline]
+pub const fn sig_slot(sig: u64) -> usize {
+    (sig.wrapping_sub(1) % NSIG as u64) as usize
+}
+
+/// `rt_sigaction` dispositions of one process, one per signal `1..=64`.
+/// Every accessor is total: the index is [`sig_slot`], so no syscall
+/// argument can make a disposition lookup panic. Callers range-check `sig`
+/// first (EINVAL); [`SigTable::try_get`] keeps the out-of-range answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SigTable([SigAction; NSIG]);
+
+impl Default for SigTable {
+    fn default() -> Self {
+        Self([SigAction::default(); NSIG])
+    }
+}
+
+impl SigTable {
+    /// Disposition of `sig` (valid signals `1..=64`).
+    #[inline]
+    pub fn get(&self, sig: u64) -> SigAction {
+        self.0[sig_slot(sig)]
+    }
+    /// Disposition of `sig`, `None` outside `1..=64`.
+    #[inline]
+    pub fn try_get(&self, sig: u64) -> Option<SigAction> {
+        if (1..=NSIG as u64).contains(&sig) {
+            Some(self.get(sig))
+        } else {
+            None
+        }
+    }
+    #[inline]
+    pub fn get_mut(&mut self, sig: u64) -> &mut SigAction {
+        &mut self.0[sig_slot(sig)]
+    }
+    #[inline]
+    pub fn set(&mut self, sig: u64, act: SigAction) {
+        *self.get_mut(sig) = act;
+    }
+    #[allow(clippy::len_without_is_empty)]
+    pub const fn len(&self) -> usize {
+        NSIG
+    }
+    pub fn iter(&self) -> core::slice::Iter<'_, SigAction> {
+        self.0.iter()
+    }
+    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, SigAction> {
+        self.0.iter_mut()
+    }
+}
+
+#[cfg(kani)]
+mod sig_slot_proofs {
+    use super::*;
+
+    /// P3.1: the disposition index is total and exact. For every `u64`
+    /// signal number the slot is in bounds; on `1..=64` it is `sig - 1`
+    /// (so distinct valid signals never share a disposition).
+    #[kani::proof]
+    fn prove_sig_slot_total_and_exact() {
+        let sig: u64 = kani::any();
+        let i = sig_slot(sig);
+        assert!(i < NSIG);
+        if (1..=64).contains(&sig) {
+            assert_eq!(i as u64, sig - 1);
+        }
+        let t = SigTable::default();
+        let _ = t.get(sig);
+        assert_eq!(t.try_get(sig).is_some(), (1..=64).contains(&sig));
+    }
+}
+
 /// SIGKILL and SIGSTOP can never be blocked or caught.
 pub const UNBLOCKABLE: u64 = sigbit(9) | sigbit(19);
 

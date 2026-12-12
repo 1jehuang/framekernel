@@ -210,6 +210,12 @@ Depends on P0 to P2. These are the performance and robustness guarantees.
       `lazyfs::parse_entries` loop, `index_member_size`, tar `join_path` /
       `archive_path` / `mount_tar`, snapshot image decode, syscall dispatch.
       Network parsers are smoltcp's (only our glue is fuzzed).
+      Signal dispositions: `signal::SigTable` replaces the `Box<[SigAction]>`
+      indexed by `sig - 1` (13 dispatcher index sites gone); every lookup is
+      through `sig_slot`, Kani `prove_sig_slot_total_and_exact` (total for
+      every `u64`, exact `sig - 1` on `1..=64`, mutant killed). Lint
+      allowlist ratcheted 340 -> 327 sites. Dispatcher-wide no-panic still
+      open (FORM-CODEV G18).
 - [x] Keep fuzz targets running alongside proofs. Fuzzing is evidence, not
       proof. cargo-fuzz targets `elf`, `tar`, `snapshot_image`, `rk_index`,
       `dispatch` (`scripts/fuzz.sh`; `scripts/fuzz-dispatch-long.sh` seeds
@@ -241,6 +247,14 @@ Depends on P0 to P2. These are the performance and robustness guarantees.
 
 - [ ] Prove snapshot, fork and rollback are O(1) in workspace size.
 - [ ] Prove hot syscall paths have bounded copies and no unbounded allocation.
+- Shootdown IPI count (H10): Kani `prove_ipi_count_exact_per_send_scan_under_races`
+      and `prove_ipi_total_bounded_over_rounds_under_races` on production
+      `tlb_ack::{shootdown, shootdown_rounds}` with targets re-read
+      arbitrarily between scans: exactly one IPI per remote CPU the send scan
+      saw as a target, none before `publish`, total <= `(retries+1)(n-1)`,
+      tight (n <= 4 / 3 CPUs). `scripts/kani-ipi-count-mutants.sh`: 6
+      mutants killed. Exact count of hardware cache holders stays impossible
+      (`TlbTargets.exact_impossible`).
 - [ ] Prove shared CAS page-cache lookups do not duplicate frames across tenants.
 - [ ] Pair each bound with a matched benchmark (see README benchmark gate). A
       complexity proof is not a speed claim.

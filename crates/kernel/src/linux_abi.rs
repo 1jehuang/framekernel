@@ -994,7 +994,7 @@ pub struct ProcessContext {
     /// Scheduler task metadata (parent, PML4, timed wait).
     task: tasks::TaskMeta,
     /// `rt_sigaction` dispositions, index `sig - 1`.
-    sigact: Box<[crate::signal::SigAction]>,
+    sigact: Box<crate::signal::SigTable>,
     /// Blocked signal mask (`sigset_t`, bit `sig - 1`).
     sig_blocked: u64,
     /// Pending signals and their `si_code`s, delivered once unblocked.
@@ -1719,7 +1719,7 @@ impl ProcessContext {
                 pgid: pid,
                 ..Default::default()
             },
-            sigact: alloc::vec![crate::signal::SigAction::default(); 64].into_boxed_slice(),
+            sigact: Box::default(),
             sig_blocked: 0,
             sig_pending: 0,
             sig_tkill: 0,
@@ -5920,8 +5920,7 @@ impl ProcessContext {
         if act_ptr != 0 && (sig == SIGKILL || sig == SIGSTOP) {
             return -EINVAL;
         }
-        let i = sig as usize - 1;
-        let old = self.sigact[i];
+        let old = self.sigact.get(sig);
         if act_ptr != 0 {
             let mut raw = [0u8; 32];
             if let Err(e) = self.copy_in(act_ptr, &mut raw) {
@@ -5929,7 +5928,7 @@ impl ProcessContext {
             }
             let mut act = SigAction::from_bytes(&raw);
             act.mask &= !UNBLOCKABLE;
-            self.sigact[i] = act;
+            self.sigact.set(sig, act);
             // POSIX: setting SIG_IGN (or SIG_DFL of a default-ignored signal)
             // discards a pending instance.
             if act.handler == crate::signal::SIG_IGN
@@ -9079,9 +9078,9 @@ pub fn user_signal_hook(
         return None;
     }
     let bit = signal::sigbit(sig);
-    let act = proc.sigact[sig as usize - 1];
+    let act = proc.sigact.get(sig);
     let force_default = |proc: &mut ProcessContext| {
-        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+        proc.sigact.set(sig, signal::SigAction::default());
         proc.sig_blocked &= !bit;
     };
     if !signal::fault_uses_handler(act.handler, proc.sig_blocked, sig) {
@@ -9108,7 +9107,7 @@ pub fn user_signal_hook(
     }
     proc.sig_blocked = (old_mask | block) & !signal::UNBLOCKABLE;
     if act.flags & signal::SA_RESETHAND != 0 {
-        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+        proc.sigact.set(sig, signal::SigAction::default());
     }
     let mut h = *regs;
     h.rcx = act.handler;
@@ -9166,7 +9165,7 @@ fn self_kill_terminates(args: &SyscallArgs) -> Option<i32> {
     let guard = cur_proc().lock();
     let proc = guard.as_ref()?;
     let (sig, tid) = signal_target(proc, args)?;
-    let handler = proc.sigact[sig as usize - 1].handler;
+    let handler = proc.sigact.get(sig).handler;
     // A fatal default action kills the whole process unless the receiving
     // thread (or, process-directed, every thread) blocks it.
     let bit = signal::sigbit(sig);
@@ -9207,7 +9206,7 @@ fn queue_self_signal(proc: &mut ProcessContext, args: &SyscallArgs) -> i64 {
     let Some((sig, tid)) = signal_target(proc, args) else {
         return 0;
     };
-    let h = proc.sigact[sig as usize - 1].handler;
+    let h = proc.sigact.get(sig).handler;
     if h == signal::SIG_IGN || (h == signal::SIG_DFL && !default_terminates(sig)) {
         return 0;
     }
@@ -9290,7 +9289,7 @@ impl ProcessContext {
             | SYS_SENDFILE => 0,
             _ => return,
         };
-        if flags & MSG_NOSIGNAL != 0 || self.sigact[SIGPIPE as usize - 1].handler == signal::SIG_IGN
+        if flags & MSG_NOSIGNAL != 0 || self.sigact.get(SIGPIPE).handler == signal::SIG_IGN
         {
             return;
         }
@@ -9390,7 +9389,7 @@ fn raise_alarm(p: &mut ProcessContext) {
     if p.real_timer.deadline.is_none() || !p.real_timer.fire(tasks::now_ns()) {
         return;
     }
-    let h = p.sigact[SIGALRM as usize - 1].handler;
+    let h = p.sigact.get(SIGALRM).handler;
     if h != signal::SIG_IGN {
         p.sig_tkill &= !signal::sigbit(SIGALRM);
         p.post_signal(SIGALRM, None);
@@ -9412,7 +9411,7 @@ pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<Syscal
         return None;
     }
     let sig = ready.trailing_zeros() as usize + 1;
-    let act = proc.sigact[sig - 1];
+    let act = proc.sigact.get(sig as u64);
     let op = match args.nr {
         SYS_FUTEX => args.a2,
         SYS_CLOCK_NANOSLEEP => args.a2,
@@ -9543,7 +9542,7 @@ fn deliver_pending_signal(ret: i64, out: &mut SyscallAction, rewind: bool) {
     } else {
         proc.sig_pending &= !bit;
     }
-    let act = proc.sigact[sig as usize - 1];
+    let act = proc.sigact.get(sig);
     let pid = proc.pid;
     // A blocked ignored signal stays queued (signalfd can read it); once
     // unblocked it is discarded, never fatal.
@@ -9598,7 +9597,7 @@ fn deliver_pending_signal(ret: i64, out: &mut SyscallAction, rewind: bool) {
     }
     proc.sig_blocked = (cur_mask | block) & !signal::UNBLOCKABLE;
     if act.flags & signal::SA_RESETHAND != 0 {
-        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+        proc.sigact.set(sig, signal::SigAction::default());
     }
     let mut h = regs;
     h.rcx = act.handler;
@@ -10500,7 +10499,7 @@ mod tests {
         // Default-ignored (SIGCHLD) is dropped; caught SIGUSR1 is queued.
         assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 11, 17, 0)), 0);
         assert_eq!(p.runnable[0].sig_pending, 0);
-        p.sigact[9].handler = 0x4000;
+        p.sigact.get_mut(10).handler = 0x4000;
         assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 11, 10, 0)), 0);
         assert_eq!(p.runnable[0].sig_pending, signal::sigbit(10));
     }

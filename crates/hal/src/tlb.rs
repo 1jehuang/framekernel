@@ -2415,6 +2415,172 @@ mod ipi_count_proofs {
         kani::cover!(g0 == u64::MAX && ok, "local-only flush permitted");
         kani::cover!(root != 0 && got == 1 && n == N);
     }
+
+    /// Racy targets: every `is_target` read returns a fresh arbitrary value
+    /// (CPUs load/drop the root, go online/offline between reads), as with
+    /// the production `X86`, which re-reads `ONLINE`/`USER_CPU`/root slots on
+    /// every scan. Phases: 0 = detect scan, 1 = send scan (after `publish`),
+    /// 2 = ack scans (after the first `acked`).
+    struct Racy {
+        n: usize,
+        me: usize,
+        reads: core::cell::Cell<u32>,
+        phase: core::cell::Cell<u8>,
+        /// The value the send scan read for each CPU.
+        seen: core::cell::Cell<[bool; N]>,
+        read_mask: core::cell::Cell<u32>,
+        ipis: [u8; N],
+        rounds: u32,
+        req: u64,
+        ack: [u64; N],
+    }
+
+    impl Initiator for Racy {
+        fn cpus(&self) -> usize {
+            self.n
+        }
+        fn self_index(&self) -> usize {
+            self.me
+        }
+        fn is_target(&self, cpu: usize) -> bool {
+            self.reads.set(self.reads.get() + 1);
+            let t: bool = kani::any();
+            // First read of each CPU after `publish` is the send scan's (the
+            // ack scan re-reads CPU 0 before its first `acked`).
+            if self.phase.get() == 1 && self.read_mask.get() & (1 << cpu) == 0 {
+                self.read_mask.set(self.read_mask.get() | (1 << cpu));
+                let mut s = self.seen.get();
+                s[cpu] = t;
+                self.seen.set(s);
+            }
+            t
+        }
+        fn local_flush(&mut self, _va: u64) {
+            self.phase.set(0);
+            self.seen.set([false; N]);
+        }
+        fn publish(&mut self, generation: u64) {
+            self.req = generation;
+            self.rounds += 1;
+            self.phase.set(1);
+            self.read_mask.set(0);
+        }
+        fn send_ipi(&mut self, cpu: usize) {
+            assert_eq!(self.phase.get(), 1, "IPI only from the send scan");
+            self.ipis[cpu] += 1;
+            // Arbitrary responder: acks this round or stays stale.
+            if kani::any() {
+                self.ack[cpu] = self.req;
+            }
+        }
+        fn acked(&self, cpu: usize) -> u64 {
+            self.phase.set(2);
+            self.ack[cpu]
+        }
+        fn relax(&mut self) {}
+    }
+
+    /// @proves_module:tlb
+    /// H10 exact count under races: for one production `shootdown` round
+    /// whose `is_target` answers change arbitrarily between reads, the
+    /// initiator sends exactly one IPI to each CPU other than itself that
+    /// the send scan observed as a target, none to any other CPU, none
+    /// before `publish`, and at most `n - 1` in total. Over the production
+    /// retry glue `shootdown_rounds`, the total is exactly the sum of the
+    /// per-round send-scan counts and at most `(retries + 1) * (n - 1)`.
+    /// This is the tight bound: an exact global count of hardware cache
+    /// holders is impossible (`TlbTargets.exact_impossible`).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_ipi_count_exact_per_send_scan_under_races() {
+        let n: usize = kani::any();
+        kani::assume(n >= 1 && n <= N);
+        let me: usize = kani::any();
+        kani::assume(me < n);
+        let g0: u64 = kani::any();
+        let mut m = Racy {
+            n,
+            me,
+            reads: core::cell::Cell::new(0),
+            phase: core::cell::Cell::new(0),
+            seen: core::cell::Cell::new([false; N]),
+            read_mask: core::cell::Cell::new(0),
+            ipis: [0; N],
+            rounds: 0,
+            req: g0,
+            ack: [g0; N],
+        };
+        let mut generation = g0;
+        let _ = shootdown(&mut generation, &mut m, 0x4000, 1);
+        let seen = m.seen.get();
+        let mut total = 0u32;
+        let mut c = 0;
+        while c < n {
+            let want = m.rounds == 1 && c != me && seen[c];
+            assert_eq!(m.ipis[c], u8::from(want));
+            total += m.ipis[c] as u32;
+            c += 1;
+        }
+        assert!(total <= (n as u32) - 1);
+        assert!(m.rounds <= 1);
+        kani::cover!(
+            n == N && total == (N as u32) - 1,
+            "every remote CPU signalled"
+        );
+        kani::cover!(
+            n == N && m.rounds == 1 && total == 0,
+            "targets vanished before the send scan"
+        );
+    }
+
+    /// @proves_module:tlb
+    /// H10 retry bound: production `shootdown_rounds` with racy targets and
+    /// arbitrary (possibly never-acking) responders sends at most one IPI per
+    /// remote CPU per round and at most `(retries + 1) * (n - 1)` IPIs total,
+    /// with at most `retries + 1` published generations.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_ipi_total_bounded_over_rounds_under_races() {
+        let n: usize = kani::any();
+        kani::assume(n >= 1 && n <= 3);
+        let me: usize = kani::any();
+        kani::assume(me < n);
+        let retries: u32 = kani::any();
+        kani::assume(retries <= 2);
+        let g0: u64 = kani::any();
+        let mut m = Racy {
+            n,
+            me,
+            reads: core::cell::Cell::new(0),
+            phase: core::cell::Cell::new(0),
+            seen: core::cell::Cell::new([false; N]),
+            read_mask: core::cell::Cell::new(0),
+            ipis: [0; N],
+            rounds: 0,
+            req: g0,
+            ack: [g0; N],
+        };
+        let mut generation = g0;
+        let _ = crate::tlb_ack::shootdown_rounds(&mut generation, &mut m, 0x4000, 1, retries);
+        let mut total = 0u32;
+        let mut c = 0;
+        while c < n {
+            assert!(m.ipis[c] as u32 <= m.rounds);
+            if c == me {
+                assert_eq!(m.ipis[c], 0);
+            }
+            total += m.ipis[c] as u32;
+            c += 1;
+        }
+        assert!(m.rounds <= retries + 1);
+        assert!(total <= m.rounds * ((n as u32) - 1));
+        assert!(total <= (retries + 1) * ((n as u32) - 1));
+        assert_eq!(generation, g0 + m.rounds as u64);
+        kani::cover!(
+            retries == 2 && m.rounds == 3 && n == 3 && total == 6,
+            "bound is tight"
+        );
+    }
 }
 
 #[cfg(test)]

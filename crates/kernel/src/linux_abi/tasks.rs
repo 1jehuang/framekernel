@@ -757,7 +757,7 @@ fn take_remote_signals(s: &mut Sched, proc: &mut ProcessContext) -> bool {
 /// A blocked signal remains observable through signalfd.
 fn queue_process_signal(proc: &mut ProcessContext, sig: u64) -> bool {
     let bit = signal::sigbit(sig);
-    let handler = proc.sigact[sig as usize - 1].handler;
+    let handler = proc.sigact.get(sig).handler;
     if (handler == signal::SIG_IGN || (handler == signal::SIG_DFL && signal::default_ignored(sig)))
         && !proc.all_threads_block(bit)
     {
@@ -2278,7 +2278,7 @@ fn no_child_wait(parent: &ProcessContext) -> bool {
     const SA_NOCLDWAIT: u64 = 2;
     parent
         .sigact
-        .get(16)
+        .try_get(17)
         .is_some_and(|a| a.handler == signal::SIG_IGN || a.flags & SA_NOCLDWAIT != 0)
 }
 
@@ -2384,7 +2384,7 @@ fn signal_reached(
     let h = p
         .proc
         .sigact
-        .get(sig as usize - 1)
+        .try_get(sig)
         .map_or(signal::SIG_DFL, |a| a.handler);
     // A signal every thread blocks stays pending (sigwait, signalfd) even
     // when its default action terminates; only SIGKILL ignores the mask.
@@ -2625,7 +2625,7 @@ mod cross_cpu_kill_tests {
         let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
         let bit = signal::sigbit(17);
         for handler in [signal::SIG_DFL, signal::SIG_IGN] {
-            p.sigact[16].handler = handler;
+            p.sigact.get_mut(17).handler = handler;
             assert!(!queue_process_signal(&mut p, 17));
             assert_eq!(p.pending_signals(), 0);
             p.sig_blocked = bit;
@@ -2634,7 +2634,7 @@ mod cross_cpu_kill_tests {
             assert_eq!(p.take_pending_signal(bit), Some(17));
             p.sig_blocked = 0;
         }
-        p.sigact[16].handler = 0x1000;
+        p.sigact.get_mut(17).handler = 0x1000;
         assert!(queue_process_signal(&mut p, 17));
         assert_eq!(p.ready_signals(), bit);
     }
@@ -2826,10 +2826,10 @@ mod reseed_tests {
     fn ignored_sigchld_autoreaps_children() {
         let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
         assert!(!no_child_wait(&p));
-        p.sigact[16].handler = signal::SIG_IGN;
+        p.sigact.get_mut(17).handler = signal::SIG_IGN;
         assert!(no_child_wait(&p));
-        p.sigact[16].handler = signal::SIG_DFL;
-        p.sigact[16].flags = 2;
+        p.sigact.get_mut(17).handler = signal::SIG_DFL;
+        p.sigact.get_mut(17).flags = 2;
         assert!(no_child_wait(&p));
         let mut s = empty_sched();
         assert!(s.pids.spawn(2).is_ok());
