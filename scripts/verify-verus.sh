@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/rng_core.rs|crates/kernel/src/rng_core.rs|let result = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);|let result = s[1].wrapping_mul(5).rotate_left(8).wrapping_mul(9);|wrong sandbox output rotation"
+  "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|None => Opened::Err(SealError::BadMac),|None => Opened::Err(SealError::WrongTenant),|malformed seal classified as a tenant mismatch"
+  "crates/kernel/verus/image_parse.rs|crates/kernel/src/image_parse.rs|Some(b) => take_spec(b, ns.last()),|Some(b) => if b == ns.last() { None } else { take_spec(b, ns.last()) },|orphan sequence rejects exact fit"
   "crates/hal/verus/charge_domain.rs|crates/hal/src/charge_domain.rs|        return 0;|        return 1;|refund invents an owner for an uncharged frame"
   "crates/hal/verus/ipi_charge.rs|crates/hal/src/ipi_charge.rs|granted: s.granted + n|granted: s.granted|successful take undercounts granted IPIs"
   "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|if a < MAX_CPUS { a } else { MAX_CPUS - 1 }|if a < MAX_CPUS { a } else { 0 }|invalid TSC_AUX aliases CPU zero"
