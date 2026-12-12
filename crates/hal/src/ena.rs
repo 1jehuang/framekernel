@@ -812,6 +812,37 @@ fn with_interrupt_route<T>(
 
 static INIT_ADMISSION: InitAdmission = InitAdmission::new();
 
+// Register each admin payload before its first submission. The RSS GET
+// destination must never alias SET input, even if GET times out.
+struct AdminPages<T> {
+    host: Option<T>,
+    rss_get: Option<T>,
+    rss_set: Option<T>,
+}
+
+impl<T> AdminPages<T> {
+    fn empty() -> Self {
+        Self {
+            host: None,
+            rss_get: None,
+            rss_set: None,
+        }
+    }
+
+    fn retire(&mut self, acked: bool, mut revoke: impl FnMut(T)) -> bool {
+        if !slots::retire_reclaims(acked) {
+            return false;
+        }
+        for page in [self.host.take(), self.rss_get.take(), self.rss_set.take()]
+            .into_iter()
+            .flatten()
+        {
+            revoke(page);
+        }
+        true
+    }
+}
+
 /// Live polled ENA NIC with one TX and one RX host-placement queue.
 ///
 /// DMA frames return to the allocator only through `Drop`, after the device
@@ -822,6 +853,7 @@ static INIT_ADMISSION: InitAdmission = InitAdmission::new();
 pub struct Ena {
     bar0: u64,
     mac: [u8; 6],
+    admin_pages: AdminPages<PhysFrame>,
     mmio_resp: PhysFrame,
     mmio_seq: u16,
     aq: PhysFrame,
@@ -890,11 +922,14 @@ impl Drop for Ena {
     /// each unpin in `release_frame`. A timed-out reset retains everything.
     fn drop(&mut self) {
         let acked = self.reset_device();
-        if !slots::retire_reclaims(acked) {
+        let dev = self.dev;
+        if !self
+            .admin_pages
+            .retire(acked, |f| Self::release_frame(&dev, f))
+        {
             crate::kprintln!("ENA reset timeout: retaining NIC DMA frames");
             return;
         }
-        let dev = self.dev;
         let z = PhysFrame::placeholder;
         for f in [
             core::mem::replace(&mut self.aq, z()),
@@ -1110,6 +1145,7 @@ impl Ena {
         let mut nic = Self {
             bar0: info.mmio,
             mac: [0; 6],
+            admin_pages: AdminPages::empty(),
             mmio_resp: Self::alloc(&info.pci)?,
             mmio_seq: 0,
             aq: Self::alloc(&info.pci)?,
@@ -1183,18 +1219,19 @@ impl Ena {
         // Linux order (captured on c8a, docs/ena-c8a-bringup.md): SET HOST_ATTR first.
         // The device gates the supported_features it reports in DEVICE_ATTRIBUTES
         // (LLQ among them) on the host_info it has seen.
-        let host = Self::alloc(&info.pci)?;
+        let host = nic.admin_pages.host.insert(Self::alloc(&info.pci)?);
         let p = &info.pci;
         let bdf = (p.bus as u16) << 8 | (p.dev as u16) << 3 | p.func as u16;
         Self::write_bytes(
-            &host,
+            host,
             0,
             &encode_host_info(
                 bdf,
                 crate::smp::online_cpu_count().min(u16::MAX as u32) as u16,
             ),
         );
-        let r = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr()));
+        let host_addr = host.addr();
+        let r = nic.admin(|id, ph| admin_set_host_attr(id, ph, host_addr));
         BRINGUP[1].store(st(&r), core::sync::atomic::Ordering::Relaxed);
         let attr = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_DEVICE_ATTRIBUTES))?;
         nic.mac = parse_dev_attr_mac(&attr);
@@ -1240,12 +1277,18 @@ impl Ena {
         let _ = nic.admin(|id, ph| admin_get_feature_v(id, ph, FEATURE_HW_TIMESTAMP, 1));
         let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_20));
         let _ = nic.admin(|id, ph| admin_get_feature_v(id, ph, FEATURE_RSS_IND_TABLE, 1));
-        let rss_key = Self::alloc(&info.pci)?;
-        let _ = nic.admin(|id, ph| admin_get_rss_hash_fn(id, ph, rss_key.addr()));
+        let rss_get = nic
+            .admin_pages
+            .rss_get
+            .insert(Self::alloc(&info.pci)?)
+            .addr();
+        let _ = nic.admin(|id, ph| admin_get_rss_hash_fn(id, ph, rss_get));
         let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_RSS_HASH_FUNCTION));
-        Self::write_bytes(&rss_key, 0, &encode_rss_hash_ctrl());
-        let _ = nic.admin(|id, ph| admin_set_rss_hash_fn(id, ph, rss_key.addr()));
-        let _ = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr()));
+        let rss_key = nic.admin_pages.rss_set.insert(Self::alloc(&info.pci)?);
+        Self::write_bytes(rss_key, 0, &encode_rss_hash_ctrl());
+        let rss_set = rss_key.addr();
+        let _ = nic.admin(|id, ph| admin_set_rss_hash_fn(id, ph, rss_set));
+        let _ = nic.admin(|id, ph| admin_set_host_attr(id, ph, host_addr));
         // MTU is optional (the device default is 1500).
         let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
 
@@ -1698,6 +1741,24 @@ pub fn stale_probe_verdict(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admin_pages_retire_only_after_ack_for_every_partial_setup() {
+        for mask in 0u8..8 {
+            let mut pages = AdminPages::empty();
+            pages.host = (mask & 1 != 0).then_some(1);
+            pages.rss_get = (mask & 2 != 0).then_some(2);
+            pages.rss_set = (mask & 4 != 0).then_some(4);
+            assert!(!pages.retire(false, |_| panic!("unconfirmed reset")));
+            let mut seen = 0u8;
+            assert!(pages.retire(true, |bit| {
+                assert_eq!(seen & bit, 0);
+                seen |= bit;
+            }));
+            assert_eq!(seen, mask);
+            assert!(pages.retire(true, |_| panic!("double release")));
+        }
+    }
+
     use super::*;
     extern crate std;
     use std::vec;
