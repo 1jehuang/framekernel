@@ -151,3 +151,19 @@ c14c8f498f3be96f076ceb07d65dba584a86dca3c86b5dce65ed0f6cae73358d  root/bin/bash
 7b0df2818a27ae93ed7a0140b36c0e4083af3e51b33b4891dbb5191adc90669c  host.log
 10bbcae8f91cbc9fac1d7fb3978900d3a034206d34ead7879078aa381e097500  serial.log
 ```
+
+## Live peer across group cancellation
+
+Clean revision `300e05eb85e9cd113e560a838f9d67e2a92904a3` ran two hooks in the same restored worker on two local KVM vCPUs. The target waited for the peer PID file before reporting readiness. The supervisor required both target PIDs and the distinct peer PID to exist before cancellation. Only after both targets disappeared and the peer was still present did a follow-up hook create its release file. The host required both exact results, in either order, followed by EOF. The local timer starts before sending cancel and includes polling. One sample is not the required 100 independent Nitro observations or a cross-tenant result.
+
+```text
+hook pid=3049 kid=3051
+adopted cancelled child status=9
+cancel dispatch to reap ms=20 peer=3048
+LIVE-CANCEL hook and child gone, peer completed
+e617e49c0f24ae85af99008f877a78efd7777a0c9b7834901b85f3d70685db69  esp/EFI/BOOT/BOOTX64.EFI
+d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
+3300e3cff539963372d391edc5a6e466a78dc43c5bddc30b221b6c71db2de7a3  root.tar
+ea50321e42af126930103b918336968bd1b2a4608c1431511a8c3f4a0405f8e7  host.log
+e77cd4e2f38adca528438cd75b9f7569d891d1abee5c7981e184894017585593  serial.log
+```
