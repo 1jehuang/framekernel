@@ -11,6 +11,7 @@
 //!   shared link, and a read is never CowShared;
 //! - descent only follows a present, user, non-huge, non-null link, writable
 //!   for a write unless it is a shared link, which is then remembered;
+//! - each descent names an aligned, complete 4 KiB page within 52 address bits;
 //! - a PS bit at PML4 level and every level-1 outcome terminate the walk.
 
 #[cfg(verus_keep_ghost)]
@@ -109,6 +110,7 @@ pub open spec fn level(shift: u64) -> bool {
         match r {
             Step::Descend { table, via_shared: v } => shift != 12 && entry & 0x80u64 == 0
                 && table == entry & 0x000f_ffff_ffff_f000u64 && table != 0
+                && table & 0xfffu64 == 0 && table + 4095 < 0x0010_0000_0000_0000int
                 && (write ==> (entry & 2u64 != 0 || shared_link(entry)))
                 && v == (via_shared || (write && shared_link(entry))),
             _ => true,
@@ -160,6 +162,11 @@ pub fn walk_step(shift: u64, entry: u64, write: bool, via_shared: bool) -> Step 
         };
     }
     let table = entry & TABLE_ADDRESS_MASK;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(table & 0xfffu64 == 0 && table <= 0x000f_ffff_ffff_f000u64) by (bit_vector)
+            requires table == entry & 0x000f_ffff_ffff_f000u64;
+    }
     if table == 0 {
         return Step::Deny;
     }
