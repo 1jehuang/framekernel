@@ -61,6 +61,7 @@ pub enum HostKeySource {
 
 /// Provenance of the control-plane tenant memory quota.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub enum MemQuotaSource {
     /// No `RkMemMax`: no control-plane quota.
     None,
@@ -71,13 +72,30 @@ pub enum MemQuotaSource {
 }
 
 /// UEFI variable attribute bits used by loader variables.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const EFI_VARIABLE_BOOTSERVICE_ACCESS: u32 = 0x2;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const EFI_VARIABLE_RUNTIME_ACCESS: u32 = 0x4;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn quota_accepted(attrs: u32, data: &[u8]) -> bool {
+        attrs & 0x4u32 == 0 && attrs & 0x2u32 != 0 && data.len() == 8
+            && vstd::bytes::spec_u64_from_le_bytes(data@) >= 4096
+    }
+}
 
 /// Validate a read of `RkMemMax` (8-byte little-endian byte count,
 /// boot-services-only) and convert it to whole frames, rounding down as
 /// cgroup v2 `memory.max` does. A runtime-visible variable is refused: a
 /// tenant could otherwise rewrite its own quota through the OS.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures match r {
+    MemQuotaSource::Firmware(n) => quota_accepted(attrs, data)
+        && n == vstd::bytes::spec_u64_from_le_bytes(data@) / 4096,
+    MemQuotaSource::Rejected(_) => !quota_accepted(attrs, data),
+    MemQuotaSource::None => false,
+}))]
 pub fn parse_mem_quota(attrs: u32, data: &[u8]) -> MemQuotaSource {
     if attrs & EFI_VARIABLE_RUNTIME_ACCESS != 0 {
         return MemQuotaSource::Rejected("RkMemMax has RUNTIME_ACCESS");
@@ -85,9 +103,11 @@ pub fn parse_mem_quota(attrs: u32, data: &[u8]) -> MemQuotaSource {
     if attrs & EFI_VARIABLE_BOOTSERVICE_ACCESS == 0 {
         return MemQuotaSource::Rejected("RkMemMax lacks BOOTSERVICE_ACCESS");
     }
-    let Ok(b) = <[u8; 8]>::try_from(data) else {
+    if data.len() != 8 {
         return MemQuotaSource::Rejected("RkMemMax is not 8 bytes");
-    };
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(data);
     let frames = u64::from_le_bytes(b) / PAGE_SIZE;
     if frames == 0 {
         return MemQuotaSource::Rejected("RkMemMax is below one page");
