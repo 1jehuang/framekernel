@@ -111,12 +111,12 @@ pub(crate) fn may_retire(
 /// `clear` writes the page table (clear or replace the leaf), `shootdown`
 /// is the `flush_tlb` of that leaf's address.
 ///
-/// Ghost view: `published` is the last shootdown generation published
-/// (`tlb_ack` GEN, monotone); `cleared_at` the generation current when the
+/// Ghost view: `published` is a logical flush epoch, not the raw GEN word
+/// (a local-only flush needs no remote generation); `cleared_at` the generation current when the
 /// leaf stopped being reachable through the page table; `acked_through` the
 /// generation every target CPU acknowledged (`scan_acked`). Trusted: the
 /// `paging.rs` adapter's `clear` is the walk write and its `shootdown` is
-/// `tlb_ack::shootdown` (which publishes a fresh generation, Verus
+/// `tlb_ack::shootdown` (fresh generation for remote success, Verus
 /// `tlb_ack`), checked syntactically by `scripts/verify-frame-release-sites.py`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) trait LeafRetire {
@@ -138,11 +138,12 @@ pub(crate) trait LeafRetire {
     ))]
     fn clear(&mut self) -> Result<u64, &'static str>;
 
-    /// Shoot down the leaf's translation: publishes a generation newer than
-    /// every earlier one; `true` only if every target CPU acknowledged it.
+    /// A failed flush can leave the epoch unchanged (e.g. GEN exhausted).
+    /// Success requires a fresh flush and acknowledgement by every target.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
-            final(self).published() > old(self).published(),
+            final(self).published() >= old(self).published(),
+            r ==> final(self).published() > old(self).published(),
             final(self).cleared_at() == old(self).cleared_at(),
             r ==> final(self).acked_through() >= final(self).published(),
     ))]

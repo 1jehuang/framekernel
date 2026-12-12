@@ -186,6 +186,14 @@ pub(crate) fn scan_acked<A: Initiator>(a: &A, me: usize, g: u64) -> bool {
         final(a).tgt() == old(a).tgt(),
         final(a).log().len() > old(a).log().len(),
         final(a).log()[old(a).log().len() as int] == Ev::Flush(va),
+        !remote(old(a).n(), old(a).me(), old(a).tgt()) ==>
+            r && *final(generation) == *old(generation)
+                && final(a).log() == old(a).log().push(Ev::Flush(va)),
+        remote(old(a).n(), old(a).me(), old(a).tgt()) && *old(generation) == u64::MAX ==>
+            !r && *final(generation) == u64::MAX
+                && final(a).log() == old(a).log().push(Ev::Flush(va)),
+        remote(old(a).n(), old(a).me(), old(a).tgt()) && *old(generation) < u64::MAX ==>
+            *final(generation) == *old(generation) + 1,
         *final(generation) >= *old(generation),
         r ==> !remote(old(a).n(), old(a).me(), old(a).tgt()) || ({
             let p = old(a).log().len() + 1;
@@ -207,6 +215,7 @@ pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: 
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant
         a.me() == me as nat, a.log() == old(a).log().push(Ev::Flush(va)),
         a.n() == old(a).n(), a.tgt() == old(a).tgt(), a.me() == old(a).me(),
+        c <= a.n(),
         any == exists|d: int| 0 <= d < c && d != me && #[trigger] (a.tgt())(d),
         decreases a.n() - c,
     ))]
@@ -228,6 +237,7 @@ pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: 
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant
         a.me() == me as nat, a.n() == old(a).n(), a.tgt() == old(a).tgt(),
         a.me() == old(a).me(), *generation == g, g == *old(generation) + 1,
+        remote(a.n(), a.me(), a.tgt()),
         a.log().len() >= l0 + 2, l0 == old(a).log().len(),
         a.log()[l0 as int] == Ev::Flush(va),
         a.log()[(l0 + 1) as int] == Ev::Publish(g),
@@ -259,6 +269,7 @@ pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: 
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant
         a.me() == me as nat, a.n() == old(a).n(), a.tgt() == old(a).tgt(),
         a.me() == old(a).me(), *generation == g, g == *old(generation) + 1,
+        remote(a.n(), a.me(), a.tgt()),
         a.log().len() >= l0 + 2, l0 == old(a).log().len(),
         a.log()[l0 as int] == Ev::Flush(va),
         a.log()[(l0 + 1) as int] == Ev::Publish(g), a.log() == l1,
@@ -287,6 +298,12 @@ pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: 
         final(a).n() == old(a).n(), final(a).me() == old(a).me(),
         final(a).tgt() == old(a).tgt(),
         final(a).log().len() > old(a).log().len(),
+        *old(generation) <= *final(generation) <= *old(generation) + retries + 1,
+        !remote(old(a).n(), old(a).me(), old(a).tgt()) ==>
+            r && *final(generation) == *old(generation)
+                && final(a).log() == old(a).log().push(Ev::Flush(va)),
+        *old(generation) == u64::MAX && remote(old(a).n(), old(a).me(), old(a).tgt()) ==>
+            !r && *final(generation) == u64::MAX,
         r ==> !remote(old(a).n(), old(a).me(), old(a).tgt()) || ({
             &&& *old(generation) < *final(generation)
             &&& exists|p: int| old(a).log().len() < p && #[trigger] certified::<A>(final(a).log(), p,
@@ -306,6 +323,8 @@ pub fn shootdown_rounds<A: Initiator>(
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant
         a.n() == old(a).n(), a.me() == old(a).me(), a.tgt() == old(a).tgt(),
         a.log().len() >= l0, l0 == old(a).log().len(), g0 == *old(generation), *generation >= g0,
+        round <= retries, *generation <= g0 + round,
+        !remote(a.n(), a.me(), a.tgt()) ==> a.log() == old(a).log() && *generation == g0,
         decreases retries - round,
     ))]
     while round < retries {
