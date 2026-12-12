@@ -253,7 +253,7 @@ pub proof fn lemma_pte_set_pkey(m: Mach, a: int, va: u64, e: u64, wr: bool, w0: 
 pub proof fn lemma_pte_set_pkey_write_disable(m: Mach, a: int, va: u64, e: u64)
     requires
         walk_slot(m.mem.insert(a, e), va) == Some((a, true, true)),
-        present(e), w_bit(e), u_bit(e), m.cpl == 3,
+        m.cpl == 3, present(e), w_bit(e), u_bit(e),
         m.pkru / pow2(2 * pk_of(e)) % 2 == 0,
         m.pkru / pow2(2 * pk_of(e) + 1) % 2 == 1,
     ensures
