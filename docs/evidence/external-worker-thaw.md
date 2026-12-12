@@ -95,3 +95,17 @@ d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
 e76fd4a83c9939e2cf6c2dd24e678a2a0a3c91f6c9761722650cbb5848a6257d  host.log
 78b10bb7725110b0cc50f5a9579ea2d74d5b26c2f2ff7d645455a0a68562b536  serial.log
 ```
+
+## Six tools after same-host thaw
+
+At `a49b3170c78c9aecb938dfb5aa491f25ceca06c7` the two-vCPU host replay passed four fresh reads (`1885679587 1528783396 1252717461 90148167`) and then six sequential operations on that same restored worker. `write` created a file containing the first challenge, `edit` replaced its prefix and `read` verified the edited line. `apply_patch` created a second file, `agentgrep` located its marker and `bash` read both files and printed their combined contents. The fixture supplies the commands and paths, not the host client. The host checks every parsed result against `scripts/live-worker-tools.json` with the challenge substituted, including diffs, metadata, errors and IDs. It also requires EOF. Changes to the worker output format require reviewing the fixture.
+
+The missing-quota refusal, VT-d translation and interrupt remapping, 512 MiB ceiling, and restored controller OOM/reuse checks still apply. This is not parallel-call, cancellation, cross-host, or Nitro evidence.
+
+```text
+a42bdc120f79920566b0ebb21eadd613fc262d8b19b8be5f116e7c6f506e8f03  esp/EFI/BOOT/BOOTX64.EFI
+d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
+1e510383dd40756fdecc7eb8e96ee11e040c2050df131846e8a0e89446554cc0  root.tar
+a068eef1a8b1619181bdf8c1786bdddf30dd92ab50e49321464626626534b62f  host.log
+79632eca956e372dbb281652e960c8ae20e9e761ebe7d30edaee0247e1bdfaed  serial.log
+```
