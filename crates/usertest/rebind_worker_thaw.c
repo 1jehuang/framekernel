@@ -1,6 +1,7 @@
 #ifdef HOST_WORKER_PROBE
 #include <arpa/inet.h>
 #include <stdint.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
 #endif
@@ -71,6 +72,80 @@ static void tools(FILE *tx, FILE *rx, FILE *host, unsigned nonce) {
   snprintf(input, sizeof input, "{\"mode\":\"grep\",\"path\":\"/workspace\",\"query\":\"sealed-%u\"}", nonce);
   tool(tx, rx, host, 4, "agentgrep", input);
   tool(tx, rx, host, 5, "bash", "{\"command\":\"read a < proof.txt && read b < patched.txt && echo $a:$b\",\"intent\":\"verify files\"}");
+}
+
+static uint64_t monotonic_ms(void) {
+  struct timespec ts;
+  CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+  return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int gone(int pid) {
+  if (!kill(pid, 0)) return 0;
+  CHECK(errno == ESRCH);
+  return 1;
+}
+
+static void concurrent_cancel(FILE *tx, FILE *rx, FILE *host) {
+  // Queue every read before consuming any result. Replies may be reordered.
+  for (unsigned i = 0; i < 16; ++i)
+    CHECK(fprintf(tx, "{\"type\":\"call\",\"id\":%u,\"name\":\"read\",\"input\":{"
+                      "\"file_path\":\"/workspace/batch-%u\"},\"session_id\":\"quota\","
+                      "\"message_id\":\"m\",\"tool_call_id\":\"batch%u\","
+                      "\"working_dir\":\"/workspace\"}\n", 2147483664u + i, i, i) > 0);
+  CHECK(!fflush(tx));
+  char line[1024];
+  for (int i = 0; i < 16; ++i) {
+    CHECK(fgets(line, sizeof line, rx) && strchr(line, '\n'));
+    CHECK(fputs(line, host) >= 0);
+  }
+  CHECK(!fflush(host));
+  CHECK(fputs("{\"type\":\"run_hook\",\"id\":2147483680,\"command\":\"sleep 20 </dev/null >/dev/null 2>&1 & kid=$!; echo $$ $kid > .cancel-pid; wait\","
+              "\"working_dir\":\"/workspace\",\"timeout_ms\":30000}\n", tx) >= 0 && !fflush(tx));
+  int pid = 0, kid = 0;
+  uint64_t deadline = monotonic_ms() + 5000;
+  // The original supervisor cannot see writes in the restored CoW tree.
+  // A read RPC while the hook runs also witnesses concurrent dispatch.
+  for (unsigned n = 0; n < 500 && monotonic_ms() < deadline; ++n) {
+    unsigned id = 2147483700u + n;
+    CHECK(fprintf(tx, "{\"type\":\"call\",\"id\":%u,\"name\":\"read\",\"input\":{"
+                      "\"file_path\":\"/workspace/.cancel-pid\"},\"session_id\":\"quota\","
+                      "\"message_id\":\"m\",\"tool_call_id\":\"ready%u\","
+                      "\"working_dir\":\"/workspace\"}\n", id, n) > 0 && !fflush(tx));
+    CHECK(fgets(line, sizeof line, rx) && strchr(line, '\n'));
+    unsigned result = 0;
+    if (sscanf(line, "{\"type\":\"result\",\"id\":%u,\"output\":\"    1\\t%d %d", &result, &pid, &kid) == 3) {
+      CHECK(result == id && strstr(line, "\"error\":null"));
+      break;
+    }
+    if (result != id) dprintf(2, "unexpected hook result: %s", line);
+    CHECK(result == id);
+    usleep(10000);
+  }
+  dprintf(1, "hook pid=%d kid=%d\n", pid, kid);
+  CHECK(pid > 0 && kid > 0 && pid != kid && !gone(pid) && !gone(kid));
+  deadline = monotonic_ms() + 5000;
+  CHECK(fputs("{\"type\":\"cancel\",\"id\":2147483680}\n"
+              "{\"type\":\"run_hook\",\"id\":2147483681,\"command\":\"echo cancel-followup-ok\","
+              "\"working_dir\":\"/workspace\",\"timeout_ms\":5000}\n", tx) >= 0 && !fflush(tx));
+  CHECK(fgets(line, sizeof line, rx) && strchr(line, '\n'));
+  CHECK(fputs(line, host) >= 0 && !fflush(host));
+  // As session root, reap the exact orphan if group termination left it
+  // waitable here. Never signal either PID or consume another task's exit.
+  while (monotonic_ms() < deadline && (!gone(pid) || !gone(kid))) {
+    int status;
+    pid_t got = waitpid(kid, &status, WNOHANG);
+    if (got == kid) {
+      dprintf(1, "adopted cancelled child status=%d\n", status);
+      CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    } else {
+      CHECK(got == 0 || (got < 0 && errno == ECHILD));
+    }
+    usleep(10000);
+  }
+  dprintf(1, "after cancel shell gone=%d child gone=%d\n", gone(pid), gone(kid));
+  CHECK(monotonic_ms() < deadline && gone(pid) && gone(kid));
+  dprintf(1, "LIVE-CANCEL hook and child gone\n");
 }
 
 // Run inside the restored controller, not its original supervisor. Wait for
@@ -205,6 +280,7 @@ int main(void) {
     rpc(tx, rx, (int)id, host);
   }
   tools(tx, rx, host, ntohl(ids[0]));
+  concurrent_cancel(tx, rx, host);
   CHECK(!fclose(host));
 #else
   rpc(tx, rx, 2, NULL);

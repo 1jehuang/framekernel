@@ -23,6 +23,17 @@ def tools(nonce):
                     json.loads(host['TOOLS'].replace('@NONCE@', str(nonce))))
 
 
+def batch():
+    # A valid worker may return independent requests in any order.
+    return b''.join(json.dumps(dict(type='result', id=2**31 + 16 + i,
+        output=f'    1\tbatch-{i}-end\n', title=None, metadata=None,
+        images=[], error=None)).encode() + b'\n' for i in reversed(range(16)))
+
+
+FOLLOW = json.dumps(dict(type='hook_result', id=2147483681, outcome=dict(
+    exit_code=0, stdout='cancel-followup-ok\n', stderr='', timed_out=False))).encode() + b'\n'
+
+
 def transcript(ids, output='    1\tframekernel-read-peer\n'):
     return b'RESTORED\n' + b''.join(json.dumps(dict(
         type='result', id=i, output=output, title=None, metadata=None,
@@ -31,21 +42,21 @@ def transcript(ids, output='    1\tframekernel-read-peer\n'):
 
 class HostChallenge(unittest.TestCase):
     def test_restored_quota_after_replies(self):
-        receipt = 'host verified restored tools: write edit read apply_patch agentgrep bash\nhost verified restored worker RPC ids: 2 3 4 5\n'
+        receipt = 'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash\nhost verified restored worker RPC ids: 2 3 4 5\n'
         rows = ['LIVE-RPC controller=120 id=1 ok', 'REBIND-REAP',
                 'REBIND-REFUSED-PIPES-INTACT',
                 *(f'LIVE-RPC controller=120 id={i} ok' for i in range(2, 6)),
-                '[memcg] memory.max reached: OOM kill (SIGKILL)',
+                'LIVE-CANCEL hook and child gone', '[memcg] memory.max reached: OOM kill (SIGKILL)',
                 'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']
         check_logs(receipt, '\r\n'.join(rows))
-        for bad in (rows[:-3] + rows[-1:], rows[:-3] + rows[-2:],
+        for bad in (rows[:-4] + rows[-3:], rows[:-3] + rows[-1:], rows[:-3] + rows[-2:],
                     rows[:-2] + rows[-1:], rows[:-2] + rows[-3:],
                     rows[:-3] + rows[-2:-1] + rows[-3:-2] + rows[-1:]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check_logs(receipt, '\n'.join(bad))
 
     def test_live(self):
-        peer = Peer(transcript(range(2, 6)) + tools(2))
+        peer = Peer(transcript(range(2, 6)) + tools(2) + batch() + FOLLOW)
         with patch('secrets.randbelow', side_effect=range(4)):
             exchange(peer)
         self.assertEqual(peer.sent, (2, 3, 4, 5))
@@ -58,23 +69,35 @@ class HostChallenge(unittest.TestCase):
                     valid.replace(b'edited-2:sealed-2', b'edited-2:stale'),
                     *[valid.replace(row, b'', 1) for row in valid.splitlines(True)]]:
             with patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
-                exchange(Peer(transcript(range(2, 6)) + bad))
+                exchange(Peer(transcript(range(2, 6)) + bad + batch() + FOLLOW))
+
+    def test_batch_and_cancel_controls(self):
+        valid = batch() + FOLLOW
+        for bad in (batch(), valid + FOLLOW, valid.replace(b'batch-0-end', b'batch-1-end'),
+                    valid.replace(b'2147483664', b'2147483665'),
+                    valid.replace(b'2147483681', b'2147483680'),
+                    valid.replace(b'"exit_code": 0', b'"exit_code": false'),
+                    valid.replace(b'"timed_out": false', b'"timed_out": true'),
+                    valid.replace(b'cancel-followup-ok', b'wrong'),
+                    *[valid.replace(row, b'', 1) for row in batch().splitlines(True)]):
+            with patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
+                exchange(Peer(transcript(range(2, 6)) + tools(2) + bad))
 
     def test_ambiguous_response_rejected(self):
         for field in (b'"id": 2.0', b'"id": 99, "id": 2'):
             data = transcript(range(2, 6)).replace(b'"id": 2', field, 1)
             with self.subTest(field=field), patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
-                exchange(Peer(data))
+                exchange(Peer(data + tools(2) + batch() + FOLLOW))
 
     def test_replay_rejected(self):
         with patch('secrets.randbelow', side_effect=range(4, 8)), self.assertRaises(ValueError):
-            exchange(Peer(transcript(range(2, 6))))
+            exchange(Peer(transcript(range(2, 6)) + tools(6) + batch() + FOLLOW))
 
     def test_missing_wrong_or_overlong(self):
         for data in (transcript([2]), transcript([2, 4, 3, 5]), transcript(range(2, 6), 'echo'),
                      b'RESTORED\n' + b' ' * 513 + b'\n', b'REBIND-REAP\n'):
             with self.subTest(data=data), patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
-                exchange(Peer(data))
+                exchange(Peer(data + tools(2) + batch() + FOLLOW))
 
 
 if __name__ == '__main__':

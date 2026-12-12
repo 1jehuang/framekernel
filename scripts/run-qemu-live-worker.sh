@@ -32,7 +32,10 @@ case "${LIVE_TRANSPORT:-internal}" in
   host)
     machine=q35,kernel-irqchip=split
     iommu=(-device intel-iommu,aw-bits=48,intremap=on)
-    for tool in bash rg; do
+    for i in {0..15}; do
+      printf 'batch-%s-end\n' "$i" > "$D/root/workspace/batch-$i"
+    done
+    for tool in bash rg sleep; do
       cp -L "/bin/$tool" "$D/root/bin/$tool"
       ldd "/bin/$tool" > "$D/$tool.ldd"
       while read -r lib; do cp -L "$lib" "$D/root/usr/lib/"; done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' "$D/$tool.ldd")

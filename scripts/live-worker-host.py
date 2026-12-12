@@ -46,21 +46,42 @@ def exchange(stream):
         if (result != expected or type(result['id']) is not int or
                 result['id'] != 2**31 + index or result['error'] is not None):
             raise ValueError(f'restored worker tool result mismatch at index {index}')
+    pending = {2**31 + 16 + i: f'    1\tbatch-{i}-end\n' for i in range(16)}
+    while pending:
+        row = stream.readline(513)
+        if len(row) > 512 or not row.endswith(b'\n'):
+            raise ValueError('invalid batch result framing')
+        result = json.loads(row, object_pairs_hook=unique_fields)
+        rid = result.get('id') if isinstance(result, dict) else None
+        if type(rid) is not int or rid not in pending or result != dict(
+                type='result', id=rid, output=pending[rid], title=None, metadata=None, images=[], error=None):
+            raise ValueError('unexpected or misrouted batch result')
+        del pending[rid]
+    row = stream.readline(1024)
+    if len(row) >= 1024 or not row.endswith(b'\n'):
+        raise ValueError('missing cancel follow-up')
+    reply = json.loads(row, object_pairs_hook=unique_fields)
+    if (reply != dict(type='hook_result', id=2147483681, outcome=dict(
+            exit_code=0, stdout='cancel-followup-ok\n', stderr='', timed_out=False))
+            or type(reply['id']) is not int or type(reply['outcome']['exit_code']) is not int
+            or reply['outcome']['timed_out'] is not False):
+        raise ValueError('invalid cancel follow-up')
     if stream.read(1):
         raise ValueError('unexpected extra worker response')
+    print('host verified 16 batch reads and cancel follow-up', flush=True)
     print('host verified restored tools: write edit read apply_patch agentgrep bash', flush=True)
     print('host verified restored worker RPC ids:', *ids, flush=True)
 
 
 def check_logs(host, serial):
-    match = re.fullmatch(r'host verified restored tools: write edit read apply_patch agentgrep bash\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
+    match = re.fullmatch(r'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
     if not match:
         raise ValueError('missing host receipt')
     rows = [r for r in serial.splitlines() if r.startswith(('REBIND-', 'LIVE-', 'RESTORED-LIMIT', '[memcg] memory.max reached:'))]
     first = re.fullmatch(r'LIVE-RPC controller=([1-9]\d*) id=1 ok', rows[0]) if rows else None
     if not first or rows[1:] != ['REBIND-REAP', 'REBIND-REFUSED-PIPES-INTACT', *(
         f'LIVE-RPC controller={first[1]} id={i} ok' for i in match[1].split()),
-            '[memcg] memory.max reached: OOM kill (SIGKILL)',
+            'LIVE-CANCEL hook and child gone', '[memcg] memory.max reached: OOM kill (SIGKILL)',
             'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']:
         raise ValueError('guest lifecycle does not match independent host receipt')
 
