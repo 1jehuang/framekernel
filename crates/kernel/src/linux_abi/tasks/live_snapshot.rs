@@ -480,7 +480,10 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             pml4,
             vfs,
             frozen_mono_ns: t0,
-            fresh_pipe_floor: Some(PIPE_SERIAL.load(Ordering::Relaxed)),
+            // Place the cut in the same AcqRel RMW order as successful
+            // serial issues, without consuming a serial, even at MAX.
+            // This orders allocation, not subsequent FD installation.
+            fresh_pipe_floor: Some(PIPE_SERIAL.fetch_add(0, Ordering::AcqRel)),
             owner: cur.pid,
             epoch,
             members,

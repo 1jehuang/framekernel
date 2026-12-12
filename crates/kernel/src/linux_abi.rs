@@ -1767,7 +1767,7 @@ impl ProcessContext {
         let pipe = Arc::new(pipe_wake::PipeCell::new(PipeBuf {
             serial: PIPE_SERIAL
                 .fetch_update(
-                    core::sync::atomic::Ordering::Relaxed,
+                    core::sync::atomic::Ordering::AcqRel,
                     core::sync::atomic::Ordering::Relaxed,
                     pipe_serial::advance,
                 )

@@ -13,10 +13,12 @@ def pin(text, fragment):
         raise SystemExit(f'Review worker serial wiring: {fragment}')
 
 pin(abi, 'static PIPE_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);')
-pin(abi, '''serial: PIPE_SERIAL.fetch_update(core::sync::atomic::Ordering::Relaxed,
+pin(abi, '''serial: PIPE_SERIAL.fetch_update(core::sync::atomic::Ordering::AcqRel,
     core::sync::atomic::Ordering::Relaxed, pipe_serial::advance,).unwrap_or(0),''')
+if abi.count('PIPE_SERIAL') != 2 or live.count('PIPE_SERIAL') != 1:
+    raise SystemExit('Review all pipe counter modifications for RMW ordering')
 pin(issuer, 'ensures match r { Some(next) => next == n + 1, None => n == u64::MAX, },')
-pin(live, 'fresh_pipe_floor: Some(PIPE_SERIAL.load(Ordering::Relaxed)),')
+pin(live, 'fresh_pipe_floor: Some(PIPE_SERIAL.fetch_add(0, Ordering::AcqRel)),')
 pin(live, '''let input_serial = r.0.lock().serial;
     let output_serial = w.lock().serial;
     if !pipe_generation::eligible(floor, input_serial, output_serial, Arc::ptr_eq(&r.0, w)) {

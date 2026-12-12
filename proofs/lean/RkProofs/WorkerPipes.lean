@@ -70,7 +70,7 @@ theorem update_cut {s n xs} (h : Issued s n xs) (cap : n ≤ limit) :
     exact ⟨by simp; omega, Or.inr ⟨fun hx => Nat.lt_irrefl n ((bounds h).2 n hx).2, .step h room⟩⟩
   · simp; omega
 
--- The history cut above is the value observed by the floor load, not a
+-- The history cut above is the value read by the floor RMW, not a
 -- wall-clock freeze boundary. Model successful RMWs by their returned serial:
 -- in the single, non-resetting Issued history, RMW x writes x+1. Assume
 -- per-location write/read and read/write coherence for this load. Neither
@@ -123,6 +123,35 @@ theorem publication_cut {E f n before after i o same}
         have := (bounds pre).2 x hb
         omega
   rw [exact_cut pre post cap hi ho, classify i hi pi, classify o ho po]
+
+-- Index modifying events by position in PIPE_SERIAL modification order.
+-- Successful allocations increment, freeze RMWs add zero. Failed CAS reads
+-- are not modifications. Assume each AcqRel RMW synchronizes with the next
+-- (which reads its result), and distinct positions for issue and freeze.
+-- Neither final FD installation nor wall-clock order is asserted here.
+theorem rmw_chain {f xs} (v : Observation Nat f xs)
+    {last} (adj : ∀ k, k < last → v.hb k (k+1)) {a b : Nat} (h : a < b) (cap : b ≤ last) : v.hb a b := by
+  induction b with
+  | zero => omega
+  | succ b ih =>
+    by_cases eq : a = b
+    · subst a; exact adj b cap
+    · exact v.trans (ih (by omega) (by omega)) (adj b cap)
+
+theorem rmw_cut {f xs} (v : Observation Nat f xs)
+    {last} (adj : ∀ k, k < last → v.hb k (k+1)) (cut : v.load ≤ last)
+    (positions : ∀ x ∈ xs, v.issue x ≤ last ∧ v.issue x ≠ v.load)
+    {x} (hx : x ∈ xs) : f ≤ x ↔ v.load < v.issue x := by
+  constructor
+  · intro fresh
+    by_cases late : v.load < v.issue x
+    · exact late
+    have := positions x hx
+    have := v.writeRead x hx (rmw_chain v adj (show v.issue x < v.load by omega) cut)
+    omega
+  · intro later
+    have := v.readWrite x hx (rmw_chain v adj later (positions x hx).1)
+    omega
 
 -- Negative control: a concurrent load may observe the initial counter even
 -- with two successful issuances. Coherence alone cannot imply freshness.
