@@ -273,7 +273,9 @@ const GATE_LEVELS: usize = 8;
 static GATE_STACK: [[AtomicU64; GATE_LEVELS]; MAX_CPUS] =
     [const { [const { AtomicU64::new(NO_TENANT) }; GATE_LEVELS] }; MAX_CPUS];
 static SESSION: AtomicU64 = AtomicU64::new(BOOT_TENANT);
-static NEXT_SESSION: AtomicU64 = AtomicU64::new(BOOT_TENANT + 1);
+#[path = "session_step.rs"]
+mod session_step;
+const _: () = assert!(BOOT_TENANT == 1 && MAX_TENANT == 0xffff_ffff_ffff);
 static CORE_WAITS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -314,13 +316,60 @@ pub fn smt_siblings(cpu: usize) -> usize {
         .count()
 }
 
-/// Start a new tenant session: every later Ring 3 entry and address-space
-/// switch runs as this tenant (fenced from all others). Returns its id.
+// Allocation and publication share one linearization point. Separate fetch
+// and store operations could publish an older ID after a newer launch.
+fn advance_session(slot: &AtomicU64) -> Option<u64> {
+    let mut current = slot.load(Ordering::Acquire);
+    loop {
+        let next = session_step::next(current)?;
+        match slot.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(next),
+            Err(now) => current = now,
+        }
+    }
+}
+
+/// Advance the global fallback identity, or refuse without changing it.
+/// Launchers must still serialize root lifetimes. This does not bind a CPU
+/// to the returned ID in the presence of another concurrent launcher.
+pub fn try_begin_session() -> Option<u64> {
+    advance_session(&SESSION)
+}
+
+/// Bounded boot fixtures only. Fallible launch paths use `try_begin_session`.
 pub fn begin_session() -> u64 {
-    let id = NEXT_SESSION.fetch_add(1, Ordering::AcqRel);
-    assert!(id <= MAX_TENANT, "tenant ids exhausted");
-    SESSION.store(id, Ordering::Release);
-    id
+    try_begin_session().expect("boot session ids exhausted")
+}
+
+#[cfg(test)]
+mod session_tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    fn competing_issuers_exhaust_without_wrap_or_duplicates() {
+        let slot = AtomicU64::new(MAX_TENANT - 512);
+        let mut ids = std::thread::scope(|scope| {
+            let threads: [_; 8] = core::array::from_fn(|_| {
+                scope.spawn(|| {
+                    core::iter::from_fn(|| advance_session(&slot)).collect::<std::vec::Vec<_>>()
+                })
+            });
+            threads
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect::<std::vec::Vec<_>>()
+        });
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(MAX_TENANT - 511..=MAX_TENANT));
+        assert_eq!(advance_session(&slot), None);
+        assert_eq!(slot.load(Ordering::Acquire), MAX_TENANT);
+        for invalid in [0, MAX_TENANT + 1, u64::MAX] {
+            let bad = AtomicU64::new(invalid);
+            assert_eq!(advance_session(&bad), None);
+            assert_eq!(bad.load(Ordering::Acquire), invalid);
+        }
+    }
 }
 
 /// The current session tenant.

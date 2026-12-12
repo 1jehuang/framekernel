@@ -74,43 +74,23 @@ pub fn handle_http_request(
             Ok(pid) => pid,
             Err(_) => return pid_quota_response(),
         };
-        // A fresh tenant session: fenced from whatever ran before (barriers
-        // and SMT core scheduling apply in `hal::percpu::ring3_gate`).
-        let _ = hal::percpu::begin_session();
-        // Execute `/bin/hello` from a forked CoW VFS inside a dedicated isolated PML4.
-        let child_vfs = vfs.fork();
-        let exit_status = if let Ok(elf_bytes) = child_vfs.read_file("/", "/bin/hello") {
-            let saved_pml4 = hal::paging::active_pml4();
-            if let Some(pml4) = hal::paging::create_user_pml4() {
-                hal::paging::switch_pml4(pml4);
-                let st = if let Ok(loaded) = crate::elf::load_elf64(&elf_bytes) {
-                    crate::linux_abi::set_current_process(crate::linux_abi::ProcessContext::new(
-                        child_pid as i64,
-                        child_vfs,
-                    ));
-                    let code = hal::syscall::enter_user_mode(
-                        loaded.entry_rip,
-                        loaded.user_rsp,
-                        crate::linux_abi::handle_syscall,
-                    );
-                    crate::elf::unload_elf(loaded);
-                    let _ = crate::linux_abi::take_current_process();
-                    code
-                } else {
-                    -8
-                };
-                hal::paging::switch_pml4(saved_pml4);
-                st
-            } else {
-                -12
-            }
+        // Synchronous exec owns this root until the response, including all
+        // setup failures. Never return the host process-table handle.
+        let vpid = procs.vpid(child_pid).unwrap_or(0);
+        let exit_status = if vpid == 0 || hal::percpu::try_begin_session().is_none() {
+            -11
         } else {
-            -2
+            exec_hello(vfs, vpid)
         };
+        if procs.exit_process(child_pid, exit_status).is_err()
+            || procs.wait4(0, child_pid as i64) != Ok((child_pid, exit_status))
+        {
+            return String::from("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+        }
         format!(
             "{{\"ok\":{},\"op\":\"exec\",\"pid\":{},\"exit_status\":{}}}",
             exit_status == 0,
-            child_pid,
+            vpid,
             exit_status
         )
     } else {
@@ -121,6 +101,42 @@ pub fn handle_http_request(
         body.len(),
         body
     )
+}
+
+fn exec_hello(vfs: &mut CowVfs, vpid: u64) -> i32 {
+    // Execute `/bin/hello` from a forked CoW VFS inside a dedicated isolated PML4.
+    let child_vfs = vfs.fork();
+    if let Ok(elf_bytes) = child_vfs.read_file("/", "/bin/hello") {
+        let saved_pml4 = hal::paging::active_pml4();
+        if let Some(pml4) = hal::paging::create_user_pml4() {
+            hal::paging::switch_pml4(pml4);
+            let st = if let Ok(loaded) = crate::elf::load_elf64(&elf_bytes) {
+                crate::linux_abi::set_current_process(crate::linux_abi::ProcessContext::new(
+                    vpid as i64,
+                    child_vfs,
+                ));
+                let code = hal::syscall::enter_user_mode(
+                    loaded.entry_rip,
+                    loaded.user_rsp,
+                    crate::linux_abi::handle_syscall,
+                );
+                crate::elf::unload_elf(loaded);
+                let _ = crate::linux_abi::take_current_process();
+                code
+            } else {
+                -8
+            };
+            hal::paging::switch_pml4(saved_pml4);
+            if hal::paging::destroy_user_pml4(pml4).is_err() {
+                return -5;
+            }
+            st
+        } else {
+            -12
+        }
+    } else {
+        -2
+    }
 }
 
 /// Self-test: run a full RFC TCP 3-way handshake + HTTP/1.1 `GET /health` & `POST /fork`
@@ -314,6 +330,23 @@ pub fn selftest() -> Result<(), &'static str> {
         || bounded.fork_process(root) != Err(-crate::proc::EAGAIN)
     {
         return Err("control-plane retained-entry budget");
+    }
+    // Empty fixture: each ENOENT must refund both running and retained
+    // slots. The tenant-local ID restarts, while host IDs keep increasing.
+    let mut sync = ProcessTable::with_limits(1, 1);
+    let mut empty = CowVfs::new(64 * 1024);
+    for _ in 0..3 {
+        let response = handle_http_request(
+            "POST /exec HTTP/1.1\r\n\r\n",
+            &mut sync,
+            &mut empty,
+            &mut rng,
+        );
+        if !response.ends_with(r#"{"ok":false,"op":"exec","pid":3000,"exit_status":-2}"#)
+            || sync.tenant_pid_count(owner) != 0
+        {
+            return Err("control-plane synchronous exec leak or host PID exposure");
+        }
     }
     crate::proc::check_exit_workspace_ownership()
 }

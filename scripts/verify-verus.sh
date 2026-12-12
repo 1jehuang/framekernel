@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/session_step.rs|crates/hal/src/session_step.rs|current >= 0xffff_ffff_ffff {|current > 0xffff_ffff_ffff {|session exceeds 48-bit core owner"
+  "crates/hal/verus/session_step.rs|crates/hal/src/session_step.rs|Some(current + 1)|Some(current)|session ID reused"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|wait_transition(s, limit, 1)|wait_transition(s, limit, 0)|NVMe disable waits for enable instead"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|return bits == 1 - pending;|return bits == 1 - pending \|\| (pending == 1 \&\& bits == 2);|NVMe fatal with RDY clear treated as DMA drain"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|return bits == 1 - pending;|return bits != 2;|NVMe fatal and ready mistaken for healthy"

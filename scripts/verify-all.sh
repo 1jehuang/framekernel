@@ -85,6 +85,7 @@ GATES=(
   "peer-pressure-tests|light|python3 scripts/test-memcg-pressure.py|tenancy"
   "peer-pressure-lean|mem64|scripts/verify-peer-pressure.sh|tenancy"
   "peer-pressure-qemu|std|scripts/run-qemu-memcg-peer.sh|tenancy"
+  "session-chain|mem64|scripts/verify-session-chain.sh|tenancy"
   "scope-review|light|python3 scripts/test-scope-review.py|acceptance-worker"
   "scope-review-lean|mem64|scripts/verify-scope-review.sh|acceptance-worker"
   "serverless-scope-replay|light|python3 scripts/test-serverless-scope.py|acceptance-worker"
