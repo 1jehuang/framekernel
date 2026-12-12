@@ -29,6 +29,7 @@ theorem namespaces (challenge tool batch poll : Nat)
     1 < challenge ∧ challenge < 2147483648 + tool ∧
     2147483648 + tool < 2147483664 + batch ∧
     2147483664 + batch < 2147483680 ∧
-    2147483681 < 2147483700 + poll ∧ 2147483700 + poll < 2^32 := by
+    2147483680 < 2147483681 ∧ 2147483681 < 2147483682 ∧
+    2147483682 < 2147483700 + poll ∧ 2147483700 + poll < 2^32 := by
   omega
 end WorkerBatch

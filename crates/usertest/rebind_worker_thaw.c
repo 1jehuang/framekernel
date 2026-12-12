@@ -101,9 +101,12 @@ static void concurrent_cancel(FILE *tx, FILE *rx, FILE *host) {
     CHECK(fputs(line, host) >= 0);
   }
   CHECK(!fflush(host));
-  CHECK(fputs("{\"type\":\"run_hook\",\"id\":2147483680,\"command\":\"sleep 20 </dev/null >/dev/null 2>&1 & kid=$!; echo $$ $kid > .cancel-pid; wait\","
+  // The peer cannot complete until a post-reap request releases it.
+  CHECK(fputs("{\"type\":\"run_hook\",\"id\":2147483682,\"command\":\"echo $$ > .peer-pid; while ! test -f .release-peer; do sleep .05; done; echo independent-peer-ok\","
+              "\"working_dir\":\"/workspace\",\"timeout_ms\":15000}\n", tx) >= 0 && !fflush(tx));
+  CHECK(fputs("{\"type\":\"run_hook\",\"id\":2147483680,\"command\":\"while ! test -s .peer-pid; do sleep .01; done; read peer < .peer-pid; sleep 20 </dev/null >/dev/null 2>&1 & kid=$!; echo $$ $kid $peer > .cancel-pid; wait\","
               "\"working_dir\":\"/workspace\",\"timeout_ms\":30000}\n", tx) >= 0 && !fflush(tx));
-  int pid = 0, kid = 0;
+  int pid = 0, kid = 0, peer = 0;
   uint64_t deadline = monotonic_ms() + 5000;
   // The original supervisor cannot see writes in the restored CoW tree.
   // A read RPC while the hook runs also witnesses concurrent dispatch.
@@ -115,7 +118,7 @@ static void concurrent_cancel(FILE *tx, FILE *rx, FILE *host) {
                       "\"working_dir\":\"/workspace\"}\n", id, n) > 0 && !fflush(tx));
     CHECK(fgets(line, sizeof line, rx) && strchr(line, '\n'));
     unsigned result = 0;
-    if (sscanf(line, "{\"type\":\"result\",\"id\":%u,\"output\":\"    1\\t%d %d", &result, &pid, &kid) == 3) {
+    if (sscanf(line, "{\"type\":\"result\",\"id\":%u,\"output\":\"    1\\t%d %d %d", &result, &pid, &kid, &peer) == 4) {
       CHECK(result == id && strstr(line, "\"error\":null"));
       break;
     }
@@ -125,12 +128,10 @@ static void concurrent_cancel(FILE *tx, FILE *rx, FILE *host) {
   }
   dprintf(1, "hook pid=%d kid=%d\n", pid, kid);
   CHECK(pid > 0 && kid > 0 && pid != kid && !gone(pid) && !gone(kid));
-  deadline = monotonic_ms() + 5000;
-  CHECK(fputs("{\"type\":\"cancel\",\"id\":2147483680}\n"
-              "{\"type\":\"run_hook\",\"id\":2147483681,\"command\":\"echo cancel-followup-ok\","
-              "\"working_dir\":\"/workspace\",\"timeout_ms\":5000}\n", tx) >= 0 && !fflush(tx));
-  CHECK(fgets(line, sizeof line, rx) && strchr(line, '\n'));
-  CHECK(fputs(line, host) >= 0 && !fflush(host));
+  CHECK(peer > 0 && peer != pid && peer != kid && !gone(peer));
+  uint64_t start = monotonic_ms();
+  deadline = start + 2000;
+  CHECK(fputs("{\"type\":\"cancel\",\"id\":2147483680}\n", tx) >= 0 && !fflush(tx));
   // As session root, reap the exact orphan if group termination left it
   // waitable here. Never signal either PID or consume another task's exit.
   while (monotonic_ms() < deadline && (!gone(pid) || !gone(kid))) {
@@ -146,7 +147,17 @@ static void concurrent_cancel(FILE *tx, FILE *rx, FILE *host) {
   }
   dprintf(1, "after cancel shell gone=%d child gone=%d\n", gone(pid), gone(kid));
   CHECK(monotonic_ms() < deadline && gone(pid) && gone(kid));
-  dprintf(1, "LIVE-CANCEL hook and child gone\n");
+  CHECK(!gone(peer));
+  dprintf(1, "cancel dispatch to reap ms=%llu peer=%d\n",
+          (unsigned long long)(monotonic_ms() - start), peer);
+  CHECK(fputs("{\"type\":\"run_hook\",\"id\":2147483681,\"command\":\"echo go > .release-peer && echo cancel-followup-ok\","
+              "\"working_dir\":\"/workspace\",\"timeout_ms\":5000}\n", tx) >= 0 && !fflush(tx));
+  for (int i = 0; i < 2; ++i) {
+    CHECK(fgets(line, sizeof line, rx) && strchr(line, '\n'));
+    CHECK(fputs(line, host) >= 0 && !fflush(host));
+  }
+  CHECK(gone(peer));
+  dprintf(1, "LIVE-CANCEL hook and child gone, peer completed\n");
 }
 
 // Run inside the restored controller, not its original supervisor. Wait for

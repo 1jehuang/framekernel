@@ -65,24 +65,29 @@ def exchange(stream):
                 type='result', id=rid, output=pending[rid], title=None, metadata=None, images=[], error=None):
             raise ValueError('unexpected or misrouted batch result')
         del pending[rid]
-    row = stream.readline(1024)
-    if len(row) >= 1024 or not row.endswith(b'\n'):
-        raise ValueError('missing cancel follow-up')
-    reply = json.loads(row, object_pairs_hook=unique_fields)
-    if (reply != dict(type='hook_result', id=2147483681, outcome=dict(
-            exit_code=0, stdout='cancel-followup-ok\n', stderr='', timed_out=False))
-            or type(reply['id']) is not int or type(reply['outcome']['exit_code']) is not int
-            or reply['outcome']['timed_out'] is not False):
-        raise ValueError('invalid cancel follow-up')
+    hooks = {2147483681: 'cancel-followup-ok\n', 2147483682: 'independent-peer-ok\n'}
+    while hooks:
+        row = stream.readline(1024)
+        if len(row) >= 1024 or not row.endswith(b'\n'):
+            raise ValueError('missing cancel follow-up or peer result')
+        reply = json.loads(row, object_pairs_hook=unique_fields)
+        rid = reply.get('id') if isinstance(reply, dict) else None
+        if (type(rid) is not int or rid not in hooks or
+                reply != dict(type='hook_result', id=rid, outcome=dict(
+                    exit_code=0, stdout=hooks[rid], stderr='', timed_out=False))
+                or type(reply['outcome']['exit_code']) is not int
+                or reply['outcome']['timed_out'] is not False):
+            raise ValueError('invalid cancel follow-up or peer result')
+        del hooks[rid]
     if stream.read(1):
         raise ValueError('unexpected extra worker response')
-    print('host verified 16 batch reads and cancel follow-up', flush=True)
+    print('host verified 16 batch reads, cancel follow-up and overlapping peer', flush=True)
     print('host verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP and Python Git Node', flush=True)
     print('host verified restored worker RPC ids:', *ids, flush=True)
 
 
 def check_logs(host, serial):
-    match = re.fullmatch(r'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP and Python Git Node\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
+    match = re.fullmatch(r'host verified 16 batch reads, cancel follow-up and overlapping peer\nhost verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP and Python Git Node\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
     if not match:
         raise ValueError('missing host receipt')
     ids = match[1].split()
@@ -93,7 +98,7 @@ def check_logs(host, serial):
     first = re.fullmatch(r'LIVE-RPC controller=([1-9]\d*) id=1 ok', rows[0]) if rows else None
     if not first or rows[1:] != ['REBIND-REAP', 'REBIND-REFUSED-PIPES-INTACT', *(
         f'LIVE-RPC controller={first[1]} id={i} ok' for i in ids),
-            'LIVE-CANCEL hook and child gone', '[memcg] memory.max reached: OOM kill (SIGKILL)',
+            'LIVE-CANCEL hook and child gone, peer completed', '[memcg] memory.max reached: OOM kill (SIGKILL)',
             'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']:
         raise ValueError('guest lifecycle does not match independent host receipt')
 

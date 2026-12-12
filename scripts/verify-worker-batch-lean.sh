@@ -9,11 +9,11 @@ import hashlib, subprocess
 # Manual projection: dictionary entries become unique pairs, membership is
 # checked before deletion. Require review if the Python batch loop changes.
 host = Path('../../scripts/live-worker-host.py').read_text()
-loop = host[host.index('    pending = '):host.index('    row = stream.readline(1024)')]
-if hashlib.sha256(loop.encode()).hexdigest() != '2ea157fd0dd825c98e31b60f991bd6b58801c566f9312741d4fb2c73b58fa9fd':
+loop = host[host.index('    pending = '):host.index('    if stream.read(1):')]
+if hashlib.sha256(loop.encode()).hexdigest() != 'e8c38a9d2803356fd7d476c186499b30b4620cd790e0fd0deb1b6298460280ce':
     raise SystemExit('review batch model against the host checker')
 guest = Path('../../crates/usertest/rebind_worker_thaw.c').read_bytes()
-if hashlib.sha256(guest).hexdigest() != 'e8fc862eecd13f1d1416d8f1472f99172670eed5a3cd44a0ffcabfd28a947368':
+if hashlib.sha256(guest).hexdigest() != '3e8c48e4c16af7c5fafd64a28b4b55e617f75a00f9c3f6708363dc2bea2b9291':
     raise SystemExit('review guest RPC namespaces against Lean bounds')
 p = Path('RkProofs/WorkerBatch.lean')
 subprocess.run(['lean', '-DwarningAsError=true', str(p)], check=True)

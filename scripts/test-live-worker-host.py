@@ -30,8 +30,12 @@ def batch():
         images=[], error=None)).encode() + b'\n' for i in reversed(range(16)))
 
 
-FOLLOW = json.dumps(dict(type='hook_result', id=2147483681, outcome=dict(
+RELEASE = json.dumps(dict(type='hook_result', id=2147483681, outcome=dict(
     exit_code=0, stdout='cancel-followup-ok\n', stderr='', timed_out=False))).encode() + b'\n'
+
+
+PEER = RELEASE.replace(b'2147483681', b'2147483682').replace(b'cancel-followup-ok', b'independent-peer-ok')
+FOLLOW = RELEASE + PEER
 
 
 def transcript(ids, output='    1\tframekernel-read-peer\n'):
@@ -42,11 +46,11 @@ def transcript(ids, output='    1\tframekernel-read-peer\n'):
 
 class HostChallenge(unittest.TestCase):
     def test_restored_quota_after_replies(self):
-        receipt = 'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP and Python Git Node\nhost verified restored worker RPC ids: 2 3 4 5\n'
+        receipt = 'host verified 16 batch reads, cancel follow-up and overlapping peer\nhost verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP and Python Git Node\nhost verified restored worker RPC ids: 2 3 4 5\n'
         rows = ['LIVE-RPC controller=120 id=1 ok', 'REBIND-REAP',
                 'REBIND-REFUSED-PIPES-INTACT',
                 *(f'LIVE-RPC controller=120 id={i} ok' for i in range(2, 6)),
-                'LIVE-CANCEL hook and child gone', '[memcg] memory.max reached: OOM kill (SIGKILL)',
+                'LIVE-CANCEL hook and child gone, peer completed', '[memcg] memory.max reached: OOM kill (SIGKILL)',
                 'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']
         check_logs(receipt, '\r\n'.join(rows))
         for invalid in ('2', '1', '05', '2147483648'):
@@ -84,9 +88,15 @@ class HostChallenge(unittest.TestCase):
             with patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
                 exchange(Peer(transcript(range(2, 6)) + bad + batch() + FOLLOW))
 
+    def test_peer_can_reply_first(self):
+        with patch('secrets.randbelow', side_effect=range(4)):
+            exchange(Peer(transcript(range(2, 6)) + tools(2) + batch() + PEER + RELEASE))
+
     def test_batch_and_cancel_controls(self):
         valid = batch() + FOLLOW
-        for bad in (batch(), valid + FOLLOW, valid.replace(b'batch-0-end', b'batch-1-end'),
+        for bad in (batch(), batch() + PEER, batch() + RELEASE, batch() + PEER * 2,
+                    batch() + RELEASE * 2, valid.replace(b'independent-peer-ok', b'wrong'),
+                    valid + FOLLOW, valid.replace(b'batch-0-end', b'batch-1-end'),
                     valid.replace(b'2147483664', b'2147483665'),
                     valid.replace(b'2147483681', b'2147483680'),
                     valid.replace(b'"exit_code": 0', b'"exit_code": false'),
