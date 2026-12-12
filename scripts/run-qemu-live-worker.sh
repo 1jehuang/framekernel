@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Private version of the xboot guest fixture layout. Consume a prebuilt
-# RK_REQUIRE_IOMMU=0 EFI, never rebuild/overwrite shared snapshot inputs.
+# EFI (host mode requires VT-d and a firmware quota), never rebuild/overwrite shared snapshot inputs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${PEER_EFI:?select an EFI explicitly or use run-qemu-live-worker-revision.sh}"
@@ -21,6 +21,8 @@ fixture=live_worker_thaw
 program=snap_xboot
 cflags=()
 net=(-nic none)
+iommu=()
+machine=q35
 case "${LIVE_TRANSPORT:-internal}" in
   internal) ;;
   portable) cflags=(-DPORTABLE_PROBE) ;;
@@ -28,6 +30,8 @@ case "${LIVE_TRANSPORT:-internal}" in
     [[ ${LIVE_SMP:-1} == 1 ]] || { echo 'footprint census requires exactly one vCPU' >&2; exit 2; }
     cflags=(-DFOOTPRINT_PROBE) ;;
   host)
+    machine=q35,kernel-irqchip=split
+    iommu=(-device intel-iommu,aw-bits=48,intremap=on)
     fixture=rebind_worker_thaw; program=snap_host_worker; cflags=(-DHOST_WORKER_PROBE)
     # Short socket path in a mode-0700 directory. No host TCP listener or
     # hostfwd, no default slirp egress. Only the one guestfwd is reachable.
@@ -56,6 +60,22 @@ fi
 if [[ ${LIVE_TRANSPORT:-internal} == portable ]]; then
   python3 scripts/ovmf-set-var.py "$vars" "$D/vars.fd" RkSnapKey \
     5a1d0c3e-7b2f-4e8a-9c61-2f4b8d0e7a13 3 "$(printf 'a5%.0s' {1..32})"
+elif [[ ${LIVE_TRANSPORT:-internal} == host ]]; then
+  # The very same image must refuse unprovisioned firmware before handoff.
+  cp "$vars" "$D/absent.fd"
+  missing_rc=0
+  timeout 30 qemu-system-x86_64 -machine "$machine" "${iommu[@]}" -enable-kvm -cpu host -m 1G \
+    -nic none -nographic -serial stdio -monitor none \
+    -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$D/absent.fd" \
+    -drive format=raw,file=fat:rw:"$D/esp" -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -no-reboot > "$D/missing-quota.log" 2>&1 || missing_rc=$?
+  if [[ $missing_rc != 35 ]] || ! grep -Fq 'UEFI handoff failed: RkMemMax required' "$D/missing-quota.log"; then
+    tail -20 "$D/missing-quota.log" >&2
+    exit 1
+  fi
+  # 512 MiB, little-endian bytes. Host probe builds reject missing quotas.
+  python3 scripts/ovmf-set-var.py "$vars" "$D/vars.fd" RkMemMax \
+    5a1d0c3e-7b2f-4e8a-9c61-2f4b8d0e7a13 3 0000002000000000
 else
   cp "$vars" "$D/vars.fd"
 fi
@@ -64,12 +84,15 @@ sha256sum "$D/esp/EFI/BOOT/BOOTX64.EFI" "$D/root.tar" "$code" "$vars" > "$D/inpu
 # can change again during boot. Keep those identities distinct.
 (cd "$D" && sha256sum vars.fd > firmware-vars.before-boot.sha256)
 rc=0
-scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp "${LIVE_SMP:-1}" -m "${PEER_RAM:-$ram}" "${net[@]}" -nographic -serial stdio -monitor none \
+scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine "$machine" "${iommu[@]}" -enable-kvm -cpu host -smp "${LIVE_SMP:-1}" -m "${PEER_RAM:-$ram}" "${net[@]}" -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$D/vars.fd" \
   -drive format=raw,file=fat:rw:"$D/esp" -drive file="$D/nvme.img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
 if [[ $program == snap_host_worker ]]; then
+  grep -Eq 'IOMMU: VT-d unit 0 .* translating' "$D/serial.log"
+  grep -Fq "interrupt remapping on (" "$D/serial.log"
+  grep -Fq 'memcg launch quota: 131072 frames' "$D/serial.log"
   wait "$client" || { cat "$D/host.log"; exit 1; }
   python3 scripts/live-worker-host.py --check "$D/host.log" "$D/serial.log"
   cat "$D/host.log"

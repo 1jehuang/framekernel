@@ -98,6 +98,9 @@ SITES = {
         if let hal::boot::MemQuotaSource::Rejected(why) = info.mem_quota {
             return Err(why);
         }
+        if cfg!(feature = "require-mem-quota") && matches!(info.mem_quota, hal::boot::MemQuotaSource::None) {
+            return Err("RkMemMax required");
+        }
         """,
         """
         let exit_status = unsafe { (bs.exit_boot_services)(image_handle, map_key) };
@@ -246,7 +249,10 @@ def normalize(source):
             if token.count('/*') != 1 or not token.endswith('*/'):
                 raise ValueError('nested or unclosed comment requires review')
             continue
-        tokens.append('""' if token.startswith('"') else token)
+        # Feature names are policy inputs, not diagnostic strings.
+        if token.startswith('"') and tokens[-2:] != ['feature', '=']:
+            token = '""'
+        tokens.append(token)
     return ' ' + ' '.join(tokens) + ' '
 
 
@@ -270,7 +276,7 @@ def check(path, source):
         start = pos + len(pattern) - 1
     # Reject extra writes, shadow bindings and alternative successful exits.
     for term, expected in {
-        UEFI: {'info': 7, 'mem_quota': 2, 'Ok (': 1, 'load_mem_quota': 2},
+        UEFI: {'info': 8, 'mem_quota': 3, 'Ok (': 1, 'load_mem_quota': 2},
         BOOT: {'boot_info': 8},
         KERNEL: {'mem_quota': 1, 'LAUNCH_MEM_QUOTA . store': 1, 'let boot_info': 0},
         HAL: {'pub const PAGE_SIZE: u64 = 4096;': 1,
@@ -282,6 +288,8 @@ def check(path, source):
 
 
 MUTANTS = [
+    (UEFI, 'feature = "require-mem-quota"', 'feature = "unrelated"'),
+    (UEFI, 'cfg!(feature = "require-mem-quota")', 'false'),
     (UEFI, 'Rejected("RkMemMax runtime services unavailable")', 'None'),
     (UEFI, 'Rejected("RkMemMax read failed")', 'None'),
     (UEFI, 'Rejected("RkMemMax is not 8 bytes")', 'None'),

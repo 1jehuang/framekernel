@@ -15,7 +15,8 @@ kernel = { path = "../kernel" }
 
 [features]
 exit-frame-probe = ["kernel/exit-frame-probe"]
-host-worker-probe = ["kernel/host-worker-probe", "xboot-principal"]
+require-mem-quota = []
+host-worker-probe = ["kernel/host-worker-probe", "xboot-principal", "require-mem-quota"]
 retained-probe = ["kernel/retained-probe", "xboot-principal"]
 memcg-peer-probe = ["kernel/memcg-peer-probe"]
 xboot-principal = ["kernel/xboot-principal"]

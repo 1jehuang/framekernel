@@ -302,6 +302,11 @@ pub unsafe fn exit_boot_services_and_collect_info(
     if let hal::boot::MemQuotaSource::Rejected(why) = info.mem_quota {
         return Err(why);
     }
+    if cfg!(feature = "require-mem-quota")
+        && matches!(info.mem_quota, hal::boot::MemQuotaSource::None)
+    {
+        return Err("RkMemMax required");
+    }
 
     // Locate ACPI RSDP (prefer ACPI 2.0, fallback to 1.0) through the
     // Verus-proved `hal::boot::{config_table_count, rsdp_scan_step,
