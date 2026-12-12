@@ -17,6 +17,51 @@ class PressureEvidence(unittest.TestCase):
     def test_complete(self):
         self.assertTrue(check(self.rows))
 
+    def launch_rows(self, peer=2, victim=3, vt=5, pt=6, cycles=7, bound=8):
+        samples = [row.replace('peer=2 victim=1', f'peer={peer} victim={victim}')
+                   .replace('cycles=7 bound=8', f'cycles={cycles} bound={bound}')
+                   for row in self.rows[:3]]
+        return samples + self.rows[3:5] + [
+            f'[memcg-peer] PASS victim_tenant={vt} domain={victim} peer_tenant={pt} '
+            f'domain={peer} held_frames=1 unchanged_peer_kills=0']
+
+    def test_launch_domains(self):
+        rows = self.launch_rows()
+        self.assertTrue(check(rows, require_launch_domains=True))
+        for peer, victim in ((2, 1), (3, 2), (4, 3), (2, 4)):
+            with self.subTest(peer=peer, victim=victim):
+                other = self.launch_rows(peer, victim)
+                self.assertFalse(check(other, require_launch_domains=True))
+                for i in (0, 1, 2, -1):
+                    mixed = rows.copy()
+                    mixed[i] = other[i]
+                    self.assertFalse(check(mixed, require_launch_domains=True))
+
+    def test_launch_tenant_order_and_u64_limits(self):
+        maximum = (1 << 64) - 1
+        tenant_max = (1 << 48) - 1  # Core scheduler IDs are narrower than counters.
+        rows = self.launch_rows(vt=tenant_max - 1, pt=tenant_max, cycles=maximum - 1, bound=maximum)
+        self.assertTrue(check(rows, require_launch_domains=True))
+        for vt, pt in ((0, 6), (1, 6), (5, 0), (5, 5), (6, 5),
+                       (5, tenant_max + 1), (5, maximum + 1)):
+            with self.subTest(vt=vt, pt=pt):
+                self.assertFalse(check(self.launch_rows(vt=vt, pt=pt), require_launch_domains=True))
+        self.assertFalse(check(self.launch_rows(bound=maximum + 1), require_launch_domains=True))
+
+    def test_launch_oversized_numbers_return_false(self):
+        rows = self.launch_rows()
+        for i in (0, -1):
+            tokens = rows[i].split()
+            for j, token in enumerate(tokens):
+                field, sep, _ = token.partition('=')
+                if not sep:
+                    continue
+                for value in (str(1 << 64), '9' * 5000):
+                    with self.subTest(row=i, token=j, field=field, digits=len(value)):
+                        bad = rows.copy()
+                        bad[i] = ' '.join(tokens[:j] + [f'{field}={value}'] + tokens[j+1:])
+                        self.assertFalse(check(bad, require_launch_domains=True))
+
     def test_reap_requires_sigkill(self):
         for i, line in ((3, self.rows[3].replace('SIGKILL', 'SIGTERM')),
                         (4, 'MEMCG-LAUNCH-KILLED'), (4, self.rows[4].replace('0x9', '0xf'))):
@@ -65,6 +110,8 @@ class PressureEvidence(unittest.TestCase):
         rows = (Path(__file__).resolve().parents[1] / 'docs/evidence' /
                 'memcg-peer-333e83f/events.txt').read_text().splitlines()
         self.assertTrue(check(rows, True, True))
+        self.assertTrue(check(rows))
+        self.assertFalse(check(rows, require_launch_domains=True))
         current = next(i for i, row in enumerate(rows) if row.startswith('MEMCG-PEER-CURRENT'))
         weight = next(i for i, row in enumerate(rows) if row.startswith('MEMCG-PEER-WEIGHT'))
         readback = next(i for i, row in enumerate(rows) if row.startswith('MEMCG-PEER-READBACK'))
