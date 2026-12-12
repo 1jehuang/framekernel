@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pin NVMe teardown wiring, not hardware behavior or initialization polling.
+"""Pin NVMe initialization and teardown wiring, not hardware behavior.
 
-Compare complete driver items so an extra return, shadowed acknowledgement
+Compare driver items and the initialization sequence so an extra return, shadowed acknowledgement
 or unconditional free cannot pass a call-order check. Review changes against
 the retirement model before updating these contracts.
 """
@@ -10,6 +10,90 @@ from pathlib import Path
 import re
 
 SOURCE = Path(__file__).resolve().parents[1] / 'crates/hal/src/nvme.rs'
+WRAPPER = """#[cfg(any(test, target_os = "uefi", target_os = "none"))]
+fn wait_disabled(limit: u32, mut status: impl FnMut() -> u32) -> bool {
+    plan::wait_disabled(&mut status, limit)
+}"""
+INIT_PREFIX = """fn init_with(dev: &PciDevice, want_irq: bool) -> Result<Self, &'static str> {
+    if !dev.is_nvme() || dev.bar0 == 0 {
+        return Err("not a valid NVMe PCIe device");
+    }
+    let claim = ControllerClaim::acquire(dev)?;
+    crate::iommu::attach(dev)?;
+    pci::enable_bus_master(dev);
+    let bar0 = crate::phys::p2v(dev.bar0);
+    let dstrd = unsafe {
+        let cap = core::ptr::read_volatile(bar0 as *const u64);
+        let dstrd = (cap >> 32) & 0xF;
+        let cc = core::ptr::read_volatile((bar0 + 0x14) as *const u32);
+        if (cc & 1) != 0 {
+            core::ptr::write_volatile((bar0 + 0x14) as *mut u32, cc & !1);
+        }
+        if !super::wait_disabled(5_000_000, || {
+            core::ptr::read_volatile((bar0 + 0x1C) as *const u32)
+        }) {
+            return Err("NVMe controller did not disable before queue setup");
+        }
+        dstrd
+    };
+    if super::nvme_doorbell_offset(1, true, dstrd).is_none() {
+        return Err("NVMe CAP.DSTRD places doorbells outside admitted window");
+    }
+    let mut bulk = alloc::vec::Vec::new();
+    bulk.try_reserve_exact(BULK_PAGES)
+        .map_err(|_| "OOM reserving NVMe bounce frame handles")?;
+    let [asq, acq, iosq, iocq, dma_buf, prp_list] =
+        super::acquire_initial_frames(mm::alloc_frame, mm::dealloc_frame)
+            .ok_or("OOM allocating NVMe controller frames")?;
+    let mut me = Self {
+        claim: Some(claim),
+        bar0,
+        dstrd,
+        guard: CommandGuard::default(),
+        retired_probe: None,
+        admin: QueuePair::new(0, asq, acq),
+        io: QueuePair::new(1, iosq, iocq),
+        dma_buf,
+        bulk,
+        prp_list,
+        dev: *dev,
+        io_irq_capable: false,
+    };
+    for f in [
+        &me.admin.sq,
+        &me.admin.cq,
+        &me.io.sq,
+        &me.io.cq,
+        &me.dma_buf,
+        &me.prp_list,
+    ] {
+        crate::iommu::map_dma(dev, f, true)?;
+    }
+    while me.bulk.len() < BULK_PAGES {
+        let Some(f) = mm::alloc_frame() else { break };
+        if crate::iommu::map_dma(dev, &f, true).is_err() {
+            if !release_unreferenced_frame(dev, f) {
+                core::mem::forget(me.claim.take());
+                return Err("NVMe failed bounce mapping not revoked");
+            }
+            break;
+        }
+        me.bulk.push(f);
+    }
+    let aqa = (((QUEUE_DEPTH - 1) as u32) << 16) | ((QUEUE_DEPTH - 1) as u32);
+    let cc: u32 = 1 | (6 << 16) | (4 << 20);
+    unsafe {
+        core::ptr::write_volatile((bar0 + 0x24) as *mut u32, aqa);
+        core::ptr::write_volatile((bar0 + 0x28) as *mut u64, me.admin.sq.addr());
+        core::ptr::write_volatile((bar0 + 0x30) as *mut u64, me.admin.cq.addr());
+        core::ptr::write_volatile((bar0 + 0x14) as *mut u32, cc);
+        if !super::plan::wait_enabled(
+            &mut || core::ptr::read_volatile((bar0 + 0x1C) as *const u32),
+            5_000_000,
+        ) {
+            return Err("NVMe controller failed to become ready");
+        }
+    }"""
 CONTRACTS = (
     """impl Drop for ControllerClaim {
     fn drop(&mut self) {
@@ -85,36 +169,72 @@ def tokens(text):
     return [t for t in TOKEN.findall(text) if not t.startswith(('//', '/*'))]
 
 
-def driver_items(source):
+def items(source, offset=0):
     spans = [m for m in TOKEN.finditer(source) if not m.group().startswith(('//', '/*'))]
-    stream = [m.group() for m in spans]
-    starts = [i for i, t in enumerate(stream)
-              if t == 'mod' and stream[i:i+3] == ['mod', 'driver', '{']]
-    if len(starts) != 1:
-        raise ValueError('expected one NVMe driver module')
-    start = starts[0] + 3
-    depth = 0
-    for i in range(start, len(stream)):
-        t = stream[i]
+    start = depth = 0
+    for i, span in enumerate(spans):
+        t = span.group()
         depth += (t == '{') - (t == '}')
         if depth < 0:
-            return
+            raise ValueError('unexpected closing brace')
         if depth == 0 and t in (';', '}'):
-            yield stream[start:i+1], spans[start].start(), spans[i].end()
+            yield ([m.group() for m in spans[start:i+1]],
+                   offset + spans[start].start(), offset + span.end())
             start = i + 1
-    raise ValueError('unterminated NVMe driver')
+    if depth:
+        raise ValueError('unterminated item')
+
+
+def children(source, span):
+    _, a, b = span
+    opening = next(m.end() for m in TOKEN.finditer(source, a, b) if m.group() == '{')
+    return list(items(source[opening:b-1], opening))
+
+
+def unique(spans, signature):
+    prefix = tokens(signature)
+    matches = [span for span in spans if any(
+        span[0][i:i+len(prefix)] == prefix for i, t in enumerate(span[0])
+        if t == prefix[0] and '{' not in span[0][:i])]
+    if len(matches) != 1:
+        raise ValueError(f'expected one {signature}')
+    return matches[0]
 
 
 def check(source):
-    items = [item for item, _, _ in driver_items(source)]
+    root = list(items(source))
+    wrapper = unique(root, 'fn wait_disabled')
+    if wrapper[0] != tokens(WRAPPER):
+        raise ValueError('expected exact wait_disabled adapter')
+    driver = children(source, unique(root, 'mod driver'))
+    methods = children(source, unique(driver, 'impl NvmeController'))
+    init = unique(methods, 'fn init_with')
+    prefix = tokens(INIT_PREFIX)
+    if init[0][:len(prefix)] != prefix:
+        raise ValueError('expected disable, queue programming and enable acknowledgement')
+    checked = [wrapper, init]
     for contract in CONTRACTS:
         expected = tokens(contract)
         prefix = expected[:4 if expected[0] == 'impl' else 2]
-        if [item for item in items if item[:len(prefix)] == prefix] != [expected]:
+        matches = [span for span in driver if span[0][:len(prefix)] == prefix]
+        if len(matches) != 1 or matches[0][0] != expected:
             raise ValueError(f"expected exact production {' '.join(prefix)} in {SOURCE.name}")
+        checked.extend(matches)
+    return checked
 
 
 def mutations():
+    yield 'plan::wait_disabled(&mut status, limit)', 'true'
+    yield 'plan::wait_disabled(&mut status, limit)', 'plan::wait_enabled(&mut status, limit)'
+    yield 'super::wait_disabled(5_000_000', 'super::wait_disabled(0'
+    yield 'if !super::wait_disabled', 'if super::wait_disabled'
+    yield '(bar0 + 0x1C)', '(bar0 + 0x14)'
+    yield 'let aqa =', 'return Ok(me); let aqa ='
+    yield 'if !super::plan::wait_enabled', 'if super::plan::wait_enabled'
+    yield 'super::plan::wait_enabled(', 'super::plan::wait_disabled('
+    yield 'return Err("NVMe controller failed to become ready");', ''
+    yield 'return Err("NVMe controller did not disable before queue setup");', ''
+    yield 'let dstrd = unsafe {', 'unsafe { core::ptr::write_volatile((bar0 + 0x24) as *mut u32, 0); } let dstrd = unsafe {'
     yield '.fetch_and(', '.fetch_or('
     yield 'cc & !1', 'cc | 1'
     yield 'self.bar0 + 0x1C', 'self.bar0 + 0x14'
@@ -135,12 +255,11 @@ def mutations():
 
 
 def selftest(source):
-    contracts = [tokens(c) for c in CONTRACTS]
-    ranges = [(a, b) for item, a, b in driver_items(source) if item in contracts]
+    ranges = [(a, b) for _, a, b in check(source)]
     count = 0
     for old, new in mutations():
         # Exercise each repeated site independently (both quarantine paths,
-        # and all three revocation loops/branches). Ignore unrelated init code.
+        # and all three revocation loops/branches).
         pattern = re.compile(re.escape(old))
         matches = [m for a, b in ranges for m in pattern.finditer(source, a, b)]
         if not matches:
@@ -153,7 +272,7 @@ def selftest(source):
                 count += 1
             else:
                 raise ValueError(f'mutation survived at {match.start()}: {old} -> {new}')
-    print(f'NVMe Drop: rejected {count} mutations')
+    print(f'NVMe init, Drop: rejected {count} mutations')
 
 
 if __name__ == '__main__':
@@ -166,5 +285,5 @@ if __name__ == '__main__':
         if args.selftest:
             selftest(source)
     except ValueError as error:
-        raise SystemExit(f'NVMe Drop: {error}')
-    print('NVMe Drop and frame release contracts OK')
+        raise SystemExit(f'NVMe init, Drop: {error}')
+    print('NVMe init, Drop and frame release contracts OK')
