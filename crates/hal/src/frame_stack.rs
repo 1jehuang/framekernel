@@ -64,6 +64,8 @@ pub fn contains(stack: &[u64], len: usize, addr: u64) -> bool {
         distinct(final(stack)@, *final(len) as int),
         r == (!holds(old(stack)@, *old(len) as int, addr) && *old(len) < old(stack)@.len()),
         r ==> *final(len) == *old(len) + 1,
+        // Preserve LIFO order and leave even inactive slots untouched.
+        r ==> final(stack)@ == old(stack)@.update(*old(len) as int, addr),
         !r ==> final(stack)@ == old(stack)@ && *final(len) == *old(len),
         forall|a: u64| holds(final(stack)@, *final(len) as int, a)
             <==> (holds(old(stack)@, *old(len) as int, a) || (r && a == addr)),
@@ -97,6 +99,7 @@ pub fn push(stack: &mut [u64], len: &mut usize, addr: u64) -> bool {
         match r {
             None => *old(len) == 0 && *final(len) == 0,
             Some(a) => *final(len) + 1 == *old(len)
+                && a == stack@[*old(len) as int - 1]
                 && holds(stack@, *old(len) as int, a)
                 && !holds(stack@, *final(len) as int, a)
                 && forall|b: u64| b != a ==> (holds(stack@, *final(len) as int, b)
