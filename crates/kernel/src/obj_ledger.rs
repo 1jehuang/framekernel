@@ -144,7 +144,9 @@ impl Used {
 
     /// Limited charge: commit `charge_step(cur, n, max)` by CAS, or fail
     /// with nothing charged. Verus: on success hands out a `held` token of
-    /// `n`, committed from a value `cur` with `cur + n <= max`.
+    /// `n`, committed from a value `cur` with `cur + n <= max`. Failure
+    /// requires an actual observation that would exceed the limit, even
+    /// after a spurious weak CAS failure. Usage can change before return.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         with -> held: Tracked<Option<objledger_sm::held>>
         requires self.wf()
@@ -156,15 +158,21 @@ impl Used {
     pub fn try_add(&self, max: u64, n: u64) -> bool {
         #[cfg(verus_keep_ghost)]
         proof_decl! { let tracked mut hd: Option<objledger_sm::held> = None; }
+        // Snapshot the ledger token independently of the executable retry cursor.
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost mut observed: nat = 0; }
         // x86: plain MOV; Acquire pairs with the Release half of other
         // CPUs' committing RMWs (TSO: free).
-        let mut cur = atomic_op!(&self.used => load() @ Acquire; ghost g => {});
+        let mut cur = atomic_op!(&self.used => load() @ Acquire; ghost g => {
+            observed = g.value();
+        });
         let ok;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant_except_break
-                self.wf(), hd is None,
+                self.wf(), hd is None, cur as nat == observed,
             ensures
                 self.wf(),
+                ok == (observed + n as nat <= max as nat),
                 ok == hd is Some,
                 ok ==> hd->0.instance_id() == self.sm().id() && hd->0.count() == n as nat,
         ))]
@@ -183,6 +191,8 @@ impl Used {
                 if r is Ok {
                     let tracked h = self.inst.borrow().charge_limited(n as nat, max as nat, &mut g);
                     hd = Some(h);
+                } else {
+                    observed = g.value();
                 }
             }) {
                 Ok(_) => {
