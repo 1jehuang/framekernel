@@ -123,6 +123,84 @@ pub proof fn lemma_import_clock_pair(host: u64, guest: u64, src: Option<u64>,
     lemma_thaw_exact(wsub(host, guest), host, wadd(host, frozen), active);
 }
 
+/// Non-overlapping live suspensions between import and observation.
+pub open spec fn ordered(host: u64, steps: Seq<(u64, u64)>, now: u64) -> bool
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        host <= now
+    } else {
+        let (f, n) = steps.last();
+        f <= n && n <= now && ordered(host, steps.drop_last(), f)
+    }
+}
+
+/// Independent, unbounded accounting, not a sum of wrapping clock offsets.
+#[verifier::opaque]
+pub open spec fn paused(steps: Seq<(u64, u64)>) -> int
+    decreases steps.len(),
+{
+    if steps.len() == 0 {
+        0
+    } else {
+        let (f, n) = steps.last();
+        paused(steps.drop_last()) + (n as int - f)
+    }
+}
+
+pub proof fn lemma_pause_budget(host: u64, steps: Seq<(u64, u64)>, now: u64)
+    requires ordered(host, steps, now),
+    ensures 0 <= paused(steps) <= now as int - host,
+        steps.len() == 0 ==> paused(steps) == 0,
+        steps.len() > 0 ==> paused(steps) == paused(steps.drop_last())
+            + steps.last().1 - steps.last().0,
+    decreases steps.len(),
+{
+    reveal(paused);
+    if steps.len() > 0 {
+        lemma_pause_budget(host, steps.drop_last(), steps.last().0);
+    }
+}
+
+/// Across arbitrarily many suspensions after import, the BOOTTIME lead
+/// grows by exactly the total paused time. No active interval is lost and
+/// neither displayed clock wraps if the final BOOTTIME fits.
+#[verifier::spinoff_prover]
+pub proof fn lemma_import_chain(host: u64, guest: u64, src: Option<u64>,
+    steps: Seq<(u64, u64)>, now: u64)
+    requires ordered(host, steps, now),
+        boot_start(host, guest, src) as int + now - host <= u64::MAX,
+    ensures ({
+        let start = boot_start(host, guest, src);
+        let boot = wsub(now, wsub(host, start));
+        let mono = wsub(now, chain(wsub(host, guest), steps));
+        mono >= guest && boot >= mono
+            && boot == start as int + now - host
+            && mono == guest as int + now - host - paused(steps)
+            && boot as int - mono == start as int - guest + paused(steps)
+    }),
+    decreases steps.len(),
+{
+    lemma_pause_budget(host, steps, now);
+    let elapsed = (now - host) as u64;
+    assert(wadd(host, elapsed) == now);
+    lemma_import_clock_pair(host, guest, src, 0, elapsed);
+    assert(wsub(now, wsub(host, guest)) == guest as int + now - host);
+    if steps.len() > 0 {
+        let (f, n) = steps.last();
+        let prefix = steps.drop_last();
+        lemma_pause_budget(host, prefix, f);
+        lemma_import_chain(host, guest, src, prefix, f);
+        let lag = chain(wsub(host, guest), prefix);
+        let dt = (now - n) as u64;
+        assert(wadd(n, dt) == now);
+        assert(wsub(f, lag) as int + dt <= u64::MAX);
+        lemma_thaw_exact(lag, f, n, dt);
+    } else {
+        assert(chain(wsub(host, guest), steps) == wsub(host, guest));
+    }
+}
+
 } // verus!
 
 /// A process's `CLOCK_MONOTONIC` at host monotonic time `host_ns`, given its
