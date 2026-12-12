@@ -28,7 +28,7 @@ T=(cancel stepSpec_injective never_converge mix_injective mix_cancel thawRng_eq 
    child_differs_parent fork_differs_parent children_diverge thaw_resumes_exact thaw_no_drift
    thaw_monotone chain_resumes may_thaw_owner_only live_resolve_iff live_deny_iff goodS_step restore_only_own
    respectS consistentS sni_gen snapshot_preserves_good snapshot_noninterference
-   restore_child_reseeded fork_child_reseeded fork_siblings_distinct freeze_restore_clock slot_step slot_run restore_after_trace snapshot_facts_pinned)
+   restore_child_reseeded fork_child_reseeded fork_siblings_distinct freeze_restore_clock allocation_iff retired_retries slot_step slot_run restore_after_trace snapshot_facts_pinned)
 ax=$(printf 'import RkProofs.RustSnapshot\n%s\n' \
   "$(for t in "${T[@]}"; do echo "#print axioms FormLang.RustSnapshot.$t"; done)" | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[snapshot-lean] FAIL: sorry/error"; exit 1; fi
@@ -40,11 +40,11 @@ if grep -o 'axioms: \[[^]]*\]' <<<"$ax" | tr -d '[]' | tr ',' '\n' | sed 's/axio
 
 echo "[snapshot-lean] mutants (each must break the Lean link)"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/RkProofs" "$tmp/k/linux_abi/tasks"
+mkdir -p "$tmp/RkProofs" "$tmp/k/linux_abi/tasks/live_snapshot"
 cp -r "$LEAN/.lake/packages/form-lang/.lake/build/lib/lean/." "$tmp/"
 cp "$LEAN/.lake/build/lib/lean/RkProofs/"*.olean "$tmp/RkProofs/"
 cp "$LEAN/RkProofs/RustSnapshot.lean" "$tmp/RkProofs/"
-FILES=(snap_scope.rs clock_resync.rs rng_core.rs rng.rs snapshot.rs linux_abi/tasks/live_snapshot.rs)
+FILES=(snap_scope.rs clock_resync.rs rng_core.rs rng.rs snapshot.rs linux_abi/tasks/live_snapshot.rs linux_abi/tasks/live_snapshot/image_io.rs)
 reset_k() { local f; for f in "${FILES[@]}"; do cp "$KSRC/$f" "$tmp/k/$f"; done; }
 build() {  # 0 = proofs hold, 1 = proof broken, 2 = extractor rejected
   KERNEL_SRC_DIR="$tmp/k" SNAPSHOT_LEAN_OUT="$tmp/RkProofs/RustSnapshotGen.lean" \
@@ -61,6 +61,8 @@ echo "[snapshot-lean] control compiles in sandbox"
 # Kani harness pinned into snapshotFacts; its semantic mutant is the may_thaw one below:
 #   kani:snapshot.rs:restore_owner_only_thaw
 mutants=(
+  'snap_scope.rs|s/if retired .* count >= limit {/if count >= limit {/|late importer bypasses retirement'
+  'snap_scope.rs|s/count >= limit {/count > limit {/|admit one beyond table quota'
   'clock_resync.rs|s/    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns))/    src_lag.wrapping_add(now_ns)/|thaw lag ignores the freeze time (clock jumps)'
   'clock_resync.rs|/^pub const fn guest_mono/,/^}/s/wrapping_sub(mono_lag)/wrapping_add(mono_lag)/|guest clock adds the lag'
   'rng.rs|s/^        rng_core::reseed_mix(&mut self.state, e, self.fork_epoch);$//|fork/thaw drops the entropy reseed (child replays parent)'
@@ -73,6 +75,10 @@ mutants=(
 # These are production wiring checks. Rejection must happen during extraction,
 # not as a side effect of a later Lean build failure.
 source_guards=(
+  'linux_abi/tasks/live_snapshot.rs|s/table.retired = true;/table.retired = false;/|drain without retirement'
+  'linux_abi/tasks/live_snapshot.rs|s/alloc(self.retired,/alloc(false,/|allocate in detached store'
+  'linux_abi/tasks/live_snapshot.rs|/let Some((id, epoch)) = snaps.allocate()/,+1s/Return(-ENOSPC)/Return(0)/|false success on freeze refusal'
+  'linux_abi/tasks/live_snapshot/image_io.rs|/let Some((id, epoch)) = snaps.allocate()/,+2s/Err(-ENOSPC)/Ok(0)/|false success on import refusal'
   'linux_abi/tasks/live_snapshot.rs|s/let snap = match snaps.resolve(id, cur.pid)/let snap = match snaps.resolve(id, 0)/|thaw resolves as another caller'
   'linux_abi/tasks/live_snapshot.rs|/fn thaw(/,/^}/s/let Some(store) = s.life.snapshots.clone()/let Some(store) = Some(Store::new())/|thaw selects an unrelated store'
   'linux_abi/tasks/live_snapshot.rs|/fn thaw(/,/^}/ { /let Some(store) = s.life.snapshots.clone() else {/,+1s/Return(-ENOSYS)/Return(0)/; }|thaw reports success on missing store'

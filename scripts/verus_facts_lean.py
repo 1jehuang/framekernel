@@ -375,6 +375,41 @@ def generate_snapshot(kernel_dir, repo_root):
     L.append("")
     # live thaw: the real RK_SNAP_THAW syscall (gate + clock).
     ls = _strip_comments(k("linux_abi/tasks/live_snapshot.rs"))
+    # Table wiring around the Verus-checked allocation. These are syntactic
+    # guards, not a proof of lock scheduling or cleanup of the retired tree.
+    if not re.fullmatch(r"self\.scope\s*\.alloc\(self\.retired, self\.entries\.len\(\), MAX_SNAPSHOTS\)",
+                        _fn_body(ls, "allocate")):
+        raise Fail("live_snapshot::allocate must pass this table's retirement and occupancy")
+    if not re.match(r"let snaps = \{\s*let mut table = self\.snapshots\.lock\(\);\s*"
+                    r"table\.retired = true;\s*table\.scope\.end_session\(\);\s*"
+                    r"core::mem::take\(&mut table\.entries\)\s*\};", _fn_body(ls, "end_session")):
+        raise Fail("live_snapshot::end_session must retire under lock before draining")
+    lock = (r"let mut snaps = store\.snapshots\.lock\(\);\s*"
+            r"let Some\(\(id, epoch\)\) = snaps\.allocate\(\) else \{\s*")
+    for name, src, refusal in [
+        ("freeze", ls, r"return SyscallAction::Return\(-ENOSPC\);"),
+        ("import_inner", k("linux_abi/tasks/live_snapshot/image_io.rs"),
+         r"close\(&mut tmpls\);\s*return Err\(-ENOSPC\);"),
+    ]:
+        body = _fn_body(src, name)
+        guard = re.search(lock + refusal + r"\s*\};", body)
+        if (not guard or body.count("snaps.allocate(") != 1 or body.count("snaps.entries.insert(") != 1
+                or body.index("snaps.entries.insert(") < guard.end()):
+            raise Fail(f"{name} must check table allocation before inserting a snapshot")
+    # Translate only the two early returns. Reject unfamiliar control flow.
+    alloc = _fn_body(k("snap_scope.rs"), "alloc")
+    gate_match = re.fullmatch(
+        r"if (retired \|\| )?count (>=|>) limit \{\s*return None;\s*\}\s*"
+        r"if self\.next_id == u64::MAX \|\| self\.epoch == u64::MAX \{\s*return None;\s*\}\s*"
+        r"let id = self\.next_id;\s*self\.next_id = id \+ 1;\s*Some\(\(id, self\.epoch\)\)", alloc)
+    if not gate_match:
+        raise Fail("unknown SnapScope::alloc body")
+    retired = "retired || " if gate_match[1] else ""
+    op = "≥" if gate_match[2] == ">=" else ">"
+    L.append("/-- Extracted SnapScope::alloc refusal, before any counter update. -/")
+    L.append("def allocDenied (retired : Bool) (count limit : Nat) (nextId epoch : UInt64) : Bool :=\n  "
+             + retired + f"decide (count {op} limit) || nextId == 0xffffffffffffffff || epoch == 0xffffffffffffffff")
+    L.append("")
     tb = _fn_body(ls, "thaw")
     # Match the live syscall prefix, not an unrelated resolver call later in thaw.
     if not re.match(r"let t0 = now_ns\(\);\s*let mut g = cur_proc\(\)\.lock\(\);\s*"

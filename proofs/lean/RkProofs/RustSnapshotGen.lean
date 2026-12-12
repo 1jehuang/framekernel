@@ -30,6 +30,10 @@ def guestMono (host_ns mono_lag : UInt64) : UInt64 :=
 def thawMonoLag (src_lag frozen_ns now_ns : UInt64) : UInt64 :=
   (src_lag + (now_ns - frozen_ns))
 
+/-- Extracted SnapScope::alloc refusal, before any counter update. -/
+def allocDenied (retired : Bool) (count limit : Nat) (nextId epoch : UInt64) : Bool :=
+  retired || decide (count ≥ limit) || nextId == 0xffffffffffffffff || epoch == 0xffffffffffffffff
+
 /-- Live resolver's production authorization predicate. -/
 def liveMayResolve (owner caller : Nat) (epoch current : UInt64) : Bool :=
   ((owner == caller) && (epoch == current))

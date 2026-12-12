@@ -201,10 +201,8 @@ impl Table {
     // An importer may retain the Arc while it validates a template. A
     // detached store must never acquire new PML4s after its final drain.
     fn allocate(&mut self) -> Option<(u64, u64)> {
-        if self.retired || self.entries.len() >= MAX_SNAPSHOTS {
-            return None;
-        }
-        self.scope.alloc()
+        self.scope
+            .alloc(self.retired, self.entries.len(), MAX_SNAPSHOTS)
     }
     /// Always check the owner and epoch from the same root's table.
     fn resolve(&self, id: u64, caller: i64) -> Result<&LiveSnapshot, i64> {

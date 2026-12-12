@@ -89,18 +89,28 @@ impl SnapScope {
         true
     }
 
-    /// `(id, epoch)` for a new snapshot, `None` when ids are exhausted.
+    /// Reserve a handle only for an active table with room. A stale importer
+    /// can retain the table past teardown, even when the table is empty.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
             final(self).epoch == old(self).epoch,
-            r.is_some() <==> (old(self).epoch < u64::MAX && old(self).next_id < u64::MAX),
+            r.is_some() <==> (!retired && count < limit && old(self).epoch < u64::MAX
+                && old(self).next_id < u64::MAX),
             match r {
                 Some((id, e)) => id == old(self).next_id && e == old(self).epoch
                     && final(self).next_id == id + 1,
                 None => final(self).next_id == old(self).next_id,
             },
     ))]
-    pub(crate) fn alloc(&mut self) -> Option<(u64, u64)> {
+    pub(crate) fn alloc(
+        &mut self,
+        retired: bool,
+        count: usize,
+        limit: usize,
+    ) -> Option<(u64, u64)> {
+        if retired || count >= limit {
+            return None;
+        }
         if self.next_id == u64::MAX || self.epoch == u64::MAX {
             return None;
         }
@@ -130,15 +140,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refused_allocations_do_not_consume_the_last_id() {
+        let mut s = SnapScope {
+            epoch: 7,
+            next_id: u64::MAX - 1,
+        };
+        assert_eq!(s.alloc(true, 0, 64), None);
+        assert_eq!(s.alloc(false, 64, 64), None);
+        assert_eq!(s.alloc(false, 63, 64), Some((u64::MAX - 1, 7)));
+        assert_eq!(s.alloc(false, 0, 64), None);
+    }
+
+    #[test]
     fn ids_restart_and_old_snapshots_never_resolve() {
         let mut s = SnapScope::new();
-        let (a, ea) = s.alloc().unwrap();
-        let (b, _) = s.alloc().unwrap();
+        let (a, ea) = s.alloc(false, 0, 64).unwrap();
+        let (b, _) = s.alloc(false, 1, 64).unwrap();
         assert_eq!((a, b), (1, 2));
         assert!(may_resolve(3000, ea, 3000, s.epoch));
         assert!(!may_resolve(3000, ea, 3001, s.epoch));
         assert!(s.end_session());
         assert!(!may_resolve(3000, ea, 3000, s.epoch));
-        assert_eq!(s.alloc().unwrap().0, 1);
+        assert_eq!(s.alloc(false, 0, 64).unwrap().0, 1);
     }
 }

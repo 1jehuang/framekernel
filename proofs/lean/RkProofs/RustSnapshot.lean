@@ -238,6 +238,17 @@ theorem may_thaw_owner_only (owner t n : Nat) :
     mayThaw owner (.tenant t) n = true ↔ t = owner ∧ n = owner := by
   simp [mayThaw]
 
+theorem allocation_iff (r : Bool) (count limit : Nat) (id epoch : UInt64) :
+    allocDenied r count limit id epoch = false ↔
+      r = false ∧ count < limit ∧ id ≠ 0xffffffffffffffff ∧ epoch ≠ 0xffffffffffffffff := by
+  simp [allocDenied, and_assoc]
+
+/-- Even after draining to zero occupancy, all later attempts observing
+retirement fail, regardless of reported occupancy or counter values. -/
+theorem retired_retries (limit : Nat) (attempts : List (Nat × UInt64 × UInt64)) :
+    attempts.all (fun a => allocDenied true a.1 limit a.2.1 a.2.2) = true := by
+  simp [allocDenied]
+
 theorem live_resolve_iff (owner caller : Nat) (epoch current : UInt64) :
     liveMayResolve owner caller epoch current = true ↔ owner = caller ∧ epoch = current := by
   simp [liveMayResolve]

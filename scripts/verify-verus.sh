@@ -241,6 +241,8 @@ MUTANTS=(
   "crates/kernel/verus/tenant_roots.rs|crates/kernel/src/tenant_roots.rs|\|\| is_under_bytes(\&root, \&self.roots[i])|\|\| false|C2: a root nested under another tenant's root admitted"
   "crates/kernel/verus/tenant_roots.rs|crates/kernel/src/tenant_roots.rs|\|\| is_under_bytes(\&self.roots[i], \&root);|\|\| false;|C2: a root covering another tenant's root admitted"
   "crates/kernel/verus/tenant_roots.rs|crates/kernel/src/tenant_roots.rs|                self.roots.remove(i);|                self.roots.remove(0);|teardown unmounts another tenant's root (registry pairs desync)"
+  "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|if retired \|\| count >= limit {|if count >= limit {|retired snapshot table reopened by late importer"
+  "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|if retired \|\| count >= limit {|if retired \|\| count > limit {|snapshot table exceeds handle quota"
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|    owner == caller && epoch == cur_epoch|    epoch == cur_epoch|snapshot resolves for any pid of the session (owner check dropped)"
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|    owner == caller && epoch == cur_epoch|    owner == caller|snapshot resolves in a later session (reused pid thaws it)"
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|        self.epoch = self.epoch + 1;|        self.epoch = self.epoch;|session end does not retire the epoch"
