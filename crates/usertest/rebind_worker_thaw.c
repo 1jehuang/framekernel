@@ -71,7 +71,7 @@ static void tools(FILE *tx, FILE *rx, FILE *host, unsigned nonce) {
   tool(tx, rx, host, 3, "apply_patch", input);
   snprintf(input, sizeof input, "{\"mode\":\"grep\",\"path\":\"/workspace\",\"query\":\"sealed-%u\"}", nonce);
   tool(tx, rx, host, 4, "agentgrep", input);
-  tool(tx, rx, host, 5, "bash", "{\"command\":\"read a < proof.txt && read b < patched.txt && echo $a:$b\",\"intent\":\"verify files\"}");
+  tool(tx, rx, host, 5, "bash", "{\"command\":\"read a < proof.txt && read b < patched.txt && echo $a:$b && /bin/bash /bin/mcp-probe.sh $a\",\"intent\":\"verify files\"}");
 }
 
 static uint64_t monotonic_ms(void) {

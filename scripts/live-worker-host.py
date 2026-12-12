@@ -77,12 +77,12 @@ def exchange(stream):
     if stream.read(1):
         raise ValueError('unexpected extra worker response')
     print('host verified 16 batch reads and cancel follow-up', flush=True)
-    print('host verified restored tools: write edit read apply_patch agentgrep bash', flush=True)
+    print('host verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP', flush=True)
     print('host verified restored worker RPC ids:', *ids, flush=True)
 
 
 def check_logs(host, serial):
-    match = re.fullmatch(r'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
+    match = re.fullmatch(r'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
     if not match:
         raise ValueError('missing host receipt')
     ids = match[1].split()

@@ -40,6 +40,7 @@ case "${LIVE_TRANSPORT:-internal}" in
       ldd "/bin/$tool" > "$D/$tool.ldd"
       while read -r lib; do cp -L "$lib" "$D/root/usr/lib/"; done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' "$D/$tool.ldd")
     done
+    cp crates/usertest/jcode_mcp_probe.sh "$D/root/bin/mcp-probe.sh"
     cp "$D/root/bin/bash" "$D/root/bin/sh"
     mkdir -p "$D/root/tmp"
     fixture=rebind_worker_thaw; program=snap_host_worker; cflags=(-DHOST_WORKER_PROBE)

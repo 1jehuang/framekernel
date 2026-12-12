@@ -53,7 +53,7 @@
   {
     "type": "result",
     "id": 2147483653,
-    "output": "edited-@NONCE@:sealed-@NONCE@\n",
+    "output": "edited-@NONCE@:sealed-@NONCE@\nmcp-stdio-exchange-ok\n{\"jsonrpc\":\"2.0\",\"id\":23,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"edited-@NONCE@\"}]}}\n",
     "title": "verify files",
     "metadata": null,
     "images": [],

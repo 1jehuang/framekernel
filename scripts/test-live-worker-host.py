@@ -42,7 +42,7 @@ def transcript(ids, output='    1\tframekernel-read-peer\n'):
 
 class HostChallenge(unittest.TestCase):
     def test_restored_quota_after_replies(self):
-        receipt = 'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash\nhost verified restored worker RPC ids: 2 3 4 5\n'
+        receipt = 'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP\nhost verified restored worker RPC ids: 2 3 4 5\n'
         rows = ['LIVE-RPC controller=120 id=1 ok', 'REBIND-REAP',
                 'REBIND-REFUSED-PIPES-INTACT',
                 *(f'LIVE-RPC controller=120 id={i} ok' for i in range(2, 6)),
@@ -76,6 +76,8 @@ class HostChallenge(unittest.TestCase):
         for bad in [b'', tools(3), valid[:-1], valid + b'x',
                     valid.replace(b'"error": null', b'"error": "failed"', 1),
                     valid.replace(b'2147483648', b'2147483648.0', 1),
+                    valid.replace(b'mcp-stdio-exchange-ok', b''),
+                    b'edited-3'.join(valid.rsplit(b'edited-2', 1)),
                     valid.replace(b'edited-2:sealed-2', b'edited-2:stale'),
                     *[valid.replace(row, b'', 1) for row in valid.splitlines(True)]]:
             with patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
