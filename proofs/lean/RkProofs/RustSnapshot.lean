@@ -657,6 +657,55 @@ theorem freeze_restore_clock (s s' : SSys) (u k : Nat) (f n dt : UInt64) (e : St
   simp only [snstep, hk', d]
   simp [install, upd, thaw_no_drift]
 
+/-- Only a new freeze by this owner into this slot replaces the image.
+In particular, other owners may reuse the same numeric slot. -/
+def KeepsSlot (u k : Nat) : SOp → Prop
+  | .sn v (.freeze j _) => ¬ (u = v ∧ k = j)
+  | _ => True
+
+theorem slot_step (s : SSys) (u k : Nat) (o : SOp) (h : KeepsSlot u k o) :
+    (sstep c o s).1.snaps u k = s.snaps u k := by
+  cases o with
+  | base => rfl
+  | cpFork => simp only [sstep]; split <;> (try split) <;> rfl
+  | sn v a =>
+    cases a <;> simp only [KeepsSlot] at h <;> simp only [sstep, snstep] <;>
+      (try split) <;> (try split) <;> first | rfl | simp [h] | contradiction
+
+theorem slot_run (s : SSys) (u k : Nat) (tr : List SOp)
+    (h : ∀ o ∈ tr, KeepsSlot u k o) : (srun c tr s).snaps u k = s.snaps u k := by
+  induction tr generalizing s with
+  | nil => rfl
+  | cons o tr ih =>
+    rw [srun, ih _ (fun x hx => h x (List.mem_cons_of_mem _ hx))]
+    exact slot_step c s u k o (h o (by simp))
+
+/-- Freeze, arbitrary interleaving without replacing the slot, then live
+restore. No post-trace snapshot equality or successful lookup is assumed. -/
+theorem restore_after_trace (s : SSys) (u k : Nat) (f n dt : UInt64) (e : St)
+    (tr : List SOp) (h : ∀ o ∈ tr, KeepsSlot u k o) :
+    let mid := srun c tr (snstep u (.freeze k f) s).1
+    let result := snstep u (.restore u k n e) mid
+    result.2 = .ok 0 ∧ result.1.ws u = s.ws u ∧
+    (snstep u (.clock (n + dt)) result.1).2 = .ok (guestMono f (s.lag u) + dt).toNat ∧
+    result.1.ep u = (thawRng (s.rng u) (s.ep u) e).2 ∧
+    (∀ j, e ≠ cancel (result.1.ep u) →
+      iterS (result.1.rng u) j ≠ iterS (s.rng u) (j + 1)) := by
+  let mid := srun c tr (snstep u (.freeze k f) s).1
+  have hk := slot_run c (snstep u (.freeze k f) s).1 u k tr h
+  have hs : mid.snaps u k = some ⟨u, s.ws u, s.rng u, s.ep u, f, s.lag u⟩ := by
+    unfold mid; rw [hk]; simp [snstep]
+  have d : liveThawDeny u u = false := by simp [liveThawDeny, liveMayResolve]
+  have ok : snstep u (.restore u k n e) mid =
+      (install mid u ⟨u, s.ws u, s.rng u, s.ep u, f, s.lag u⟩ n e, .ok 0) := by
+    simp [snstep, hs, d]
+  unfold mid at ok
+  refine ⟨ok ▸ rfl, ?_, (freeze_restore_clock s mid u k f n dt e hk).1, ?_, ?_⟩
+  · simp [ok, install, upd]
+  · simp [ok, install, upd]
+  · simp [ok, install, upd]
+    exact fun j he => child_differs_parent _ _ _ he j
+
 end
 
 open FormLang.RustSnapshotGen in
