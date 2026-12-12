@@ -2521,13 +2521,13 @@ mod tests {
     #[test]
     fn state_rejects_kernel_handlers_and_future_clock() {
         let mut p = ProcessContext::new(7, CowVfs::new(0));
-        p.sigact[10].handler = 0x40_2000;
+        p.sigact.get_mut(11).handler = 0x40_2000;
         p.mono_lag = 5;
         let full = state_blob(&p, 1_000); // view 995, BOOTTIME 1_000
         let b = full[..full.len() - 16].to_vec(); // legacy record
         let mut q = ProcessContext::new(8, CowVfs::new(0));
         assert!(apply_state(&mut q, &b, 10_000).is_some());
-        assert_eq!(q.sigact[10].handler, 0x40_2000);
+        assert_eq!(q.sigact.get(11).handler, 0x40_2000);
         assert_eq!(q.task.pgid, q.vpid); // legacy record, own group
         p.task.pgid = 17;
         let grouped = state_blob(&p, 1_000);
