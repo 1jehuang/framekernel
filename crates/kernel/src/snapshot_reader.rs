@@ -3,6 +3,9 @@
 //! proves, for inputs of ANY length: no operation panics, a successful read
 //! consumes exactly its width from the front, a failed read consumes
 //! nothing it should not, and `count` never exceeds `max` or the bytes left.
+//! `bytes` returns exactly the payload named by the little-endian prefix,
+//! leaving the original suffix intact even on rejection (only a complete
+//! prefix is consumed on error).
 //! The decoders are loops of finite compositions of these operations (Kani
 //! step harnesses in `proofs.rs`), so decode is panic-free and every
 //! allocation is bounded by the input at every length.
@@ -62,8 +65,11 @@ impl<'a> Reader<'a> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures match r {
-            Ok(_) => old(self).b.len() >= 1 && final(self).b.len() == old(self).b.len() - 1,
-            Err(_) => final(self).b@ == old(self).b@,
+            Ok(x) => old(self).b.len() >= 1
+                && x == old(self).b@[0]
+                && final(self).b@ == old(self).b@.skip(1),
+            Err(e) => e == ReadErr::Truncated && old(self).b.len() < 1
+                && final(self).b@ == old(self).b@,
         },
     ))]
     pub(crate) fn u8(&mut self) -> Result<u8, ReadErr> {
@@ -73,15 +79,18 @@ impl<'a> Reader<'a> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures match r {
-            Ok(_) => old(self).b.len() >= 8 && final(self).b.len() == old(self).b.len() - 8,
-            Err(_) => final(self).b@ == old(self).b@,
+            Ok(x) => old(self).b.len() >= 8
+                && x == vstd::bytes::spec_u64_from_le_bytes(old(self).b@.subrange(0, 8))
+                && final(self).b@ == old(self).b@.skip(8),
+            Err(e) => e == ReadErr::Truncated && old(self).b.len() < 8
+                && final(self).b@ == old(self).b@,
         },
     ))]
     pub(crate) fn u64(&mut self) -> Result<u64, ReadErr> {
         let h = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
-        ]))
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(h);
+        Ok(u64::from_le_bytes(bytes))
     }
 
     /// A count bounded by `max` (and by the bytes left, at >= 1 byte each).
@@ -90,8 +99,17 @@ impl<'a> Reader<'a> {
             final(self).b.len() <= old(self).b.len(),
             match r {
                 Ok(n) => n <= max && n <= final(self).b.len()
-                    && final(self).b.len() + 8 == old(self).b.len(),
-                Err(_) => true,
+                    && old(self).b.len() >= 8
+                    && n == vstd::bytes::spec_u64_from_le_bytes(old(self).b@.subrange(0, 8))
+                    && final(self).b@ == old(self).b@.skip(8),
+                Err(e) => if old(self).b.len() < 8 {
+                    e == ReadErr::Truncated && final(self).b@ == old(self).b@
+                } else {
+                    let n = vstd::bytes::spec_u64_from_le_bytes(old(self).b@.subrange(0, 8));
+                    final(self).b@ == old(self).b@.skip(8)
+                        && (if n > max { e == ReadErr::TooLarge }
+                            else { n > final(self).b.len() && e == ReadErr::Truncated })
+                },
             },
     ))]
     pub(crate) fn count(&mut self, max: usize) -> Result<usize, ReadErr> {
@@ -110,8 +128,18 @@ impl<'a> Reader<'a> {
         ensures
             final(self).b.len() <= old(self).b.len(),
             match r {
-                Ok(s) => s.len() <= max && final(self).b.len() + 8 + s.len() == old(self).b.len(),
-                Err(_) => true,
+                Ok(s) => s.len() <= max && 8 + s.len() <= old(self).b.len()
+                    && s.len() == vstd::bytes::spec_u64_from_le_bytes(old(self).b@.subrange(0, 8))
+                    && s@ == old(self).b@.subrange(8, 8 + s.len())
+                    && final(self).b@ == old(self).b@.skip(8 + s.len()),
+                Err(e) => if old(self).b.len() < 8 {
+                    e == ReadErr::Truncated && final(self).b@ == old(self).b@
+                } else {
+                    let n = vstd::bytes::spec_u64_from_le_bytes(old(self).b@.subrange(0, 8));
+                    final(self).b@ == old(self).b@.skip(8)
+                        && (if n > max { e == ReadErr::TooLarge }
+                            else { n > final(self).b.len() && e == ReadErr::Truncated })
+                },
             },
     ))]
     pub(crate) fn bytes(&mut self, max: usize) -> Result<&'a [u8], ReadErr> {
