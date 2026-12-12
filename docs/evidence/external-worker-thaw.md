@@ -135,3 +135,19 @@ d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
 856dbb6997aba30cfe86d51b899168f0337fe32f318ee34b71db56dd51af7bde  host.log
 5d52ed87bd141e4ca6e000fecb9d10a291a4b72e8c3ef348fec457849f706023  serial.log
 ```
+
+## Restored workspace CLI round trip
+
+Clean revision `0bac6138faf5f35ff8b321f739966e05607c70ed` passed on two local KVM vCPUs with `LIVE_TRANSPORT=host`. After the stdio probe, a seventh call used Bash to launch Python in isolated mode, uppercase the edited workspace file, initialize a Git repository, stage the derived file, and read back its index entry. Node with JIT disabled asynchronously read the source and index copy and compared them. The host required `cli-roundtrip:EDITED-1775550574` before the batch, cancellation and memory pressure checks. This tests the staged interpreter subset and local Git index, not packages, remote Git authentication, JIT execution or a long-running build.
+
+```text
+bd472d809776c2b6472bb83e0baf21ce9d85a7ae09069b7d680920ee8edc2360  esp/EFI/BOOT/BOOTX64.EFI
+d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
+c14c8f498f3be96f076ceb07d65dba584a86dca3c86b5dce65ed0f6cae73358d  root/bin/bash
+022c1f8ad9730bcd06f9fd4426a627be1579f2173d8ea31c33e66a11d6faad60  root/bin/git
+2f02aa4f93265e0ad19d8ffaaef9703d515921c14474a451b8e2d83c583ca233  root/bin/python3
+35099f353b033eb13ccd2bdb0d55a7cc1a30ee5df45c98a4a4042370c36b73b6  root/bin/node
+1d9d4b1e32ac5aaecfef2643c841100fe0848eeec9d47389b2f5a3d036cf8488  root.tar
+7b0df2818a27ae93ed7a0140b36c0e4083af3e51b33b4891dbb5191adc90669c  host.log
+10bbcae8f91cbc9fac1d7fb3978900d3a034206d34ead7879078aa381e097500  serial.log
+```
