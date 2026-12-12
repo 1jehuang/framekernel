@@ -22,4 +22,13 @@ theorem once {pending replies : List Reply} (ids : (pending.map Prod.fst).Nodup)
     (h : accepts pending replies) : (replies.map Prod.fst).Nodup ∧ replies.length = pending.length := by
   have p := exact h
   exact ⟨(p.map Prod.fst).nodup_iff.mp ids, p.length_eq.symm⟩
+-- Distinct request classes. Cancel targets the existing hook, not a new RPC.
+theorem namespaces (challenge tool batch poll : Nat)
+    (lo : 2 ≤ challenge) (hi : challenge < 2^31)
+    (t : tool < 6) (b : batch < 16) (p : poll < 500) :
+    1 < challenge ∧ challenge < 2147483648 + tool ∧
+    2147483648 + tool < 2147483664 + batch ∧
+    2147483664 + batch < 2147483680 ∧
+    2147483681 < 2147483700 + poll ∧ 2147483700 + poll < 2^32 := by
+  omega
 end WorkerBatch
