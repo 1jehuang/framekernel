@@ -39,6 +39,7 @@ GATES=(
   "verify-modelcheck|mem64|scripts/verify-modelcheck.sh|concurrency-models"
   "verify-lean-link|mem64|scripts/verify-lean-link.sh|lean-compose"
   "verify-frame-scrub-lean|mem64|scripts/verify-frame-scrub-lean.sh|memory ownership"
+  "verify-frame-admission-lean|mem64|scripts/verify-frame-admission-lean.sh|memory ownership"
   "verify-worker-pipes|mem64|scripts/verify-worker-pipes.sh|worker snapshot isolation"
   "verify-cost-lean|mem64|scripts/verify-cost-lean.sh|accounting"
   "verify-pt-cross-lean|mem64|scripts/verify-pt-cross-lean.sh|asm-unsafe"
