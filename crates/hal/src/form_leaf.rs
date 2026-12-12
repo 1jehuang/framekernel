@@ -17,8 +17,8 @@
 //! * `rk_form_bulk_copy`: the FormLang-emitted SysV leaf, linked from a `.o`
 //!   by `build.rs` when the `form-leaf` feature is on and the object exists
 //!   (`cfg(form_leaf_linked)`). Its Verus spec is `external_body`: trusted
-//!   from the Lean theorem, plus the G1/G2 ABI wrapper proof once FormLang
-//!   ships it. Disjointness (`hdis`) is discharged by Rust borrows: `&mut`
+//!   from the Lean theorem and G1/G2 wrapper proof. G16 pins the declarations
+//!   and ELF inputs, not the linker or shims. Disjointness (`hdis`) follows from `&mut`
 //!   and `&` slices never overlap.
 //!
 //! ABI (SysV x86-64): `rdi = dst`, `rsi = src`, `rdx = n` words, matching
@@ -47,12 +47,7 @@ pub const FRAME_WORDS: usize = 512;
 // The objects are SysV; `extern "sysv64"` keeps that on x86_64-unknown-uefi,
 // whose `extern "C"` is the Microsoft x64 ABI.
 #[cfg(all(feature = "form-leaf", form_leaf_linked))]
-unsafe extern "sysv64" {
-    /// FormLang `bulkCopy8`: copy `n` u64 words from word `src_w` to word `dst_w`.
-    fn form_bulk_copy(dst_w: u64, src_w: u64, n: u64);
-    /// FormLang `frameZero8`: store 0 to the 512 u64 words from word `dst_w`.
-    fn form_frame_zero(dst_w: u64);
-}
+include!("../form_frame_abi.rs");
 
 /// Shim: pointer API to the word-index leaf.
 #[cfg(all(feature = "form-leaf", form_leaf_linked))]
@@ -231,6 +226,11 @@ mod tests {
     #[test]
     fn differential_rust_vs_leaf() {
         eprintln!("form_leaf: LEAF_LINKED = {LEAF_LINKED}");
+        #[cfg(all(feature = "form-leaf", target_arch = "x86_64"))]
+        assert!(
+            LEAF_LINKED,
+            "form-leaf differential must run the emitted code"
+        );
         let mut r = Rng(0x9E37_79B9_7F4A_7C15);
         for iter in 0..2000 {
             let len = match iter % 4 {
