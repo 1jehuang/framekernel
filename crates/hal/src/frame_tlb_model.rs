@@ -459,6 +459,55 @@ pub proof fn lemma_gate_free_preserves(s: St, t: nat)
     lemma_step_inv(s, Step::Free(t));
 }
 
+/// Joint reuse invariant at the allocator lock boundary. CPU reachability
+/// is the shootdown model's; DMA reachability here means a live software pin,
+/// not physical device quiescence. Both tables use the same byte address.
+pub open spec fn reuse_inv(s: St, pins: Seq<crate::dma_pins::DmaPin>) -> bool {
+    inv(s) && forall|a: u64| #[trigger] s.free.contains(a) ==> !crate::dma_pins::pinned(pins, a)
+}
+
+/// Compose paging's release decision with the allocator's actual bucketed
+/// deferral operation. True means both checks allow Free, not that later CoW
+/// or pool checks must return the frame. A failed shootdown must not even
+/// arm a deferred free that the final unpin could complete later.
+pub(crate) fn refine_joint_release(
+    was_present: bool, acked: bool, addr: u64,
+    pins: &mut [crate::dma_pins::DmaPin], hw: usize, buckets: &[u16],
+    Ghost(s): Ghost<St>, Ghost(t): Ghost<nat>,
+) -> (r: bool)
+    requires
+        reuse_inv(s, old(pins)@), s.pc.dom().contains(t), addr == held(s.pc[t]),
+        gate_abs(s, s.pc[t], was_present, acked),
+        crate::dma_pins::wf(old(pins)@, hw as int),
+        crate::dma_pins::bwf(old(pins)@, buckets@, buckets@.len() as usize),
+    ensures
+        r == ((!was_present || acked) && !crate::dma_pins::pinned(old(pins)@, addr)),
+        was_present && !acked ==> final(pins)@ == old(pins)@,
+        crate::dma_pins::wf(final(pins)@, hw as int),
+        crate::dma_pins::bwf(final(pins)@, buckets@, buckets@.len() as usize),
+        reuse_inv(s, final(pins)@),
+        r ==> enabled(s, Step::Free(t)) && uncached(s, addr)
+            && !crate::dma_pins::pinned(final(pins)@, addr)
+            && reuse_inv(next(s, Step::Free(t)), final(pins)@),
+{
+    if !crate::tlb_retire::may_release(was_present, acked) {
+        return false;
+    }
+    if crate::dma_pins::defer_free_b(pins, hw, buckets, addr) {
+        return false;
+    }
+    proof {
+        lemma_gate_free_preserves(s, t);
+        let after = next(s, Step::Free(t));
+        assert(after.free.contains(addr));
+        assert forall|a: u64| #[trigger] after.free.contains(a)
+            implies !crate::dma_pins::pinned(pins@, a) by {
+            if a != addr { assert(s.free.contains(a)); }
+        }
+    }
+    true
+}
+
 /// Gate premises discharged for the single-leaf paths (`map_4k_borrowed`,
 /// `map_4k_shared`, `map_4k_shm`, `unmap_4k_entry`, which run the verified
 /// `tlb_retire::retire_replaced`/`retire_cleared`): the model's `Unmap`

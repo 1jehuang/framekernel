@@ -26,6 +26,8 @@ those decisions and every exposure path scrubs. This script checks
   `scrub_before_exposure(issued, ...)`, whose body is the verified
   `scrub_span`), or in BOOT (kernel-only metadata, reason given);
 * `scrub_before_exposure` itself calls `frame_scrub::scrub_span`;
+* `refine_joint_release`'s bucketed DMA check precedes pool mutation on
+  single-frame free, and only the last deferred unpin retries that free;
 * every table row still matches a function (no stale rows).
 
 `--mutants` re-runs the check on in-memory mutations (each must FAIL).
@@ -113,6 +115,36 @@ def in_impl(src, pos):
     return None
 
 
+# Exact bodies except for the deallocation prefix: later CoW/pool checks
+# can still refuse the release. fn_spans excludes the closing brace.
+RELEASE = {
+    'try_dealloc_frame_inner': '''
+        if frame.addr % PAGE_SIZE != 0 { return false; }
+        if crate::dma_pins::defer_free_b(
+            &mut self.dma_pins, self.pins_hw, &self.pin_buckets, frame.addr,
+        ) { return false; }
+    ''',
+    'try_dealloc_frame': '''
+        let addr = frame.addr;
+        let freed = self.try_dealloc_frame_inner(frame);
+        if freed { crate::dmaguard::on_free(addr); }
+        freed
+    ''',
+    'dma_unpin': '''
+        match crate::dma_pins::unpin_b(
+            &mut self.dma_pins, self.pins_hw, &mut self.pin_buckets, addr,
+        ) {
+            crate::dma_pins::Unpin::NotPinned => false,
+            crate::dma_pins::Unpin::Held => true,
+            crate::dma_pins::Unpin::Released { deferred } => {
+                if deferred { self.try_dealloc_frame(PhysFrame::from_raw(addr)); }
+                true
+            }
+        }
+    ''',
+}
+
+
 def check(src):
     src = production(strip_comments(src))
     errs = []
@@ -123,6 +155,12 @@ def check(src):
         body = src[a:b]
         imp = in_impl(src, a)
         method = imp == "FrameAllocator"
+        if method and name in RELEASE:
+            used.add('release:' + name)
+            actual = ''.join(body.split('{', 1)[1].split())
+            expected = ''.join(RELEASE[name].split())
+            if not (actual.startswith(expected) if name == 'try_dealloc_frame_inner' else actual == expected):
+                errs.append(f'{name}: DMA deferral or release wiring changed')
         # Nested fns are reported by their own span; skip outer duplicates.
         mints = [m for m in re.finditer(r"PhysFrame::from_raw\(([^)]*)\)", body)]
         inner = [(n, x, y) for (n, x, y) in spans if a < x and y <= b]
@@ -171,6 +209,9 @@ def check(src):
             used.add("scrub_def")
             if "crate::frame_scrub::scrub_span(" not in body:
                 errs.append("scrub_before_exposure: does not run the verified frame_scrub::scrub_span")
+    for n in RELEASE:
+        if 'release:' + n not in used:
+            errs.append(f'missing DMA release gate {n}')
     for n in ISSUE:
         if n not in seen_issue:
             errs.append(f"stale ISSUE row {n}: no mint found")
@@ -192,6 +233,12 @@ def check(src):
 
 
 MUTANTS = [
+    ('allow free while DMA pinned', 'if crate::dma_pins::defer_free_b(', 'if !crate::dma_pins::defer_free_b('),
+    ('defer a different frame', '&self.pin_buckets,\n            frame.addr,', '&self.pin_buckets,\n            0,'),
+    ('clear exclusion tags on refusal', 'if freed {\n            crate::dmaguard::on_free(addr);',
+     'if true {\n            crate::dmaguard::on_free(addr);'),
+    ('free on ordinary unpin', 'if deferred {\n                    self.try_dealloc_frame',
+     'if true {\n                    self.try_dealloc_frame'),
     ("bitmap address computed inline",
      "let addr = crate::frame_bitmap::frame_addr(self.bitmap_base, i, bit);",
      "let addr = self.bitmap_base + (i as u64 * 64 + bit) * PAGE_SIZE;"),

@@ -17,6 +17,9 @@ pub mod frame_scrub;
 #[path = "../src/tlb_retire.rs"]
 pub mod tlb_retire;
 
+#[path = "../src/dma_pins.rs"]
+pub mod dma_pins;
+
 #[path = "../src/frame_tlb_model.rs"]
 pub mod frame_tlb_model;
 
