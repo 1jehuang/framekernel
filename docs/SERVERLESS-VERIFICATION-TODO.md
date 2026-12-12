@@ -269,3 +269,22 @@ Connected UDP now filters the remote address and port before poll, peek, or read
 **UEFI usable-region accounting, production width.** Replay with `cargo kani -p hal --lib --features kani-full-boot-map -Z stubbing --output-format terse --harness arbitrary_boot_region_update_preserves_unaffected_slots`. At 128 entries, Kani verified the exact count, saturating byte total and contents of any selected slot after one update from arbitrary contents and valid occupancy. Redirecting only the final append (index 127 to 126) failed the slot equality check. This does not validate firmware descriptors or physical ownership.
 
 **Remote TLB acknowledgement, clean `b6a5edf`.** `scripts/verify-verus.sh --roots crates/hal/verus/tlb_ack.rs` verified 10 obligations and rejected four mutants. The scan theorem allows different observation times per target: even if a nested responder later stores an older acknowledgement, the completed flush it attested to still counts. `justrust test -p modelcheck --test loom_tlb` passed both checks (one initiator and one responder, plus exhaustion and retry). The late-responder host regression separately rejects sampling the request after the flush. These checks assume the target set covers all relevant CPUs and a hardware flush invalidates the required translations; they do not establish either premise.
+
+### Focused serverless replay through `6e7783b8` (not release acceptance)
+
+* P0, `7c9800ad` + `29ed5e00`: `refine_joint_release` composes the actual `may_release` and `defer_free_b` decisions at one address. An unacknowledged present mapping cannot even arm a deferred free. `refine_deferred_retry` checks the production revoke decision and bucketed unpin. A retry implies a final deferred pin, no modeled domain reach, no cached CPU translation and preservation of the free-set invariant. This is conditional on the holder retaining CPU release permission during deferral, the pin-table invariant and the hardware unmap contract. The call-site checks are syntactic. Still prove the lifetime premise across concurrent actions, reconcile physical translations with software pins and validate real device drain on Nitro.
+* P2, `783dec4f`: `lemma_import_clock_pair` covers arbitrary import host times and optional source BOOTTIME. While final BOOTTIME fits, it advances from the maximum floor by the entire interval and MONOTONIC advances only by the active interval. Not a scheduler billing proof.
+* P2, `9904a6b3` + `b3916e9f`: `restore_after_trace` derives slot preservation, restore success, workspace equality, clock resumption and conditional RNG state separation across any non-replacing single-session trace. The entropy exception is explicit. `SnapScope::alloc` checks retirement, capacity and exhaustion without consuming IDs on refusal. Lean checks the extracted admission predicate and repeated refusals. Freeze/import wiring is guarded syntactically, not a concurrent publication or entropy-source proof.
+
+Local focused runs, Verus `0.2026.11.29.f823b28`, Lean `v4.36.0`. Counts are per root, not distinct theorems. The development checkout included other edits. No full Verus or full Lean link gate is claimed.
+
+```sh
+scripts/verify-verus.sh --roots crates/kernel/verus/clock_resync.rs # 12 verified, 8 mutants
+scripts/verify-verus.sh --roots crates/kernel/verus/snap_scope.rs # 7 verified, 7 mutants
+scripts/verify-verus.sh --roots crates/hal/verus/frame_tlb_model.rs crates/hal/verus/dma_pins.rs # 89 + 20 verified, 35 mutants
+scripts/verify-snapshot-lean.sh # drift, axiom audit and 20 negative controls
+python3 scripts/verify-frame-alloc-sites.py --mutants # 11
+python3 scripts/verify-frame-release-sites.py --mutants # 28
+```
+
+Host replay: `rustup run stable cargo test --offline -p kernel --lib -- --test-threads=4` on a clean `git archive 6e7783b8` passed 498/498. An earlier unrestricted run at `7c9800ad` exposed shared-domain interference in the mount lifetime test (serial passed). With test isolation, one unrestricted run passed and a second missed `bench::tests::microbenchmarks_run_cleanly`'s CAS cycle ceiling. The ceiling is unchanged. Do not infer benchmark acceptance.
