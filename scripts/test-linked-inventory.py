@@ -23,6 +23,16 @@ class Coverage(unittest.TestCase):
         with self.assertRaises(ValueError):
             partition(self.sections + [(5, '.x', 4097, 1)], self.procs)
 
+    def test_labels_are_points(self):
+        spans, counts = partition(self.sections, self.procs, [
+            (4, 1, 'stub'), (4, 1, 'alias'), (1, 2, 'inside'), (2, 1, 'data')])
+        self.assertEqual(counts, dict(unnamed=3, multiple=2, single=9))
+        self.assertEqual([(s['rva'], s['procedures'], s['labels_at_start']) for s in spans
+                          if s['labels_at_start']], [(4098, [0], ['inside']),
+                                                    (8193, [], ['alias', 'stub'])])
+        with self.assertRaises(ValueError):
+            partition(self.sections, self.procs, [(4, 2, 'past end')])
+
     def test_map(self):
         spans, _ = partition(self.sections, self.procs)
         report = dict(efi_sha256='a', pdb_sha256='b', spans=spans)
@@ -51,8 +61,8 @@ class Coverage(unittest.TestCase):
             json.loads('{"size":1,"size":2}', object_pairs_hook=m['unique_object'])
 
     def test_extractors(self):
-        import linked_functions, linked_identity, linked_sections
-        for module in (linked_functions, linked_identity, linked_sections):
+        import linked_functions, linked_identity, linked_sections, linked_publics
+        for module in (linked_functions, linked_identity, linked_sections, linked_publics):
             with self.subTest(module=module.__name__):
                 module.selftest()
 

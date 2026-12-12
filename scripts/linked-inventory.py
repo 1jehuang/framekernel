@@ -22,7 +22,7 @@ def digest(path):
         return hashlib.file_digest(src, 'sha256').hexdigest()
 
 
-def partition(sections, procedures):
+def partition(sections, procedures, publics=()):
     # Use record IDs, not names: identical labels and folded code can alias.
     events = defaultdict(lambda: defaultdict(list))
     sizes = {index: size for index, _, _, size in sections}
@@ -34,6 +34,15 @@ def partition(sections, procedures):
             raise ValueError(f'procedure outside executable range: {procedures[i]}')
         events[section][start].append((i, True))
         events[section][start + size].append((i, False))
+    # A public label marks a point, not the extent of an assembly stub.
+    labels = defaultdict(list)
+    for section, offset, label in publics:
+        if section not in sizes:
+            continue
+        if not 0 <= offset < sizes[section]:
+            raise ValueError('executable public label outside section')
+        labels[section, offset].append(label)
+        events[section].setdefault(offset, [])
     spans = []
     totals = dict(unnamed=0, single=0, multiple=0)
     end = 0
@@ -48,7 +57,8 @@ def partition(sections, procedures):
                 key = ('unnamed', 'single', 'multiple')[min(2, len(active))]
                 totals[key] += boundary - pos
                 spans.append(dict(section=name, rva=base + pos, size=boundary - pos,
-                                  procedures=sorted(active)))
+                                  procedures=sorted(active),
+                                  labels_at_start=sorted(labels[index, pos])))
             for i, entering in events[index][boundary]:
                 if entering:
                     active.add(i)
@@ -103,12 +113,14 @@ def check_map(report, ledger):
 
 
 def inventory(efi, pdb):
-    import linked_identity, linked_functions, linked_sections
+    import linked_identity, linked_functions, linked_sections, linked_publics
     hashes = digest(efi), digest(pdb)
     identity = linked_identity.check(efi, pdb)
     sections = linked_sections.extract(efi)
     procedures = sorted(linked_functions.extract(pdb))
-    spans, totals = partition(sections, procedures)
+    spans, totals = partition(sections, procedures, linked_publics.extract(pdb))
+    if not any(s['labels_at_start'] for s in spans if s['section'] == '.kentry'):
+        raise ValueError('missing entry labels')
     if hashes != (digest(efi), digest(pdb)):
         raise ValueError('artifacts changed during extraction')
     return dict(efi_sha256=hashes[0], pdb_sha256=hashes[1], identity=identity,
