@@ -124,10 +124,12 @@ pub const fn shared_link(e: u64) -> u64 {
 }
 
 /// Re-own a shared link whose table this address space now holds alone.
+/// Only W and the sharing marker may change, preserving cache and accessed bits.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
+        r == (e & !TBL_SHARED) | W,
         r & W != 0, r & TBL_SHARED == 0, r & ADDR == e & ADDR,
         r & P == e & P, r & U == e & U, r & NX == e & NX, r & HUGE == e & HUGE,
         !shared_spec(r),
