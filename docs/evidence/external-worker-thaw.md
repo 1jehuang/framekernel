@@ -123,3 +123,15 @@ d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
 b4f454df1263a76b301ba35d534f9dd4f09b473d743943e3b76e5e8ddfbc2ef9  host.log
 54e1316d2c9b8b1d010e6cd89cf2638252c5117955ccc46cdca126f6e36c1655  serial.log
 ```
+
+## Stdio MCP through the restored bash tool
+
+Clean revision `161a3f07217c6775915cd1f98773b7e264a52a31` passed on two local KVM vCPUs with `LIVE_TRANSPORT=host`. The restored worker read the freshly edited workspace file, then passed its value to a Bash coprocess fixture. The fixture checked initialize, initialized notification, tools/call, reply, EOF in both directions and child exit. The host required the exact echo response for `edited-995897574` and the subsequent batch, cancellation and quota checks. This covers a fixed stdio exchange, not native MCP registry integration, arbitrary servers or preservation of an already running MCP across freeze.
+
+```text
+77677290f6fa5b31564a72c904c022a663da114203b0baa995a5688be3b65710  esp/EFI/BOOT/BOOTX64.EFI
+d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
+4f75e12d49ba6b61d98740e7dc7d4091ef3a28c33434c0992cbefcbcd693f075  root.tar
+856dbb6997aba30cfe86d51b899168f0337fe32f318ee34b71db56dd51af7bde  host.log
+5d52ed87bd141e4ca6e000fecb9d10a291a4b72e8c3ef348fec457849f706023  serial.log
+```
