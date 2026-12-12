@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../proofs/lean"
+export PATH="$PATH:$HOME/.elan/bin"
+python3 - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import subprocess
+
+rust = Path('../../crates/hal/src/nvme.rs').read_text()
+# Pin the complete bitmap declaration, acquire and Drop, plus the token surface.
+start = rust.index('    static CLAIMED:')
+end = rust.index('\n\n    pub struct NvmeController', start)
+if sha256(rust[start:end+1].encode()).hexdigest() != 'f7372b6931ad88218837a8002fa0ce9e123edede9a06c7c8d2553dfe30d4afdb':
+    raise SystemExit('review ControllerClaim projection: bitmap or RMW changed')
+for text, count in [('CLAIMED', 3), ('ControllerClaim', 5),
+                    ('claim: Option<ControllerClaim>', 1),
+                    ('let claim = ControllerClaim::acquire(dev)?;', 1),
+                    ('claim: Some(claim)', 1), ('.claim', 7),
+                    ('core::mem::forget(self.claim.take());', 4),
+                    ('core::mem::forget(me.claim.take());', 2)]:
+    if rust.count(text) != count:
+        raise SystemExit('review NVMe token lifecycle: ' + text)
+
+path = Path('RkProofs/NvmeClaim.lean')
+lean = path.read_text()
+subprocess.run(['lean', '-DwarningAsError=true', path], check=True)
+for old, new, diagnostic in [
+    ('<<< 3', '<<< 2', 'counterexample'),
+    ('if c.bit then 0', 'if c.bit then 1', 'unsolved goals'),
+    ('lost := true', 'bit := false', 'rfl')]:
+    if lean.count(old) != 1:
+        raise SystemExit('missing mutation anchor: ' + old)
+    run = subprocess.run(['lean', '--stdin'], input=lean.replace(old, new),
+                         capture_output=True, text=True)
+    if run.returncode != 1 or diagnostic not in run.stdout:
+        raise SystemExit(f'unexpected result for {new}: {run.stdout}{run.stderr}')
+    print(f'NVMe claim: rejected {old} -> {new}')
+PY
