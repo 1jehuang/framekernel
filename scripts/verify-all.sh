@@ -79,6 +79,8 @@ GATES=(
   "run-qemu-smt-coresched|std|scripts/run-qemu-smt-coresched.sh|coresched"
   "run-qemu-worker-lifecycle|std|scripts/run-qemu-worker-lifecycle.sh|acceptance-worker"
   "check-worker-lifecycle|light|python3 scripts/check-worker-lifecycle.py --selftest|acceptance-worker"
+  "ena-retire-sites|light|python3 scripts/verify-ena-retire.py --selftest|isolation"
+  "ena-reset-lean|mem64|scripts/verify-ena-reset.sh|isolation"
   "scope-review|light|python3 scripts/test-scope-review.py|acceptance-worker"
   "scope-review-lean|mem64|scripts/verify-scope-review.sh|acceptance-worker"
   "serverless-scope-replay|light|python3 scripts/test-serverless-scope.py|acceptance-worker"

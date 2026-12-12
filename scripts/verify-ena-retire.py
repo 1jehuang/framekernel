@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check production ENA retirement wiring, not reset implementation or hardware.
+"""Check production ENA retirement wiring, not physical device behavior.
 
 Match entire small bodies so dead branches, extra releases and shadowed
 acknowledgements cannot satisfy an ordered list of calls. --selftest mutates
@@ -15,6 +15,40 @@ RINGS = ('aq', 'acq', 'aenq', 'tx_sq', 'tx_cq', 'rx_sq', 'rx_cq', 'mmio_resp')
 AUX = ('host', 'rss_get', 'rss_set', 'probe')
 
 CONTRACTS = {
+    'poll_status': '''fn poll_status(
+    mut read: impl FnMut() -> u32,
+    mask: u32,
+    set: bool,
+    limit: u32,
+) -> Result<(), &'static str> {
+    for _ in 0..limit {
+        match slots::status_match(read(), mask, set) {
+            None => return Err("ENA device status unavailable"),
+            Some(true) => return Ok(()),
+            Some(false) => core::hint::spin_loop(),
+        }
+    }
+    Err("ENA device status timeout")
+}''',
+    'reset_sequence': '''fn reset_sequence<T>(
+    dev: &mut T,
+    mut drive: impl FnMut(&mut T, u32),
+    mut read: impl FnMut(&mut T) -> u32,
+    limit: u32,
+) -> bool {
+    drive(dev, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
+    let started = poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, true, limit);
+    drive(dev, 0);
+    started.is_ok() && poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, false, limit).is_ok()
+}''',
+    'reset_device': '''fn reset_device(&mut self) -> bool {
+        reset_sequence(
+            self,
+            |nic, value| nic.wr(REG_DEV_CTL, value),
+            |nic| nic.rd(REG_DEV_STS),
+            200_000,
+        )
+    }''',
     'Ena::drop': BARE + '''
         impl Drop for Ena {
             fn drop(&mut self) {
@@ -103,6 +137,10 @@ def check(source):
 
 
 def mutants():
+    yield 'started.is_ok() && poll_status', 'started.is_ok() || poll_status'
+    yield 'None => return Err("ENA device status unavailable")', 'None => return Ok(())'
+    yield 'drive(dev, 0);', ''
+    yield '|nic| nic.rd(REG_DEV_STS)', '|nic| nic.rd(REG_DEV_CTL)'
     yield 'self.reset_device()', 'true'
     yield 'self.reset_device()', 'self.reset_device() || true'
     yield 'let acked = self.reset_device();', 'let acked = self.reset_device(); let acked = true;'

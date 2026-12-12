@@ -1,7 +1,7 @@
 /-! Observation model of `Ena::drop` in `crates/hal/src/ena.rs`.
 The two lists supply successive RESET_IN_PROGRESS bits after asserting and
 clearing RESET respectively. Clearing occurs even on start timeout. Each
-`wait_sts` gets fresh fuel (200000 in Rust). Each list models only
+`poll_status` gets fresh fuel (200000 in Rust). Each list models only
 the valid prefix before the first invalid read (u32::MAX) in its phase.
 Exhaustion without a match fails closed.
 
