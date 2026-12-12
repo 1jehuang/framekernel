@@ -30,6 +30,8 @@ pub const PID_LAST: i64 = 4_194_304;
 #[cfg(verus_keep_ghost)]
 verus! {
 
+pub closed spec fn fresh(ids: PidSpace) -> bool { ids.next == PID_BASE }
+
 pub open spec fn reset_spec(_prev: i64) -> i64 { PID_BASE }
 
 /// Counter after `k` successful allocations from `start` (`alloc`'s
@@ -64,6 +66,7 @@ pub struct PidSpace {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl PidSpace {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures fresh(r),))]
     pub const fn new() -> Self {
         PidSpace { next: PID_BASE }
     }
@@ -112,6 +115,37 @@ impl PidSpace {
         Some(p)
     }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+// Inductive step for mixed fork/thaw histories. The occupied prefix counts
+// ids, not calls. A rejected request leaves that entire prefix unchanged.
+// `new` and `reset` establish the base case (used == 0).
+fn verify_session_step(ids: &mut PidSpace, Ghost(used): Ghost<nat>, batch: Option<u64>)
+    -> (r: Option<i64>)
+    requires
+        old(ids).next == PID_BASE + used,
+        old(ids).next <= PID_LAST + 1,
+    ensures
+        ({
+            let count = match batch { Some(n) => n as int, None => 1int };
+            let first = PID_BASE + used;
+            if count > 0 && first + count <= PID_LAST + 1 {
+                r == Some(first as i64) && final(ids).next == first + count
+            } else {
+                r == None && final(ids).next == first
+            }
+        }),
+        PID_BASE + used <= final(ids).next <= PID_LAST + 1,
+{
+    match batch {
+        Some(n) => ids.alloc_n(n),
+        None => ids.alloc(),
+    }
+}
+
+} // verus!
 
 /// Compare successive thaw reservations with a wider, nonwrapping cursor.
 #[cfg(kani)]
