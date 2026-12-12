@@ -86,6 +86,7 @@ GATES=(
   "mem-quota-sites|light|python3 scripts/verify-mem-quota-sites.py --selftest|boot memory"
   "run-qemu-memcg-launch|std|scripts/run-qemu-memcg-launch.sh|boot memory"
   "release-gate-selftest|light|scripts/release-gate.sh --selftest|release"
+  "release-attempts|light|python3 scripts/test-release-attempts.py|release"
   "run-qemu-smp4-loop|std|scripts/run-qemu-smp4-loop.sh 5|smp"
   "run-qemu-smp4-entry|std|scripts/run-qemu-smp4-entry.sh|tlb-kpti"
   "run-qemu-smp192|std|scripts/run-qemu-smp192.sh|smp kstack"

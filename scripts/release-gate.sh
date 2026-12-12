@@ -49,22 +49,35 @@ if [[ ${1:-} == --selftest ]]; then
   rm -f "$t"; echo "release-gate: selftest PASS"; exit 0
 fi
 
-REV=$(git rev-parse --verify "${1:-HEAD}^{commit}") || exit 2
+REV=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}") || exit 2
 SHORT=${REV:0:12}
-mkdir -p target/release-gate
-R="$ROOT/target/release-gate/$SHORT.txt"
+base="$ROOT/target/release-gate"
+mkdir -p "$base" || exit 2
+exec 9>"$base/$SHORT.lock" || exit 2
+flock -n 9 || { echo "release-gate: already running for $SHORT" >&2; exit 2; }
+attempt=$(mktemp -d "$base/$SHORT.XXXXXXXX") || exit 2
+R="$attempt/receipt.txt"
+# Archive the previous receipt too, including pre-attempt-format runs. Replace
+# the public path with a non-green marker before doing any work for this run.
+current="$base/$SHORT.txt"
+if [[ -f $current ]]; then cp "$current" "$attempt/previous.txt" || exit 2; fi
+publish() {
+  cp "$R" "$attempt/current.tmp" && mv -fT "$attempt/current.tmp" "$current" || exit 2
+}
+tree=$(git rev-parse "$REV^{tree}") || exit 2
+printf 'rev %s\ntree %s\ndate %s\nattempt %s\n' "$REV" "$tree" "$(date -u +%FT%TZ)" "${attempt##*/}" >"$R" || exit 2
+publish
 # Outside target/: tree walkers skip any path containing /target.
-D=$(mktemp -d "${TMPDIR:-/tmp}/rk-release-gate.XXXXXXXX")
+D=$(mktemp -d "${TMPDIR:-/tmp}/rk-release-gate.XXXXXXXX") || exit 2
 git archive "$REV" | tar -x -C "$D" || exit 2
-{ echo "rev $REV"; echo "tree $(git rev-parse "$REV^{tree}")"; echo "date $(date -u +%FT%TZ)"; } >"$R"
 echo "release-gate: $REV in clean archive $D"
 
 gate() { # name, dir, cmd...
   local name=$1 dir=$2; shift 2
-  local log="$ROOT/target/release-gate/$SHORT.$name.log" rc
+  local log="$attempt/$name.log" rc
   echo "release-gate: running $name"
   (cd "$dir" && "$@") >"$log" 2>&1; rc=$?
-  echo "$name rc=$rc" >>"$R"
+  echo "$name rc=$rc" >>"$R" || exit 2
   [[ $rc == 0 ]] || { tail -n 15 "$log"; echo "release-gate: $name rc=$rc (log $log)"; }
 }
 
@@ -72,13 +85,17 @@ gate light-gates "$D" ./scripts/light-gates.sh
 gate check-proof-wiring "$D" python3 scripts/check-proof-wiring.py
 gate run-qemu "$D" ./scripts/run-qemu.sh
 if [[ ${RELEASE_GATE_SKIP_CLOUD:-0} == 1 ]]; then
-  echo "verify-verus rc=skipped" >>"$R"; echo "kani-safety rc=skipped" >>"$R"
+  printf 'verify-verus rc=skipped\nkani-safety rc=skipped\n' >>"$R" || exit 2
 else
   gate verify-verus "$ROOT" env RK_NO_LAUNCH=1 scripts/cloud-qemu.sh --mem64 --rev "$REV" scripts/verify-verus.sh
   gate kani-safety "$ROOT" env RK_NO_LAUNCH=1 RK_IMAGE=rk-kani scripts/cloud-qemu.sh --mem64 --rev "$REV" scripts/kani-safety-harnesses.sh
 fi
 
 if verdict "$R"; then
-  echo "verdict GREEN" >>"$R"; echo "release-gate: GREEN $REV (receipt $R)"; exit 0
+  echo "verdict GREEN" >>"$R" || exit 2
+  publish
+  echo "release-gate: GREEN $REV (receipt $R)"; exit 0
 fi
-echo "verdict RED" >>"$R"; echo "release-gate: RED $REV (receipt $R)"; exit 1
+echo "verdict RED" >>"$R" || exit 2
+publish
+echo "release-gate: RED $REV (receipt $R)"; exit 1
