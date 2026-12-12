@@ -380,7 +380,8 @@ def generate_snapshot(kernel_dir, repo_root):
     if not re.match(r"let t0 = now_ns\(\);\s*let mut g = cur_proc\(\)\.lock\(\);\s*"
                     r"let mut s = SCHED\.lock\(\);\s*let Some\(cur\) = g\.as_mut\(\) else \{\s*"
                     r"return SyscallAction::Return\(-ENOSYS\);\s*\};\s*ensure_session\(cur, &mut s\);\s*"
-                    r'let store = s\.life\.snapshots\.clone\(\)\.expect\("adopted session"\);\s*'
+                    r"let Some\(store\) = s\.life\.snapshots\.clone\(\) else \{\s*"
+                    r"return SyscallAction::Return\(-ENOSYS\);\s*\};\s*"
                     r"let snaps = store\.snapshots\.lock\(\);\s*let snap = match snaps\.resolve\(id, cur\.pid\) \{\s*"
                     r"Ok\(s\) => s,\s*Err\(e\) => return SyscallAction::Return\(e\),\s*\};", tb):
         raise Fail("live_snapshot::thaw must resolve in the current session for the current pid and propagate errors")

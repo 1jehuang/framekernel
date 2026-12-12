@@ -74,7 +74,9 @@ mutants=(
 # not as a side effect of a later Lean build failure.
 source_guards=(
   'linux_abi/tasks/live_snapshot.rs|s/let snap = match snaps.resolve(id, cur.pid)/let snap = match snaps.resolve(id, 0)/|thaw resolves as another caller'
-  'linux_abi/tasks/live_snapshot.rs|/fn thaw(/,/^}/s/s.life.snapshots.clone().expect("adopted session")/Store::new()/|thaw selects an unrelated store'
+  'linux_abi/tasks/live_snapshot.rs|/fn thaw(/,/^}/s/let Some(store) = s.life.snapshots.clone()/let Some(store) = Some(Store::new())/|thaw selects an unrelated store'
+  'linux_abi/tasks/live_snapshot.rs|/fn thaw(/,/^}/ { /let Some(store) = s.life.snapshots.clone() else {/,+1s/Return(-ENOSYS)/Return(0)/; }|thaw reports success on missing store'
+  'linux_abi/tasks/live_snapshot.rs|/fn thaw(/,/^}/s/let Some(store) = s.life.snapshots.clone()/let Some(store) = Some(s.life.snapshots.clone().unwrap())/|thaw panics on missing store'
   'linux_abi/tasks/live_snapshot.rs|s/snap.epoch, caller, self.scope.epoch/snap.epoch, caller, snap.epoch/|resolver compares against the saved epoch instead of the current epoch'
   'linux_abi/tasks/live_snapshot.rs|/fn thaw(/,/^}/s/Err(e) => return SyscallAction::Return(e),/Err(_) => return SyscallAction::Return(0),/|thaw reports success on resolution error'
 )
