@@ -101,10 +101,6 @@ impl RootLifetime {
     }
 }
 
-pub(super) fn alloc_pid() -> Result<i64, i64> {
-    SCHED.lock().life.ids.alloc().ok_or(-EAGAIN)
-}
-
 /// End a shared futex wait for a caught signal; true if a remote wake had
 /// already counted it (the wait then returns 0, see `cancel_for_signal`).
 pub(super) fn cancel_shared_wait(pid: i64, tid: u64) -> bool {
@@ -366,14 +362,15 @@ pub(super) fn charge_thread_id() -> Result<i64, i64> {
     )
 }
 
-/// Release `n` tasks (an exited thread) from this session's `pids`.
-pub(super) fn uncharge_pids(n: u64) {
-    SCHED.lock().pids.threads_gone(n);
+/// Release a non-last exited thread from this session's `pids`: one
+/// charge iff its thread-table entry was `removed` (`pids_flow`).
+pub(super) fn thread_exited(removed: bool) {
+    SCHED.lock().pids.threads_gone(crate::pids_flow::thread_exit(removed));
 }
 
 /// Threads of `p` besides its main task, each charged to `pids`.
 pub(super) fn extra_threads(p: &ProcessContext) -> u64 {
-    p.threads.threads.len().saturating_sub(1) as u64
+    crate::pids_flow::extra(p.threads.threads.len() as u64)
 }
 
 /// Set this session's `pids.max` (lowering below usage only blocks forks).

@@ -699,6 +699,10 @@ MUTANTS=(
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|} else if kind == CFG_ACPI20 && v2 == 0 {|} else if kind == CFG_ACPI20 {|later ACPI 2.0 entry overrides the first"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|let null = addr == 0;|let null = addr == 1;|null config-table pointer reported as the RSDP"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|    if v2 != 0 {|    if v1 == 0 \&\& v2 != 0 {|ACPI 1.0 RSDP preferred over 2.0"
+  "crates/kernel/verus/pids_flow.rs|crates/kernel/src/pids_flow.rs|    len.saturating_sub(1)|    len|P1.4 exit releases the main task's charge too (zombie reap underflows)"
+  "crates/kernel/verus/pids_flow.rs|crates/kernel/src/pids_flow.rs|    if !removed { 0 } else { 1 }|    1|P1.4 thread exit releases a charge it never removed from the table"
+  "crates/kernel/verus/pids_flow.rs|crates/kernel/src/pids_flow.rs|(St::Live { len, .. }, Ev::ThreadExit { removed }) => len >= 2 \|\| !removed,|(St::Live { len, .. }, Ev::ThreadExit { removed }) => true,|P1.4 last thread exits as a non-last thread (charge drops to 0 while live)"
+  "crates/kernel/verus/pids_flow.rs|crates/kernel/src/pids_flow.rs|    if len > 0 { len } else { 1 }|    if len > 0 { len } else { 2 }|P1.4 held charges a second task for an empty table"
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|    caller.ns == 0 |    caller.ns < 2 |tenant namespace 1 reaches every process"
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|caller.pid == parent,|parent != 0,|orphaned zombie visible to other tenants"
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|        Some(Reached { pid: target.pid })|        Some(Reached { pid: caller.pid })|reach token admits the caller pid"
@@ -907,6 +911,7 @@ fi
 # must not change without re-checking the Lean theorem.
 python3 scripts/verus_facts_lean.py --check || { echo "[verus] FAIL isolation-facts drift" >&2; fail=1; }
 python3 scripts/verify-pid-reach.py --mutants || { echo "[verus] FAIL verify-pid-reach.py" >&2; fail=1; }
+python3 scripts/verify-pids-flow.py --mutants || { echo "[verus] FAIL verify-pids-flow.py" >&2; fail=1; }
 python3 scripts/verify-frame-release-sites.py --mutants || { echo "[verus] FAIL verify-frame-release-sites.py" >&2; fail=1; }
 python3 scripts/verify-fork-tree-steps.py --mutants || { echo "[verus] FAIL verify-fork-tree-steps.py" >&2; fail=1; }
 python3 scripts/verify-frame-alloc-sites.py --mutants || { echo "[verus] FAIL verify-frame-alloc-sites.py" >&2; fail=1; }

@@ -73,6 +73,21 @@ fn clone_flag_errnos_match_linux() {
     assert_eq!(p.sys_clone(thread | sighand, 0, 0), e(libc::EINVAL));
 }
 
+/// P1.4: a stackless `CLONE_THREAD` (handled in-process by `sys_clone`)
+/// adds a thread-table entry, which `extra_threads` releases at exit, so it
+/// must be charged to `pids` (it was not: exiting released other tasks'
+/// charges, a `pids.max` bypass). `scripts/verify-pids-flow.py` pins it.
+#[test]
+fn stackless_clone_thread_charges_pids() {
+    let mut p = proc();
+    let f = (libc::CLONE_THREAD | libc::CLONE_SIGHAND | libc::CLONE_VM) as u64;
+    let (before, _) = super::tasks::pids_stats();
+    let tid = p.sys_clone(f, 0, 0);
+    assert!(tid > 0, "{tid}");
+    assert_eq!(super::tasks::pids_stats().0, before + 1);
+    assert_eq!(super::tasks::extra_threads(&p), 1);
+}
+
 #[test]
 fn futex_errnos_match_linux() {
     let mut p = proc();

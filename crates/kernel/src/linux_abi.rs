@@ -4407,7 +4407,10 @@ impl ProcessContext {
             return -EINVAL;
         }
         if (flags & CLONE_THREAD) != 0 {
-            let tid = match tasks::alloc_pid() {
+            // A thread-table entry is a task: charge `pids` like
+            // `queue_clone_thread` (it was uncharged here, yet released by
+            // `extra_threads` at exit, letting a tenant exceed pids.max).
+            let tid = match tasks::charge_thread_id() {
                 Ok(t) => t as u64,
                 Err(e) => return e,
             };
@@ -8669,9 +8672,7 @@ fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
                 // The exiting thread is gone: drop its table entry and its
                 // pids charge (the table no longer grows per spawned thread).
                 let dead = proc.active_tid;
-                if proc.threads.threads.remove(&dead).is_some() {
-                    tasks::uncharge_pids(1);
-                }
+                tasks::thread_exited(proc.threads.threads.remove(&dead).is_some());
                 proc.active_tid = next.tid;
                 proc.sig_blocked = next.sig_blocked;
                 proc.thread_pending = next.sig_pending;
