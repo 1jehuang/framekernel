@@ -5,6 +5,19 @@ Scope: untrusted Jcode execution on shared AWS Nitro bare metal. These are end-t
 **December 8 release decision: do not admit mutually untrusted tenants on shared metal.**
 The following results narrow specific obligations. They are not all from the same clean image.
 
+## What counts as done
+
+Track these outcomes independently. A successful worker request demonstrates functionality, not isolation. A proof about a model does not establish that the shipped implementation refines it. No automated result grants deployment approval.
+
+- [ ] **Specify whole-kernel safety and progress:** State the supported build configurations, adversary, observables, isolation, integrity, availability, crash semantics and exclusions as machine-checkable properties. A worker-only specification is narrower than the entire kernel.
+- [ ] **Map all shipped code to proof obligations:** Inventory linked Rust, dependencies, generated routines, assembly, unsafe interfaces and boot code. Account for each reachable path, including errors and interrupts. Fail on missing mappings. Record trusted components separately, never as verified code.
+- [ ] **Prove implementation refinement to image:** Compose the production proofs across concurrent subsystems. Connect verified semantics to linked artifacts or explicitly limit the claim to source under named compiler and linker assumptions. Reject unexplained axioms, skipped bodies and model-only substitutions.
+- [ ] **Independently replay and review TCB:** Rebuild and replay the complete evidence for one clean candidate. Review each trust assumption and outstanding counterexample. Report remaining risks and the precise scope of any theorem.
+
+**Working service:** require the real lifecycle, recovery, hostile peer and Nitro gates below on that candidate. **Safe to admit untrusted tenants:** separately require the [release contract](SERVERLESS-RELEASE-CONTRACT.md), independent review and operational sign-off. Neither outcome implies unconditional safety.
+
+Partial results: `27cbe5d7` covers usercopy AC exit states, `f426f688` modeled PCID ownership and pending bits, and `86aad279` strict stale-ticket ordering assuming linearized updates. `0cc28a93` proves injectivity for distinct fallback timestamps, not unpredictability or fork reseeding. In `d8448fc4` the loader refuses unreadable or rejected quotas. Four local QEMU cases cover enforcement, runtime-visible and short variable rejection, and optional absence. Absence still permits unlimited launch, so shared admission must require a provisioned limit.
+
 **Local startup gate passed:** QEMU revision `4f51167d4dcf7c6c7ad7fde7f7e968e0a02fb488` passed the covered-mount fixture, all four strict sandbox receipts including real Bubblewrap, and the Jcode exec-worker check for 16 outstanding reads matched by request ID. Cancellation reaped the hook descendant and a follow-up request matched. Guest curl reached the host by address and via DNS. This supersedes the historical local startup failures below, not the shared-metal release decision. Evidence: `target/rooted-release-covered/run/qemu-rustc.serial.log` (SHA-256 `sha256:411749e041e61b234dc107350c313e7711af61853d89d74ede39d9b668e59286`), EFI SHA-256 `sha256:0391734628ae895ea604a6627221870e8ff317f70100e510212472a28ea2fdbb`.
 
 **Local cold restore passed on replay.** Earlier `18a95e2` runs recovered workspace bytes but missed the two-second monotonic limit by tens of seconds. The KPTI repair in `82289fb` lets a real page fault proceed when the shadow entry differs only in its hardware Accessed bit. Two subsequent four-boot QEMU runs rejected a truncated image, restored the intact workspace, and measured first-resumed syscall clock deltas of 209,115 ns and 192,810 ns without changing the limit. Wrong-key controls passed. See `67fe4be` for serial hashes and scope: these development-checkout runs do not establish clean-candidate performance, CPU billing, durable publication, or two-host Nitro recovery.
