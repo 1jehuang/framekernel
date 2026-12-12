@@ -89,6 +89,28 @@ pub fn roundtrip(body_len: usize, limit: usize) -> Option<(usize, usize)> {
     }
 }
 
+// Start from an untrusted image rather than a successful seal. Every
+// structurally valid image can be reframed at its exact length, and each
+// in-bounds byte belongs to exactly the slice expected by `open`. This
+// checks framing only, not MAC validity or tenant authorization.
+#[cfg(verus_keep_ghost)]
+verus! {
+    fn open_reframe(len: usize, i: usize) {
+        if let Some((body_end, tag_start)) = split(len) {
+            let exact = sealed_len(body_end, len);
+            assert(exact == Some(len));
+            let smaller = sealed_len(body_end, len - 1);
+            assert(smaller.is_none());
+            if i < len {
+                let source = origin(body_end, i);
+                assert((source == Origin::Body) == (i < body_end));
+                assert((source == Origin::Owner) == (body_end <= i < tag_start));
+                assert((source == Origin::Tag) == (tag_start <= i < len));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
