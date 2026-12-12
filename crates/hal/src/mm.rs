@@ -1580,10 +1580,33 @@ pub fn zero_frame(frame: &PhysFrame) {
         return;
     }
     crate::cost::add(crate::cost::Cost::PageZeroed, 1);
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    #[cfg(all(
+        not(feature = "form-leaf"),
+        target_arch = "x86_64",
+        any(target_os = "uefi", target_os = "none")
+    ))]
     // SAFETY: Caller owns `frame`; under identity mapping `frame.addr` is writable RAM.
     unsafe {
         core::ptr::write_bytes(crate::phys::ptr::<u8>(frame.addr), 0, PAGE_SIZE as usize);
+    }
+    // FORM-CODEV G4: the FormLang frame-zero leaf (or its verified Rust
+    // reference when the `.o` is not linked), Verus spec `zero_frame_words`.
+    #[cfg(all(
+        feature = "form-leaf",
+        target_arch = "x86_64",
+        any(target_os = "uefi", target_os = "none")
+    ))]
+    {
+        // SAFETY: Caller owns `frame`; it is 4 KiB aligned (admitted above),
+        // so `FRAME_WORDS` u64s at its direct-map address are aligned,
+        // writable RAM that nothing else borrows for this call.
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(
+                crate::phys::ptr::<u64>(frame.addr),
+                crate::form_leaf::FRAME_WORDS,
+            )
+        };
+        crate::form_leaf::zero_frame_words(dst);
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = frame;
@@ -1600,7 +1623,37 @@ pub fn copy_frame(dst: &PhysFrame, src: SharedFrame) -> Result<(), &'static str>
     if refs.count(src.addr) == 0 {
         return Err("copy_frame source is not a live shared frame");
     }
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    // FORM-CODEV G4: the FormLang `bulkCopy` leaf (or its verified Rust
+    // reference when the `.o` is not linked), Verus spec `copy_frame_words`.
+    #[cfg(all(
+        feature = "form-leaf",
+        target_arch = "x86_64",
+        any(target_os = "uefi", target_os = "none")
+    ))]
+    {
+        // SAFETY: both frames are distinct and 4 KiB aligned, so the two
+        // `FRAME_WORDS`-word ranges are aligned and disjoint (`bulkCopy_spec`
+        // `hdis`); caller owns `dst`; `src` is a live shared frame and `refs`
+        // (held) keeps it from being freed or written during the copy.
+        let (d, s) = unsafe {
+            (
+                core::slice::from_raw_parts_mut(
+                    crate::phys::ptr::<u64>(dst.addr),
+                    crate::form_leaf::FRAME_WORDS,
+                ),
+                core::slice::from_raw_parts(
+                    crate::phys::ptr::<u64>(src.addr) as *const u64,
+                    crate::form_leaf::FRAME_WORDS,
+                ),
+            )
+        };
+        crate::form_leaf::copy_frame_words(d, s);
+    }
+    #[cfg(all(
+        not(feature = "form-leaf"),
+        target_arch = "x86_64",
+        any(target_os = "uefi", target_os = "none")
+    ))]
     // SAFETY: both frames are distinct, 4 KiB-aligned identity-mapped RAM; caller owns `dst`;
     // `src` is a live shared frame and `refs` (held) keeps it from being freed.
     unsafe {
@@ -2592,3 +2645,6 @@ mod proofs;
 #[cfg(kani)]
 #[path = "mm_smp_proofs.rs"]
 mod smp_proofs;
+
+// FORM-CODEV G4: the form-leaf frame copy/zero cover exactly one page.
+const _: () = assert!(crate::form_leaf::FRAME_WORDS * 8 == PAGE_SIZE as usize);

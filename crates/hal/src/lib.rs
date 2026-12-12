@@ -36,6 +36,8 @@ pub mod context;
 pub mod coresched;
 pub mod cost;
 pub mod cost_profile;
+#[cfg(kani)]
+mod cow_fork_race;
 pub mod cowref;
 pub mod cowref_step;
 pub mod debugreg;
@@ -84,8 +86,6 @@ pub mod nvme;
 pub mod pagebuf;
 pub mod pagebuf_view;
 pub mod paging;
-#[cfg(kani)]
-mod cow_fork_race;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)
@@ -98,6 +98,7 @@ pub mod phys;
 pub mod privilege;
 pub mod proofs;
 pub mod pt_share;
+pub mod pte_leaf;
 pub mod ring3_root;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
