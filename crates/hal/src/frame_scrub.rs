@@ -27,12 +27,15 @@ pub(crate) trait Scrubber {
     verus! {
     /// Frame `a` currently holds only zero bytes.
     uninterp spec fn zeroed(&self, a: u64) -> bool;
+    /// Ghost observation log, indexed independently of initial page contents.
+    uninterp spec fn calls(&self) -> Seq<u64>;
     /// Number of scrubs performed so far.
     uninterp spec fn scrubs(&self) -> nat;
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures
+            final(self).calls() == old(self).calls().push(addr),
             final(self).zeroed(addr),
             final(self).scrubs() == old(self).scrubs() + 1,
             forall|b: u64| b != addr ==> #[trigger] final(self).zeroed(b) == old(self).zeroed(b),
@@ -44,6 +47,11 @@ pub(crate) trait Scrubber {
 #[cfg_attr(verus_keep_ghost, verus_spec(
     requires head + count * PAGE <= u64::MAX,
     ensures
+        final(s).calls().len() == old(s).calls().len() + count,
+        forall|j: int| 0 <= j < old(s).calls().len() ==>
+            #[trigger] final(s).calls()[j] == old(s).calls()[j],
+        forall|j: int| 0 <= j < count ==>
+            #[trigger] final(s).calls()[old(s).calls().len() + j] == head + j * PAGE,
         final(s).scrubs() == old(s).scrubs() + count,
         forall|i: u64| i < count ==> #[trigger] final(s).zeroed((head + i * PAGE) as u64),
         forall|b: u64| (b < head || b >= head + count * PAGE)
@@ -55,6 +63,11 @@ pub(crate) fn scrub_span<S: Scrubber>(s: &mut S, head: u64, count: u64) {
         invariant
             i <= count,
             head + count * PAGE <= u64::MAX,
+            s.calls().len() == old(s).calls().len() + i,
+            forall|j: int| 0 <= j < old(s).calls().len() ==>
+                #[trigger] s.calls()[j] == old(s).calls()[j],
+            forall|j: int| 0 <= j < i ==>
+                #[trigger] s.calls()[old(s).calls().len() + j] == head + j * PAGE,
             s.scrubs() == old(s).scrubs() + i,
             forall|j: u64| j < i ==> #[trigger] s.zeroed((head + j * PAGE) as u64),
             forall|b: u64| (b < head || b >= head + i * PAGE)

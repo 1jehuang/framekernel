@@ -38,6 +38,7 @@ GATES=(
   "kani-safety-harnesses|kani|scripts/kani-safety-harnesses.sh|proof-replay"
   "verify-modelcheck|mem64|scripts/verify-modelcheck.sh|concurrency-models"
   "verify-lean-link|mem64|scripts/verify-lean-link.sh|lean-compose"
+  "verify-frame-scrub-lean|mem64|scripts/verify-frame-scrub-lean.sh|memory ownership"
   "verify-cost-lean|mem64|scripts/verify-cost-lean.sh|accounting"
   "verify-pt-cross-lean|mem64|scripts/verify-pt-cross-lean.sh|asm-unsafe"
   "verify-pt-walk-lean|mem64|scripts/verify-pt-walk-lean.sh|asm-unsafe"

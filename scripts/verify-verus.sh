@@ -618,6 +618,7 @@ MUTANTS=(
   "crates/hal/verus/pte_leaf.rs|crates/hal/src/pte_leaf.rs|                m.mem.insert(a, set_a(m.mem[a]))|                m.mem|G5 walk does not set the leaf A bit"
   "crates/hal/verus/pte_leaf.rs|crates/hal/src/pte_leaf.rs|m.mem.insert(a, set_d(set_a(m.mem[a])))|m.mem.insert(a, set_a(m.mem[a]))|G5 permitted write does not set the leaf D bit"
   "crates/hal/verus/pte_leaf.rs|crates/hal/src/pte_leaf.rs|    pte_set(entry, va, 0);|    pte_set(entry, va, 1);|G5 pte_clear stores a present entry"
+  "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        let a = head + i * PAGE;|        let a = head + (count - 1 - i) * PAGE;|scrub calls reversed despite identical final zeroed pages"
   "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        s.scrub(a);|        if i > 0 { s.scrub(a); }|first issued frame exposed unscrubbed"
   "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        s.scrub(a);|        s.scrub(a); s.scrub(a);|issued frame scrubbed twice"
   "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        s.scrub(a);|        s.scrub(a); if i + 1 == count { s.scrub(a + PAGE); }|scrubber also writes the first unissued frame"
