@@ -398,6 +398,33 @@ mod tests {
         modify("link", DirectoryMutation::Unlink(false)).unwrap();
     }
 
+    #[test]
+    fn open_at_directory_walks_dotdot_from_the_moved_pin() {
+        let mut v = CowVfs::new(10000);
+        for parent in ["old", "new"] {
+            v.mkdir("/tmp", parent).unwrap();
+            v.mkdir("/tmp", &format!("{parent}/peer")).unwrap();
+        }
+        v.mkdir("/tmp/old", "dir").unwrap();
+        let (saved_path, _, _, pin, _) = v.open_rooted_pinned("/tmp", "old/dir", true).unwrap();
+        let pin = pin.unwrap();
+        v.rename("/tmp", "old/dir", "new/dir", false).unwrap();
+        v.mkdir("/tmp/old", "dir").unwrap();
+        assert_ne!(v.ino(&saved_path), pin.ino());
+
+        // Walking from the saved path would also succeed, but reach the wrong peer.
+        let (path, _, _, peer, _) = v.open_at_directory(&pin, "../peer", true).unwrap();
+        assert_eq!(path, "/tmp/new/peer");
+        assert_eq!(peer.unwrap().ino(), v.ino("/tmp/new/peer"));
+
+        // Replacing the moved base must invalidate even a walk starting with `..`.
+        v.rename("/tmp", "old/dir", "new/dir", false).unwrap();
+        assert!(matches!(
+            v.open_at_directory(&pin, "../peer", true),
+            Err(VfsError::NotFound)
+        ));
+    }
+
     /// Rename/unlink racing a pinned base: the pin follows its directory,
     /// and a pin of a name renamed over never reaches the replacement.
     #[test]
