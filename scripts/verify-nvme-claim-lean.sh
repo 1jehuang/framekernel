@@ -13,6 +13,9 @@ start = rust.index('    static CLAIMED:')
 end = rust.index('\n\n    pub struct NvmeController', start)
 if sha256(rust[start:end+1].encode()).hexdigest() != 'f7372b6931ad88218837a8002fa0ce9e123edede9a06c7c8d2553dfe30d4afdb':
     raise SystemExit('review ControllerClaim projection: bitmap or RMW changed')
+retirement = rust[rust.index('    fn release_frame('):rust.index('    impl NvmeController {')]
+if sha256(retirement.encode()).hexdigest() != '8bb17620d45444df540d9ab476c03333beacb1788f9d58f67f225b28a2baf188':
+    raise SystemExit('review NVMe per-page release and sticky Drop result')
 for text, count in [('CLAIMED', 3), ('ControllerClaim', 5),
                     ('claim: Option<ControllerClaim>', 1),
                     ('let claim = ControllerClaim::acquire(dev)?;', 1),
@@ -26,6 +29,7 @@ path = Path('RkProofs/NvmeClaim.lean')
 lean = path.read_text()
 subprocess.run(['lean', '-DwarningAsError=true', path], check=True)
 for old, new, diagnostic in [
+    ('ok && page) true', 'page) true', 'unsolved goals'),
     ('<<< 3', '<<< 2', 'counterexample'),
     ('if c.bit then 0', 'if c.bit then 1', 'unsolved goals'),
     ('lost := true', 'bit := false', 'rfl')]:

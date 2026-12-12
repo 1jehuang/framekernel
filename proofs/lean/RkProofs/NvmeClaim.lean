@@ -91,4 +91,21 @@ theorem irreversible (r : Requester) (before after : List Event)
   | nil => rfl
   | cons e es ih => rw [List.foldl_cons, stable, ih]
 
+-- Model Drop's sticky &= over fixed queues, optional probe, then bulk.
+-- Each Boolean is the release result for one page, not a hardware claim.
+def finish (acked : Bool) (pages : List Bool) : Op :=
+  if acked && pages.foldl (fun ok page => ok && page) true then .drop else .forget
+
+theorem lostPage (r : Requester) (before after : List Event)
+    (live : before.foldl (step r) free = held) (acked : Bool) (prior suffix : List Bool) :
+    (before ++ [(r, finish acked (prior ++ false :: suffix))] ++ after).foldl (step r) free = quarantined := by
+  have sticky : suffix.foldl (fun ok page => ok && page) false = false := by
+    induction suffix with
+    | nil => rfl
+    | cons b bs ih => simpa only [List.foldl_cons, Bool.false_and] using ih
+  have lost : finish acked (prior ++ false :: suffix) = .forget := by
+    simp [finish, List.foldl_append, sticky]
+  rw [lost]
+  exact irreversible r before after live
+
 end RkProofs.NvmeClaim
