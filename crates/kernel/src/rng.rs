@@ -1,22 +1,19 @@
-//! Per-sandbox CSPRNG with mandatory re-seeding on snapshot fork (100% safe Rust).
-//!
-//! Security invariant: every snapshot fork MUST call `reseed_on_fork()` before
-//! returning to userspace so forked sandboxes never produce identical nonces or UUIDs.
-//!
-//! Enforced by the type system: `SandboxRng` is deliberately not `Clone`,
-//! and its fields are private to this module. The only ways to obtain one
-//! are [`SandboxRng::from_hardware`] (fresh entropy), [`SandboxRng::fork`]
-//! (copy + reseed) and [`FrozenRng::thaw`] (copy + reseed). A frozen copy
-//! ([`FrozenRng`]) cannot produce output. So no fork, clone, thaw or restore
-//! path can hand userspace a replayed stream; `scripts/verify-ring3-gate.py`
-//! checks the construction rules and `proofs::prove_rng_fork_and_thaw_reseed`
-//! (Kani) that both copy paths advance the epoch and change the state.
+//! Per-sandbox random sources. The legacy xoshiro state is noncryptographic.
+//! `getrandom` uses only a separately seeded HMAC generator. Its state is
+//! neither cloned nor frozen. If fresh CPU entropy is unavailable, output
+//! is disabled until a complete new instantiation succeeds. Arithmetic and
+//! provenance proofs about xoshiro do not prove entropy or HMAC security.
+
+#[path = "sandbox_drbg.rs"]
+mod sandbox_drbg;
+use sandbox_drbg::Drbg;
 
 #[path = "rng_core.rs"]
 pub(crate) mod rng_core;
 
-#[derive(Debug)]
 pub struct SandboxRng {
+    output: Option<Drbg>,
+    remaining: u32,
     state: [u64; 4],
     fork_epoch: u64,
     /// Ghost provenance (proofs/tests only): hardware entropy words mixed
@@ -40,10 +37,31 @@ const _: fn() = || {
     let _ = <SandboxRng as AmbiguousIfClone<_>>::some_item;
 };
 
+impl core::fmt::Debug for SandboxRng {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SandboxRng").finish_non_exhaustive()
+    }
+}
+
 impl SandboxRng {
+    // Never retain an inherited or expired key after a failed reseed.
+    fn reset_output(&mut self, mut draw: impl FnMut() -> Option<u64>) -> Option<()> {
+        self.output = None;
+        self.remaining = 0;
+        let mut seed = [0u8; 48];
+        for word in seed.chunks_exact_mut(8) {
+            word.copy_from_slice(&draw()?.to_le_bytes());
+        }
+        self.output = Some(Drbg::new(&seed));
+        self.remaining = 1 << 20;
+        Some(())
+    }
+
     /// Create a freshly seeded CSPRNG from hardware entropy.
     pub fn from_hardware() -> Self {
         let mut rng = Self {
+            output: None,
+            remaining: 0,
             state: [
                 hal::rng::hardware_entropy_u64(),
                 hal::rng::hardware_entropy_u64(),
@@ -54,7 +72,7 @@ impl SandboxRng {
             #[cfg(any(test, kani))]
             fresh_words: 4,
         };
-        // Mix initial state thoroughly.
+        let _ = rng.reset_output(hal::rng::try_hardware_entropy_u64);
         let _ = rng.next_u64();
         rng
     }
@@ -63,6 +81,8 @@ impl SandboxRng {
     #[must_use]
     pub fn fork(&self) -> Self {
         let mut c = Self {
+            output: None,
+            remaining: 0,
             state: self.state,
             fork_epoch: self.fork_epoch,
             #[cfg(any(test, kani))]
@@ -82,6 +102,7 @@ impl SandboxRng {
 
     /// Mandatory re-seed on snapshot fork / restore.
     pub fn reseed_on_fork(&mut self) {
+        let _ = self.reset_output(hal::rng::try_hardware_entropy_u64);
         self.fork_epoch = self.fork_epoch.wrapping_add(1);
         let e = [
             hal::rng::hardware_entropy_u64(),
@@ -102,17 +123,24 @@ impl SandboxRng {
         rng_core::step(&mut self.state)
     }
 
-    /// Fill `buf` with random bytes (backs Linux `getrandom(2)`).
-    pub fn fill_bytes(&mut self, buf: &mut [u8]) {
-        let mut chunks = buf.chunks_exact_mut(8);
-        for c in &mut chunks {
-            c.copy_from_slice(&self.next_u64().to_le_bytes());
+    /// One bounded getrandom request. Failure publishes no bytes.
+    pub(crate) fn fill_bytes(&mut self, buf: &mut [u8]) -> Option<()> {
+        self.fill_with(buf, hal::rng::try_hardware_entropy_u64)
+    }
+
+    fn fill_with(&mut self, buf: &mut [u8], draw: impl FnMut() -> Option<u64>) -> Option<()> {
+        if buf.is_empty() {
+            return Some(());
         }
-        let rem = chunks.into_remainder();
-        if !rem.is_empty() {
-            let tail = self.next_u64().to_le_bytes();
-            rem.copy_from_slice(&tail[..rem.len()]);
+        if buf.len() > 256 {
+            return None;
         }
+        if self.remaining == 0 {
+            self.reset_output(draw)?;
+        }
+        self.output.as_mut()?.generate(buf);
+        self.remaining -= 1;
+        Some(())
     }
 
     pub fn fork_epoch(&self) -> u64 {
@@ -144,6 +172,8 @@ impl FrozenRng {
     #[must_use]
     pub fn thaw(&self) -> SandboxRng {
         let mut r = SandboxRng {
+            output: None,
+            remaining: 0,
             state: self.state,
             fork_epoch: self.fork_epoch,
             #[cfg(any(test, kani))]
@@ -163,6 +193,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_entropy_invalidates_output_even_after_partial_draws() {
+        let mut rng = SandboxRng::from_hardware();
+        let mut bytes = [0xa5; 256];
+        for fail_at in 0..6 {
+            rng.reset_output(|| Some(1)).unwrap();
+            let mut n = 0;
+            assert!(
+                rng.reset_output(|| {
+                    n += 1;
+                    (n <= fail_at).then_some(2)
+                })
+                .is_none()
+            );
+            assert!(rng.output.is_none());
+            assert_eq!(rng.fill_with(&mut bytes, || None), None);
+            assert_eq!(bytes, [0xa5; 256]);
+        }
+        rng.fill_with(&mut bytes, || Some(3)).unwrap();
+        assert_ne!(bytes, [0xa5; 256]);
+        rng.remaining = 0;
+        let prior = bytes;
+        assert_eq!(rng.fill_with(&mut bytes, || None), None);
+        assert_eq!(bytes, prior);
+        assert!(rng.output.is_none());
+    }
+
+    #[test]
     fn forked_sandboxes_diverge_immediately_after_reseed() {
         let parent = SandboxRng::from_hardware();
         let mut child_a = parent.fork();
@@ -174,8 +231,8 @@ mod tests {
 
         let mut out_a = [0u8; 32];
         let mut out_b = [0u8; 32];
-        child_a.fill_bytes(&mut out_a);
-        child_b.fill_bytes(&mut out_b);
+        child_a.fill_bytes(&mut out_a).unwrap();
+        child_b.fill_bytes(&mut out_b).unwrap();
         assert_ne!(out_a, out_b, "forked sandboxes must never share RNG output");
     }
 }

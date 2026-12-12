@@ -3,11 +3,11 @@
 can reach Ring 3 with a randomness source it shares with another task, except
 the user-memory bytes Linux itself shares on fork (documented below).
 
-Generator arithmetic is proved in Verus (crates/kernel/verus/rng_core.rs:
+Legacy noncryptographic generator arithmetic is proved in Verus (crates/kernel/verus/rng_core.rs:
 reseed_mix injective in fresh entropy) and Kani
 (rng::reseed_proofs::prove_every_generator_reseeded_after_copy: every
 SandboxRng reachable through from_hardware/fork/freeze/thaw has mixed >= 256
-fresh bits since its last copy). verify-clone-resync.py pins the reseed in
+source bits since its last copy). HMAC security and CPU entropy quality are not proved. verify-clone-resync.py pins the reseed in
 spawn_child_context_with/execve/capture. This lint closes the remaining
 call-site gaps:
 
@@ -106,8 +106,26 @@ def check(files, vdso):
                 errs.append(f"{r}: unvetted generator copy: {s}")
     # 2. getrandom draws from the per-process generator.
     gr = fn_body(la, "sys_getrandom")
-    if "self.rng.fill_bytes(kbuf);" not in gr:
-        errs.append("sys_getrandom does not draw from the per-process reseeded generator")
+    guard = 'if self.rng.fill_bytes(kbuf).is_none() { return -EAGAIN; } self.copy_out(buf_ptr, kbuf)'
+    if guard not in ' '.join(gr.split()):
+        errs.append('getrandom must fail before copying unseeded output')
+    rng = files.get('rng.rs', '')
+    for method, steps in {
+        'from_hardware': ['rng.reset_output(hal::rng::try_hardware_entropy_u64)'],
+        'reseed_on_fork': ['self.reset_output(hal::rng::try_hardware_entropy_u64)'],
+        'reset_output': ['self.output = None;', 'self.remaining = 0;', 'let mut seed = [0u8; 48];',
+                         'seed.chunks_exact_mut(8)', 'draw()?.to_le_bytes()',
+                         'self.output = Some(Drbg::new(&seed));', 'self.remaining = 1 << 20;'],
+        'fill_bytes': ['self.fill_with(buf, hal::rng::try_hardware_entropy_u64)'],
+        'fill_with': ['if buf.len() > 256', 'if self.remaining == 0', 'self.reset_output(draw)?;',
+                      'self.output.as_mut()?.generate(buf);', 'self.remaining -= 1;'],
+    }.items():
+        body = fn_body(rng, method)
+        for step in steps:
+            if step not in body:
+                errs.append(f'{method}: missing or reordered {step}')
+                break
+            body = body.split(step, 1)[1]
     if "Ok(()) => self.sys_getrandom(args.a1, args.a2)," not in la:
         errs.append("SYS_GETRANDOM does not dispatch to sys_getrandom")
     # 3. raw entropy consumers are vetted.
@@ -145,7 +163,12 @@ def load():
 
 MUTANTS = [
     ("linux_abi.rs", "rng: SandboxRng::from_hardware(),", "rng: crate::rng::FrozenRng::zero().thaw(),"),
-    ("linux_abi.rs", "        self.rng.fill_bytes(kbuf);\n", "        kbuf.fill(0);\n"),
+    ('linux_abi.rs', 'if self.rng.fill_bytes(kbuf).is_none()', 'if false'),
+    ('rng.rs', 'self.output = None;', ''),
+    ('rng.rs', 'draw()?.to_le_bytes()', 'draw().unwrap_or(0).to_le_bytes()'),
+    ('rng.rs', 'self.reset_output(hal::rng::try_hardware_entropy_u64)', 'Some(())'),
+    ('rng.rs', 'self.output.as_mut()?.generate(buf);', 'buf.fill(0);'),
+    ('rng.rs', 'self.remaining -= 1;', ''),
     ("linux_abi.rs", "Ok(()) => self.sys_getrandom(args.a1, args.a2),", "Ok(()) => 0,"),
     ("elf.rs", "let rand_bytes = at_random_bytes(hal::rng::hardware_entropy_u64);",
      "let rand_bytes = at_random_bytes(|| 0x1234);"),

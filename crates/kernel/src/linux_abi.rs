@@ -4404,7 +4404,9 @@ impl ProcessContext {
         let len = (count as usize).min(256);
         let mut storage = [0u8; 256];
         let kbuf = &mut storage[..len];
-        self.rng.fill_bytes(kbuf);
+        if self.rng.fill_bytes(kbuf).is_none() {
+            return -EAGAIN;
+        }
         self.copy_out(buf_ptr, kbuf)
             .map(|()| len as i64)
             .unwrap_or_else(|e| e)
