@@ -71,6 +71,13 @@ pub fn credit(tokens: &mut u64, k: u64, burst: u64) {
         *old(tokens) <= burst,
     ensures
         *final(tokens) <= burst,
+        forall |s: St| s.t == *old(tokens) && s.last == *old(last) ==> {
+            let e = #[trigger] step(s, burst as nat, period as nat, Step::Refill(now as nat));
+            &&& e.t == *final(tokens)
+            &&& e.last == *final(last)
+            &&& e.granted == s.granted
+            &&& e.minted == s.minted + (if now > s.last { (now - s.last) / (period as int) } else { 0int })
+        },
         now <= *old(last) ==> *final(last) == *old(last) && *final(tokens) == *old(tokens),
         now > *old(last) ==> ({
             let k = (now - *old(last)) / (period as int);
@@ -88,6 +95,13 @@ pub fn refill(tokens: &mut u64, last: &mut u64, now: u64, burst: u64, period: u6
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         r == (*old(tokens) >= n),
+        forall |s: St, b: nat, p: nat| s.t == *old(tokens) ==> {
+            let e = #[trigger] step(s, b, p, Step::Take(n as nat));
+            &&& e.t == *final(tokens)
+            &&& e.last == s.last
+            &&& e.minted == s.minted
+            &&& e.granted == s.granted + (if r { n as nat } else { 0nat })
+        },
         r ==> *final(tokens) == *old(tokens) - n,
         !r ==> *final(tokens) == *old(tokens),
 ))]
