@@ -109,3 +109,17 @@ d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
 a068eef1a8b1619181bdf8c1786bdddf30dd92ab50e49321464626626534b62f  host.log
 79632eca956e372dbb281652e960c8ae20e9e761ebe7d30edaee0247e1bdfaed  serial.log
 ```
+
+## Batched calls and cancellation after thaw
+
+Clean revision `0fc1789c66ee25e1deeca3ccbe18230876b4c456` passed the two-vCPU KVM host replay. After challenges 1082292008, 1442379877, 1285511779 and 377519178 and the six tools, the host issued 16 distinct reads before collecting replies. The checker matches IDs and contents independently of reply order. This tests outstanding calls, not simultaneous CPU execution.
+
+A read while the hook was live identified shell 3031 and child 3032. After cancellation the session root reaped the exact adopted child with SIGKILL status 9. Both PIDs disappeared, the follow-up succeeded and the restored quota test reclaimed and reused memory. This is not a latency bound, public API test or Nitro result.
+
+```text
+27c65a71c3d8f86a60c55e6addf063038abcedc2b8e1b42c5f18105a5afb66eb  esp/EFI/BOOT/BOOTX64.EFI
+d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
+9ae330f1b8ca438a3038123a9e5c894a5dc75fb3a0b119f7e715b29db786e7c0  root.tar
+b4f454df1263a76b301ba35d534f9dd4f09b473d743943e3b76e5e8ddfbc2ef9  host.log
+54e1316d2c9b8b1d010e6cd89cf2638252c5117955ccc46cdca126f6e36c1655  serial.log
+```
