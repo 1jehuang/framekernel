@@ -50,3 +50,12 @@ if out=$(sed 's/\.fatal :: _ => some .fatal/.fatal :: _ => some .ready/' "$model
 fi
 grep -q 'case succ.cons.fatal' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'NVMe enable: rejected fatal-as-ready'
+
+model=RkProofs/NvmeDisable.lean
+lean -DwarningAsError=true "$model"
+if out=$(sed 's/\.fatal :: _ => some .fatal/.fatal :: _ => some .disabled/' "$model" | lean --stdin 2>&1); then
+    echo 'NVMe fatal status accepted as disabled' >&2
+    exit 1
+fi
+grep -q 'case succ.cons.fatal' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'NVMe disable: rejected fatal-as-disabled'
