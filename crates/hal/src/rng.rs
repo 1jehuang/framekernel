@@ -1,4 +1,4 @@
-//! Hardware entropy source (`RDRAND` / `RDTSC` fallback) for CSPRNG seeding and fork re-seeding.
+//! Strict RDRAND acquisition and legacy noncryptographic clock-mixed draws.
 
 /// Zero this slice even if it is never read again. Copies elsewhere are unaffected.
 pub fn wipe_bytes(bytes: &mut [u8]) {

@@ -82,6 +82,7 @@ GATES=(
   "serverless-scope-replay|light|python3 scripts/test-serverless-scope.py|acceptance-worker"
   "live-worker-host-tests|light|python3 scripts/test-live-worker-host.py|acceptance-worker"
   "worker-batch-lean|mem64|scripts/verify-worker-batch-lean.sh|acceptance-worker"
+  "drbg-budget|mem64|scripts/verify-drbg-budget.sh|snapshot isolation"
   "worker-recovery-tests|light|python3 scripts/test-worker-recovery.py|acceptance-worker"
   "efi-descriptor-sites|light|python3 scripts/verify-efi-descriptor-sites.py --selftest|boot"
   "mem-quota-sites|light|python3 scripts/verify-mem-quota-sites.py --selftest|boot memory"

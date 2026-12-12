@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/drbg_budget.rs|crates/kernel/src/drbg_budget.rs|let reseed = remaining == 0;|let reseed = remaining < len as u32;|DRBG charges bytes instead of calls for reseed"
+  "crates/kernel/verus/drbg_budget.rs|crates/kernel/src/drbg_budget.rs|available - 1|available|DRBG generation consumes no budget"
+  "crates/kernel/verus/drbg_budget.rs|crates/kernel/src/drbg_budget.rs|if len > 256 |if len > 257 |DRBG oversized request admitted"
   "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|        if ok {|        if true {|strict entropy accepts invalid draw"
   "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|return Some(val);|return Some(0);|strict entropy substitutes a constant"
   "crates/kernel/verus/rng_core.rs|crates/kernel/src/rng_core.rs|let result = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);|let result = s[1].wrapping_mul(5).rotate_left(8).wrapping_mul(9);|wrong sandbox output rotation"

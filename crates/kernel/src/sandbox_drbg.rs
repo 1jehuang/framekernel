@@ -10,6 +10,13 @@ pub(super) struct Drbg {
     value: [u8; 32],
 }
 
+impl Drop for Drbg {
+    fn drop(&mut self) {
+        hal::rng::wipe_bytes(&mut self.key);
+        hal::rng::wipe_bytes(&mut self.value);
+    }
+}
+
 impl Drbg {
     pub(super) fn new(seed: &[u8; 48]) -> Self {
         let mut state = Self {

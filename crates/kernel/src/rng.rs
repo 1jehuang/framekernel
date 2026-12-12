@@ -4,12 +4,24 @@
 //! is disabled until a complete new instantiation succeeds. Arithmetic and
 //! provenance proofs about xoshiro do not prove entropy or HMAC security.
 
+#[path = "drbg_budget.rs"]
+mod drbg_budget;
 #[path = "sandbox_drbg.rs"]
 mod sandbox_drbg;
 use sandbox_drbg::Drbg;
 
 #[path = "rng_core.rs"]
 pub(crate) mod rng_core;
+
+/// Wipe the owned storage on all normal exits, including partial seed failure
+/// and failed usercopy. Does not cover compiler temporaries or registers.
+pub(crate) struct SecretBytes<const N: usize>(pub(crate) [u8; N]);
+
+impl<const N: usize> Drop for SecretBytes<N> {
+    fn drop(&mut self) {
+        hal::rng::wipe_bytes(&mut self.0);
+    }
+}
 
 pub struct SandboxRng {
     output: Option<Drbg>,
@@ -48,11 +60,11 @@ impl SandboxRng {
     fn reset_output(&mut self, mut draw: impl FnMut() -> Option<u64>) -> Option<()> {
         self.output = None;
         self.remaining = 0;
-        let mut seed = [0u8; 48];
-        for word in seed.chunks_exact_mut(8) {
+        let mut seed = SecretBytes([0u8; 48]);
+        for word in seed.0.chunks_exact_mut(8) {
             word.copy_from_slice(&draw()?.to_le_bytes());
         }
-        self.output = Some(Drbg::new(&seed));
+        self.output = Some(Drbg::new(&seed.0));
         self.remaining = 1 << 20;
         Some(())
     }
@@ -129,17 +141,15 @@ impl SandboxRng {
     }
 
     fn fill_with(&mut self, buf: &mut [u8], draw: impl FnMut() -> Option<u64>) -> Option<()> {
+        let (reseed, next) = drbg_budget::plan(self.remaining, buf.len())?;
         if buf.is_empty() {
             return Some(());
         }
-        if buf.len() > 256 {
-            return None;
-        }
-        if self.remaining == 0 {
+        if reseed {
             self.reset_output(draw)?;
         }
         self.output.as_mut()?.generate(buf);
-        self.remaining -= 1;
+        self.remaining = next;
         Some(())
     }
 
@@ -191,6 +201,35 @@ impl FrozenRng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhaustion_replaces_key_before_next_nonempty_request() {
+        let mut rng = SandboxRng::from_hardware();
+        rng.reset_output(|| Some(1)).unwrap();
+        rng.remaining = 1;
+        let mut bytes = [0; 32];
+        rng.fill_with(&mut bytes, || panic!("early reseed"))
+            .unwrap();
+        assert_eq!(rng.remaining, 0);
+        rng.fill_with(&mut [], || panic!("empty reseed")).unwrap();
+        assert!(
+            rng.fill_with(&mut [0; 257], || panic!("oversize reseed"))
+                .is_none()
+        );
+        let mut n = 0;
+        rng.fill_with(&mut bytes, || {
+            n += 1;
+            Some(2)
+        })
+        .unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(rng.remaining, (1 << 20) - 1);
+        let mut expected = [0; 32];
+        let mut fresh = SandboxRng::from_hardware();
+        fresh.reset_output(|| Some(2)).unwrap();
+        fresh.fill_with(&mut expected, || None).unwrap();
+        assert_eq!(bytes, expected);
+    }
 
     #[test]
     fn unavailable_entropy_invalidates_output_even_after_partial_draws() {

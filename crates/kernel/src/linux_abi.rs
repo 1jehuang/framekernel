@@ -4402,8 +4402,8 @@ impl ProcessContext {
 
     fn sys_getrandom(&mut self, buf_ptr: u64, count: u64) -> i64 {
         let len = (count as usize).min(256);
-        let mut storage = [0u8; 256];
-        let kbuf = &mut storage[..len];
+        let mut storage = crate::rng::SecretBytes([0u8; 256]);
+        let kbuf = &mut storage.0[..len];
         if self.rng.fill_bytes(kbuf).is_none() {
             return -EAGAIN;
         }
