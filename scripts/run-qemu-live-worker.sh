@@ -35,11 +35,21 @@ case "${LIVE_TRANSPORT:-internal}" in
     for i in {0..15}; do
       printf 'batch-%s-end\n' "$i" > "$D/root/workspace/batch-$i"
     done
-    for tool in bash rg sleep; do
+    for tool in bash rg sleep git python3 node; do
       cp -L "/bin/$tool" "$D/root/bin/$tool"
       ldd "/bin/$tool" > "$D/$tool.ldd"
       while read -r lib; do cp -L "$lib" "$D/root/usr/lib/"; done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' "$D/$tool.ldd")
     done
+    py_lib=$(/bin/python3 -I -S -c 'import sys; print(sys._stdlib_dir)')
+    mkdir -p "$D/root$py_lib/lib-dynload"
+    # Stage only standard library source, never site packages or bytecode caches.
+    [[ $py_lib == /usr/lib/python* && -d $py_lib/encodings ]]
+    for pkg in encodings re collections; do
+      mkdir -p "$D/root$py_lib/$pkg"
+      cp "$py_lib/$pkg"/*.py "$D/root$py_lib/$pkg/"
+    done
+    cp "$py_lib"/*.py "$D/root$py_lib/"
+    cp crates/usertest/jcode_cli_probe.sh "$D/root/bin/cli-probe.sh"
     cp crates/usertest/jcode_mcp_probe.sh "$D/root/bin/mcp-probe.sh"
     cp "$D/root/bin/bash" "$D/root/bin/sh"
     mkdir -p "$D/root/tmp"

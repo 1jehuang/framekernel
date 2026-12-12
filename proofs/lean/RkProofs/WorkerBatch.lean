@@ -25,7 +25,7 @@ theorem once {pending replies : List Reply} (ids : (pending.map Prod.fst).Nodup)
 -- Distinct request classes. Cancel targets the existing hook, not a new RPC.
 theorem namespaces (challenge tool batch poll : Nat)
     (lo : 2 ≤ challenge) (hi : challenge < 2^31)
-    (t : tool < 6) (b : batch < 16) (p : poll < 500) :
+    (t : tool < 7) (b : batch < 16) (p : poll < 500) :
     1 < challenge ∧ challenge < 2147483648 + tool ∧
     2147483648 + tool < 2147483664 + batch ∧
     2147483664 + batch < 2147483680 ∧

@@ -44,7 +44,7 @@ def exchange(stream):
         if result != expected or type(result['id']) is not int:
             raise ValueError('restored worker challenge response mismatch')
     expected_tools = json.loads(TOOLS.replace('@NONCE@', str(ids[0])), object_pairs_hook=unique_fields)
-    if len(expected_tools) != 6:
+    if len(expected_tools) != 7:
         raise ValueError('incomplete tool fixture')
     for index, expected in enumerate(expected_tools):
         row = stream.readline(8192)
@@ -77,12 +77,12 @@ def exchange(stream):
     if stream.read(1):
         raise ValueError('unexpected extra worker response')
     print('host verified 16 batch reads and cancel follow-up', flush=True)
-    print('host verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP', flush=True)
+    print('host verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP and Python Git Node', flush=True)
     print('host verified restored worker RPC ids:', *ids, flush=True)
 
 
 def check_logs(host, serial):
-    match = re.fullmatch(r'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
+    match = re.fullmatch(r'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash with stdio MCP and Python Git Node\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
     if not match:
         raise ValueError('missing host receipt')
     ids = match[1].split()

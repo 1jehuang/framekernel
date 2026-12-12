@@ -58,5 +58,14 @@
     "metadata": null,
     "images": [],
     "error": null
+  },
+  {
+    "type": "result",
+    "id": 2147483654,
+    "output": "cli-roundtrip:EDITED-@NONCE@\n",
+    "title": "verify CLI",
+    "metadata": null,
+    "images": [],
+    "error": null
   }
 ]
