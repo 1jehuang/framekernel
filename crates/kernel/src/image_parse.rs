@@ -48,12 +48,12 @@ pub open spec fn sum(ns: Seq<usize>) -> int
     if ns.len() == 0 { 0 } else { sum(ns.drop_last()) + ns.last() }
 }
 
-/// Over ANY orphan sequence an accepted import holds at most `budget`
-/// bytes in total and the remaining budget is exactly what is left.
+/// An orphan sequence is refused exactly when its total exceeds the budget.
+/// Exact fits succeed, including trailing zero-byte charges.
 pub proof fn lemma_budget(budget: usize, ns: Seq<usize>)
     ensures match budget_run(budget, ns) {
         Some(b) => sum(ns) + b == budget && sum(ns) <= budget,
-        None => true,
+        None => sum(ns) > budget,
     },
     decreases ns.len(),
 {
