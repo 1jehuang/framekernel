@@ -482,6 +482,20 @@ pub proof fn lemma_exited_and_spawn_frozen(start: u64, evs: Seq<KEv>, n: u64, e:
     lemma_ledger_conservation(start, evs, n);
 }
 
+
+// A delayed usage sample cannot redistribute time between user and system,
+// even if its independently sampled system counter is newer.
+fn stale_read_preserves_split(
+    last: &mut [(u64, u64)], d: usize, usage: u64, sys: u64, stale: u64, other_sys: u64,
+)
+    requires stale <= usage,
+{
+    let first = stat_step_at(last, d, usage, sys);
+    let ghost after_first = last@;
+    let second = stat_step_at(last, d, stale, other_sys);
+    assert(second == first);
+    assert(last@ =~= after_first);
+}
 } // verus!
 
 /// Charge `now - since` to `acc` (0 if the clock reads earlier than the
