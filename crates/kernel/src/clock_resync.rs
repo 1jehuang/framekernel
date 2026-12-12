@@ -32,6 +32,13 @@ pub open spec fn chain(lag: u64, steps: Seq<(u64, u64)>) -> u64
     }
 }
 
+/// Moving both endpoints preserves their modular difference.
+pub proof fn lemma_shift(a: u64, b: u64, d: u64)
+    ensures wsub(wadd(a, d), wadd(b, d)) == wsub(a, b),
+            wsub(wadd(a, d), b) == wadd(wsub(a, b), d),
+{
+}
+
 /// Thaw resumes exactly at the frozen value, then advances by exactly `dt`
 /// with no drift while the result fits in u64.
 pub proof fn lemma_thaw_exact(lag: u64, frozen: u64, now: u64, dt: u64)
@@ -40,6 +47,10 @@ pub proof fn lemma_thaw_exact(lag: u64, frozen: u64, now: u64, dt: u64)
         wsub(frozen, lag) as int + dt as int <= u64::MAX ==>
             wsub(wadd(now, dt), wadd(lag, wsub(now, frozen))) == wsub(frozen, lag) + dt,
 {
+    let pause = wsub(now, frozen);
+    assert(wadd(frozen, pause) == now);
+    lemma_shift(frozen, lag, pause);
+    lemma_shift(now, wadd(lag, pause), dt);
 }
 
 /// Any chain of freeze/thaw steps: after the last thaw the clock reads
@@ -65,6 +76,51 @@ pub proof fn lemma_import_then_thaw(mono_ns: u64, guest: u64, now: u64)
         wsub(now, wadd(wsub(mono_ns, guest), wsub(now, mono_ns))) == guest,
 {
     lemma_thaw_exact(wsub(mono_ns, guest), mono_ns, now, 0);
+}
+
+/// Least suspend-inclusive value satisfying all three import floors.
+pub open spec fn boot_start(host: u64, guest: u64, src: Option<u64>) -> u64 {
+    let base = if guest > host { guest } else { host };
+    match src {
+        Some(b) => if b > base { b } else { base },
+        None => base,
+    }
+}
+
+pub proof fn lemma_elapsed(t: u64, lag: u64, d: u64)
+    requires t as int + d <= u64::MAX, wsub(t, lag) as int + d <= u64::MAX,
+    ensures wadd(t, d) == t as int + d,
+            wsub(wadd(t, d), lag) == wsub(t, lag) as int + d,
+{
+    lemma_shift(t, lag, d);
+}
+
+/// Import, wait `frozen` before thaw, then run for `active`. Unlike
+/// MONOTONIC, BOOTTIME includes the wait. Only the final BOOTTIME must fit:
+/// this also bounds the host and guest timelines, even on a new host.
+pub proof fn lemma_import_clock_pair(host: u64, guest: u64, src: Option<u64>,
+    frozen: u64, active: u64)
+    requires boot_start(host, guest, src) as int + frozen + active <= u64::MAX,
+    ensures ({
+        let start = boot_start(host, guest, src);
+        let thaw = wadd(host, frozen);
+        let now = wadd(thaw, active);
+        let boot = wsub(now, wsub(host, start));
+        let mono = wsub(now, wadd(wsub(host, guest), wsub(thaw, host)));
+        boot == start as int + frozen + active && mono == guest as int + active
+            && boot >= mono && boot >= now && (src.is_some() ==> boot >= src.unwrap())
+    }),
+{
+    let start = boot_start(host, guest, src);
+    assert(start >= host && start >= guest);
+    let lag = wsub(host, start);
+    assert(wsub(host, lag) == start);
+    lemma_elapsed(host, lag, frozen);
+    assert(wsub(wadd(host, frozen), lag) == start as int + frozen);
+    lemma_elapsed(wadd(host, frozen), lag, active);
+    assert(wsub(host, wsub(host, guest)) == guest);
+    lemma_import_then_thaw(host, guest, wadd(host, frozen));
+    lemma_thaw_exact(wsub(host, guest), host, wadd(host, frozen), active);
 }
 
 } // verus!
@@ -114,6 +170,7 @@ pub const fn import_mono_lag(mono_ns: u64, guest: u64) -> u64 {
 /// A live thaw leaves `boot_lag` alone; only an import changes it
 /// (`import_boot_lag`).
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == wsub(host_ns, boot_lag)))]
 pub const fn guest_boot(host_ns: u64, boot_lag: u64) -> u64 {
     host_ns.wrapping_sub(boot_lag)
 }
@@ -126,6 +183,10 @@ pub const fn guest_boot(host_ns: u64, boot_lag: u64) -> u64 {
 /// MONOTONIC (`prove_import_boottime_never_regresses`). Legacy images
 /// (`None`) fall back to the MONOTONIC floor.
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == wsub(mono_ns, boot_start(mono_ns, guest, src_boot)),
+    wsub(mono_ns, r) == boot_start(mono_ns, guest, src_boot),
+))]
 pub const fn import_boot_lag(mono_ns: u64, guest: u64, src_boot: Option<u64>) -> u64 {
     let floor = match src_boot {
         Some(b) if b > guest => b,
