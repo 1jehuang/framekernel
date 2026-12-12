@@ -16,6 +16,55 @@ verus! {
 global size_of usize == 8;
 }
 
+/// The adapter supplies ordered CSTS samples, without a liveness assumption.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) trait EnableStatus {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        uninterp spec fn calls(&self) -> nat;
+        uninterp spec fn stream(&self) -> spec_fn(int) -> u32;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+        final(self).calls() == old(self).calls() + 1,
+        final(self).stream() == old(self).stream(),
+        r == (old(self).stream())(old(self).calls() as int),
+    ))]
+    fn sample(&mut self) -> u32;
+}
+
+/// During enable, CSTS.CFS takes precedence over RDY (including all ones).
+/// Stop at the first nonpending sample. Never use this to infer DMA drain.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    old(s).calls() <= final(s).calls() <= old(s).calls() + limit,
+    forall|i:int| old(s).calls() <= i < final(s).calls()-1 ==>
+        (#[trigger] (old(s).stream())(i) & 3u32) == 0,
+    if final(s).calls() > old(s).calls() && ((old(s).stream())(final(s).calls()-1) & 3u32) != 0 {
+        r == (((old(s).stream())(final(s).calls()-1) & 3u32) == 1)
+    } else {
+        final(s).calls() == old(s).calls() + limit && !r
+    },
+))]
+pub(crate) fn wait_enabled<S: EnableStatus>(s: &mut S, limit: u32) -> bool {
+    let mut n = 0u32;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        n <= limit, s.calls() == old(s).calls() + n,
+        s.stream() == old(s).stream(),
+        forall|i:int| old(s).calls() <= i < s.calls() ==>
+            (#[trigger] (old(s).stream())(i) & 3u32) == 0,
+        decreases limit - n,
+    ))]
+    while n < limit {
+        let bits = s.sample() & 3;
+        if bits != 0 {
+            return bits == 1;
+        }
+        n += 1;
+        #[cfg(not(verus_keep_ghost))]
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// NVMe queue depth used by the HAL driver (entries per queue).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NVME_QUEUE_DEPTH: u16 = 16;

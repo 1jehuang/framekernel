@@ -107,6 +107,35 @@ fn partial_init_refunds_exactly_the_unpublished_frames() {
 }
 
 #[cfg(any(test, target_os = "uefi", target_os = "none"))]
+impl<F: FnMut() -> u32> plan::EnableStatus for F {
+    fn sample(&mut self) -> u32 {
+        self()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn enable_stops_on_fatal_even_if_ready_or_followed_by_success() {
+    for first in [0, 1, 2, 3, u32::MAX, 0x101, 0x103] {
+        for limit in 0..=3 {
+            let mut calls = 0;
+            let ok = plan::wait_enabled(
+                &mut || {
+                    calls += 1;
+                    if calls == 1 { first } else { 1 }
+                },
+                limit,
+            );
+            assert_eq!(
+                ok,
+                limit > 0 && first & 2 == 0 && (first & 1 != 0 || limit > 1)
+            );
+            assert_eq!(calls, limit.min(if first == 0 { 2 } else { 1 }));
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "uefi", target_os = "none"))]
 fn wait_disabled(limit: u32, mut status: impl FnMut() -> u32) -> bool {
     for _ in 0..limit {
         if status() & 1 == 0 {
@@ -586,15 +615,10 @@ mod driver {
                 core::ptr::write_volatile((bar0 + 0x30) as *mut u64, me.admin.cq.addr());
                 core::ptr::write_volatile((bar0 + 0x14) as *mut u32, cc);
 
-                let mut ready = false;
-                for _ in 0..5_000_000u32 {
-                    if (core::ptr::read_volatile((bar0 + 0x1C) as *const u32) & 1) != 0 {
-                        ready = true;
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-                if !ready {
+                if !super::plan::wait_enabled(
+                    &mut || core::ptr::read_volatile((bar0 + 0x1C) as *const u32),
+                    5_000_000,
+                ) {
                     return Err("NVMe controller failed to become ready");
                 }
             }

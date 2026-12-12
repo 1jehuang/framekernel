@@ -29,6 +29,16 @@ replace('    const BULK_PAGES:', '''    static LOSE_RESET: core::sync::atomic::A
     static FAIL_AFTER_GRANT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     static GRANTED_ADDRS: [core::sync::atomic::AtomicU64; 6] = [const { core::sync::atomic::AtomicU64::new(0) }; 6];
     const BULK_PAGES:''')
+# Inject only after real RDY so normal disable and revocation still run.
+replace('&mut || core::ptr::read_volatile((bar0 + 0x1C) as *const u32),', '''&mut || {
+                        let raw = core::ptr::read_volatile((bar0 + 0x1C) as *const u32);
+                        if raw & 1 == 0 { return raw; }
+                        match FAIL_AFTER_GRANT.load(core::sync::atomic::Ordering::Relaxed) {
+                            8 => raw | 2,
+                            9 => u32::MAX,
+                            _ => raw,
+                        }
+                    },''')
 # Establish a dirty witness before the device has any grant to this page.
 replace('                if crate::iommu::map_dma(dev, &f, true).is_err() {', '''                mm::write_frame(&f, 0, &[0xa5; 4096]).unwrap();
                 if crate::iommu::map_dma(dev, &f, true).is_err() {''')
@@ -172,12 +182,12 @@ replace('        pub fn init(dev:', '''        fn probe_retries(dev: &PciDevice)
             }
             FAIL_INITIAL_AT.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
             crate::kprintln!("NVMe partial init: all six OOM sites restored frame and grant counts");
-            for point in 1..=7 {
+            for point in 1..=9 {
                 let frames = mm::frame_stats().0;
                 let grants = crate::iommu::usage();
                 for a in &GRANTED_ADDRS { a.store(0, core::sync::atomic::Ordering::Relaxed); }
                 FAIL_AFTER_GRANT.store(point, core::sync::atomic::Ordering::Relaxed);
-                let expected = if point == 7 { "injected after queue creation" } else { "injected after grant" };
+                let expected = if point >= 8 { "NVMe controller failed to become ready" } else if point == 7 { "injected after queue creation" } else { "injected after grant" };
                 assert_eq!(Self::init(dev).err(), Some(expected));
                 assert_eq!(mm::frame_stats().0, frames);
                 assert_eq!(crate::iommu::usage(), grants);
@@ -187,6 +197,7 @@ replace('        pub fn init(dev:', '''        fn probe_retries(dev: &PciDevice)
                     if a != 0 { assert!(!mm::is_dma_pinned(a) && !crate::iommu::granted(dev, a)); }
                 }
             }
+            crate::kprintln!("NVMe fatal enable: RDY+CFS and unavailable status rolled back");
             FAIL_AFTER_GRANT.store(0, core::sync::atomic::Ordering::Relaxed);
             crate::kprintln!("NVMe partial init: six granted prefixes and live queue pair rolled back");
         }
@@ -246,6 +257,7 @@ for marker in 'NVMe drop checked: lost_reset=false frames=' 'NVMe partial init: 
     grep -aFq "$marker" target/serial.log
 done
 grep -aFq 'NVMe partial init: six granted prefixes and live queue pair rolled back' target/serial.log
+grep -aF 'NVMe fatal enable: RDY+CFS and unavailable status rolled back' target/serial.log
 for lost in false true; do
     grep -aFq "NVMe tenant allocation checked: reset_lost=$lost" target/serial.log
 done
