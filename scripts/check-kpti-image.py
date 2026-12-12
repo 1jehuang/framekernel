@@ -6,6 +6,8 @@ overlap the `.kentry` and `.kdata` spans reported by `highhalf::section`
 (Verus `kpti_plan::{in_span, span_bounds}`). That plan is only as good as the
 spans themselves, so this checks the image that boots:
 
+  0. Only .text and .kentry carry PE execute permission. Neither is writable.
+     This checks linked metadata, not permissions in live page tables.
   1. `.kentry` / `.kdata` exist, start page-aligned, are non-empty, and no
      other section shares any page of their page-rounded spans (otherwise
      the shadow tables would expose unrelated kernel code or data).
@@ -31,7 +33,7 @@ section's raw data); the kernel panics at boot if its runtime spans differ.
 
 usage: scripts/check-kpti-image.py [--selftest] [--stamp] [EFI [PDB]]
 """
-import os, re, subprocess, sys
+import os, re, struct, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REL = os.path.join(ROOT, "target/x86_64-unknown-uefi/release")
@@ -54,6 +56,51 @@ def sections(efi):
             out, re.S):
         secs.append((name, int(va, 16), int(vsz, 16)))
     return secs
+
+
+def check_linked_code(img, secs):
+    """Cross-check LLVM section facts with the COFF table, including unnamed slots."""
+    if len(img) < 64 or img[:2] != b'MZ':
+        raise Fail('missing DOS header')
+    pe = struct.unpack_from('<I', img, 60)[0]
+    if pe + 24 > len(img) or img[pe:pe + 4] != b'PE\0\0':
+        raise Fail('missing PE header')
+    count, optional = struct.unpack_from('<H12xH', img, pe + 6)
+    table = pe + 24 + optional
+    if count != len(secs) or table + 40 * count > len(img):
+        raise Fail('incomplete section inventory')
+    seen = set()
+    code = {'.text', '.kentry'}
+    for i, (name, va, size) in enumerate(secs):
+        at = table + 40 * i
+        raw, length, rva, flags = struct.unpack_from('<8sII20xI', img, at)
+        if (raw != name.encode().ljust(8, b'\0') or (length, rva) != (size, va)
+                or name in seen):
+            raise Fail(f'ambiguous section {name}')
+        seen.add(name)
+        execute, write = flags & 0x20000000, flags & 0x80000000
+        if bool(execute) != (name in code) or (execute and write):
+            raise Fail(f'unexpected PE permissions for {name}: {flags:#x}')
+        if name in code and (not size or va % PAGE):
+            raise Fail(f'empty or unaligned code section {name}')
+    if not code <= seen:
+        raise Fail('missing executable section')
+    return table
+
+
+def test_linked_code(img, secs, table):
+    for name, mask in [('.text', 0x80000000), ('.kentry', 0x80000000),
+                       ('.kdata', 0x20000000), ('.text', 0x20000000)]:
+        at = table + 40 * next(i for i, s in enumerate(secs) if s[0] == name) + 36
+        mutant = bytearray(img)
+        flags = struct.unpack_from('<I', img, at)[0]
+        struct.pack_into('<I', mutant, at, flags ^ mask)
+        try:
+            check_linked_code(mutant, secs)
+        except Fail:
+            print(f'  KILLED   {name} permission flip {mask:#x}')
+        else:
+            raise Fail(f'survived {name} permission flip {mask:#x}')
 
 
 def publics(pdb, secs):
@@ -237,6 +284,11 @@ def main():
     efi = args[0] if args else os.path.join(REL, "boot-uefi.efi")
     pdb = args[1] if len(args) > 1 else os.path.join(REL, "boot_uefi.pdb")
     secs = sections(efi)
+    with open(efi, 'rb') as f:
+        img = f.read()
+    table = check_linked_code(img, secs)
+    if '--selftest' in sys.argv:
+        test_linked_code(img, secs, table)
     pubs = publics(pdb, secs)
     sk, sd = source_items()
     base = image_base(efi) - next(s for s in secs if s[0] == ".text")[1]
