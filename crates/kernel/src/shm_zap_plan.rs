@@ -20,6 +20,8 @@
 //!   `ZAP_ROUNDS` rounds, then aborts (ENOMEM): the object never changes
 //!   after a partial unmap (an unmapped shared page just faults back in to
 //!   the same, unchanged frame);
+//! - only a retry advances the round. Both terminal outcomes report the
+//!   exact zero-based round that produced them;
 //! - every step strictly decreases a bounded measure: at most
 //!   `2 * ZAP_ROUNDS` passes, always ending in commit or abort.
 
@@ -77,6 +79,9 @@ pub open spec fn live(phase: u8, round: u8) -> bool {
         r.0 == UNMAP ==> phase == PREPARE && ok,
         r.0 == PREPARE || r.0 == UNMAP ==> live(r.0, r.1),
         r.0 <= ABORT,
+        r.1 < ZAP_ROUNDS,
+        r.1 == round + (if r.0 == PREPARE { 1int } else { 0int }),
+        live(r.0, r.1) ==> measure(r.0, r.1) == measure(phase, round) - 1,
         0 <= measure(r.0, r.1) < measure(phase, round),
 ))]
 #[inline]
@@ -107,6 +112,12 @@ mod tests {
 
     #[test]
     fn decisions() {
+        for round in 0..ZAP_ROUNDS {
+            assert_eq!(next(UNMAP, round, true), (COMMIT, round));
+            assert_eq!(next(PREPARE, round, false), (ABORT, round));
+        }
+        let last = ZAP_ROUNDS - 1;
+        assert_eq!(next(UNMAP, last, false), (ABORT, last));
         assert_eq!(run(&[true, true]), (COMMIT, 2));
         assert_eq!(run(&[false]), (ABORT, 1));
         assert_eq!(run(&[true, false, true, true]), (COMMIT, 4));
