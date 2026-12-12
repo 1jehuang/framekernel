@@ -348,5 +348,28 @@ pub fn selftest() -> Result<(), &'static str> {
             return Err("control-plane synchronous exec leak or host PID exposure");
         }
     }
+    // ENOEXEC takes the fresh PML4 path. Neither the caller's root nor the
+    // physical frame balance may change when the loader rejects this file.
+    empty.mkdir("/", "/bin").map_err(|_| "exec test mkdir")?;
+    empty
+        .write_file("/", "/bin/hello", b"not ELF")
+        .map_err(|_| "exec test file")?;
+    let saved = hal::paging::active_pml4();
+    let frames = hal::mm::frame_stats().0;
+    for _ in 0..3 {
+        let response = handle_http_request(
+            "POST /exec HTTP/1.1\r\n\r\n",
+            &mut sync,
+            &mut empty,
+            &mut rng,
+        );
+        if !response.ends_with(r#"{"ok":false,"op":"exec","pid":3000,"exit_status":-8}"#)
+            || sync.tenant_pid_count(owner) != 0
+            || hal::paging::active_pml4() != saved
+            || hal::mm::frame_stats().0 != frames
+        {
+            return Err("control-plane failed ELF leaked process or address space");
+        }
+    }
     crate::proc::check_exit_workspace_ownership()
 }
