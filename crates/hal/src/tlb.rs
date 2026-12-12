@@ -745,8 +745,10 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
     // slow (long interrupts-off section, pinned usercopy) gets the request
     // re-sent. A shootdown that still fails leaves stale translations behind,
     // recorded in `TIMEOUT_TAINT` so CoW breaks re-flush before copying.
-    // Verus `tlb_ack::shootdown_rounds`: `true` only if the log ends in a
-    // certified round (flush, fresh publish, IPI to every target, acks).
+    // Verus `shootdown_rounds` assumes stable membership: a local-only
+    // success needs no publish, a remote success needs a certified round.
+    // X86 re-reads membership. Sound omission during migration additionally
+    // depends on the root publication and pruning protocol.
     let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);
     if !ok {
         TIMEOUT_TAINT.store(true, Ordering::SeqCst);
@@ -2316,6 +2318,87 @@ mod self_index_tests {
             7
         );
         assert_eq!(scans, 2, "unregistered or large ids fall back to the scan");
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use crate::tlb_ack::{Initiator, shootdown_rounds};
+
+    struct Pair {
+        remote: bool,
+        flushes: u32,
+        ipis: u32,
+        published: u64,
+        ack: u64,
+        accept_at: u32,
+    }
+
+    impl Initiator for Pair {
+        fn cpus(&self) -> usize {
+            2
+        }
+        fn self_index(&self) -> usize {
+            0
+        }
+        fn is_target(&self, cpu: usize) -> bool {
+            cpu == 0 || self.remote
+        }
+        fn local_flush(&mut self, va: u64) {
+            assert_eq!(va, 0x4000);
+            self.flushes += 1;
+        }
+        fn publish(&mut self, generation: u64) {
+            assert_eq!(self.flushes, self.ipis + 1);
+            assert_eq!(self.published.checked_add(1), Some(generation));
+            self.published = generation;
+        }
+        fn send_ipi(&mut self, cpu: usize) {
+            assert_eq!(cpu, 1);
+            self.ipis += 1;
+            // A delayed ACK from the previous round must not certify this one.
+            self.ack = self.published - u64::from(self.ipis < self.accept_at);
+        }
+        fn acked(&self, _: usize) -> u64 {
+            self.ack
+        }
+        fn relax(&mut self) {}
+    }
+
+    #[test]
+    fn retry_budget_and_terminal_generation() {
+        for start in [0, u64::MAX - 2, u64::MAX - 1, u64::MAX] {
+            for remote in [false, true] {
+                for accept_at in 1..=4 {
+                    let mut generation = start;
+                    let mut pair = Pair {
+                        remote,
+                        flushes: 0,
+                        ipis: 0,
+                        published: start,
+                        ack: start,
+                        accept_at,
+                    };
+                    let ok = shootdown_rounds(&mut generation, &mut pair, 0x4000, 1, 2);
+                    let available = (u64::MAX - start).min(3) as u32;
+                    let sent = if remote { available.min(accept_at) } else { 0 };
+                    assert_eq!(ok, !remote || accept_at <= available);
+                    assert_eq!(pair.ipis, sent);
+                    assert_eq!(generation, start + u64::from(sent));
+                    assert_eq!(pair.published, generation);
+                    assert_eq!(
+                        pair.flushes,
+                        if !remote {
+                            1
+                        } else if ok {
+                            sent
+                        } else {
+                            3
+                        }
+                    );
+                }
+            }
+        }
     }
 }
 
