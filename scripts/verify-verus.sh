@@ -57,6 +57,10 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/destroy_plan.rs|crates/kernel/src/destroy_plan.rs|return kind_at(i);|return if row[1] != 0 { kind_at(1) } else { kind_at(i) };|teardown hides earlier residue"
+  "crates/kernel/verus/lease_step.rs|crates/kernel/src/lease_step.rs|let s1 = if s.mine[k as int] { upd(s, k as int, Cpu { want: false, ..x }) } else { s };|let s1 = if s.mine[k as int] { upd(s, k as int, Cpu { want: true, ..x }) } else { s };|lease request survives finish"
+  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|Err(now) => cur = now,|Err(now) => cur = now \| 1,|failed CAS invents an observation"
+  "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|if self.work < self.bound {|if fits \&\& self.work < self.bound {|rollback stops accounting on saturated bound"
   "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|            let hit = p.probe(i);|            let _ = p.probe(i); let hit = p.probe(i);|K-b3 rollback re-homing probes a candidate twice (uncharged work)"
   "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|                return Some(i);|                i += 0;|K-b3 rollback re-homing keeps probing past the first hit"
   "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|                self.work = self.work + 1;|                self.work = self.work + 2;|K-b3 rollback ghost counter drifts from the probes made"
