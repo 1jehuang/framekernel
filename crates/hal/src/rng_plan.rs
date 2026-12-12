@@ -46,13 +46,21 @@ pub const fn accept(ok: bool, val: u64, tsc: u64) -> Option<u64> {
     if ok { Some(val ^ tsc_mix(tsc)) } else { None }
 }
 
-/// No valid RDRAND draw: hash the TSC.
+/// No valid RDRAND draw: hash the TSC. The inverse modulo 2^64 proves
+/// distinct timestamps cannot collide on this path. Equal timestamps can
+/// repeat, and invertibility is not a claim of unpredictability.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15u64),
+        r.wrapping_mul(0xF1DE_83E1_9937_733Du64) == tsc,
 ))]
 #[inline]
 pub const fn fallback(tsc: u64) -> u64 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+            .wrapping_mul(0xF1DE_83E1_9937_733Du64) == tsc) by (bit_vector);
+    }
     tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
@@ -91,6 +99,7 @@ pub(crate) trait EntropySource {
     } else {
         final(e).calls() == old(e).calls() + (if old(e).supported() { 8int } else { 0int })
         && r == tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+        && r.wrapping_mul(0xF1DE_83E1_9937_733Du64) == tsc
     },
 ))]
 pub(crate) fn mix_entropy<E: EntropySource>(e: &mut E, tsc: u64) -> u64 {
