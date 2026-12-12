@@ -115,11 +115,26 @@ quota even when memory isolation is perfect.
       limit, zombie still charged, reaping returns `pids.current` to base).
 - Memory: `hal::mm::FrameAllocator::alloc_charged` + Kani
       `charge_accounting_matches_model` (`memory.max`).
-- Open: `CLONE_THREAD` threads are not charged to `pids` yet (thread exit
-      does not remove `ThreadTable` entries, so a live-thread count is not
-      maintained); FDs are bounded per process (`MAX_FDS`, `EMFILE`) but not
-      charged to a tenant counter; proof that the production call sites
-      (not just the primitive) conserve `pids.current == live + zombie tasks`.
+- Done (whole path, all callers): `pids` conservation over production
+      call sites. Verus `crates/kernel/verus/pids_flow.rs`
+      `lemma_history_conserves`: for any history of one process (clones,
+      thread exits, execs, exit/kill, reap) with the production release
+      amounts `pids_flow::{extra, thread_exit, REAP}`, the ledger never
+      underflows, a live process holds `max(len, 1)` charges, a zombie 1, and
+      after the reap releases == charges (4 mutants). `scripts/verify-pids-flow.py`
+      (11 mutants, in the Verus gate and light gates) pins every release
+      site to those amounts, every thread-table insert to a preceding
+      `charge_thread_id`, the single table removal to the guarded thread-exit
+      branch, and thaw's charge to `held` per process. Bug fixed: a stackless
+      `clone(CLONE_THREAD)` (handled in `ProcessContext::sys_clone`) added an
+      uncharged thread-table entry that `extra_threads` later released, so a
+      tenant could release other tasks' charges and exceed `pids.max`
+      (host test `stackless_clone_thread_charges_pids`, fails before the fix).
+- Open: the lemma is per process; the session sum is the sum of per-process
+      histories plus thaw (assumed, not mechanized); the lint is structural
+      (regex), and it assumes every runnable thread has a table entry. FDs
+      are bounded per process (`MAX_FDS`, `EMFILE`) but not charged to a
+      tenant counter.
 - [ ] Prove memory, PID, FD and disk-delta quotas are charged at creation time on
       every allocation path, refunded exactly once on success, failure and
       cleanup, and never go negative or overflow.

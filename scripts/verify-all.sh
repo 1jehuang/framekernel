@@ -45,6 +45,7 @@ GATES=(
   "verify-secret-flow|light|python3 scripts/verify-secret-flow.py --mutants|tenancy"
   "secret-type-mutants|std|scripts/secret-type-mutants.sh|tenancy"
   "verify-pid-reach|light|python3 scripts/verify-pid-reach.py|tenancy"
+  "verify-pids-flow|light|python3 scripts/verify-pids-flow.py --mutants|tenancy"
   "verify-frame-release|light|python3 scripts/verify-frame-release-sites.py --mutants|memory"
   "verify-frame-alloc|light|python3 scripts/verify-frame-alloc-sites.py --mutants|memory"
   "verify-dma-sites|light|python3 scripts/verify-dma-sites.py --mutants|isolation"

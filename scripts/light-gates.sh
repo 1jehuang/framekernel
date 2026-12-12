@@ -16,6 +16,7 @@ run check-no-double-zero python3 scripts/check-no-double-zero.py
 run check-frame-mints bash scripts/check-frame-mints.sh
 run verify-secret-flow python3 scripts/verify-secret-flow.py
 run verify-pid-reach python3 scripts/verify-pid-reach.py
+run verify-pids-flow python3 scripts/verify-pids-flow.py
 run verify-frame-release python3 scripts/verify-frame-release-sites.py --mutants
 run verify-frame-alloc python3 scripts/verify-frame-alloc-sites.py --mutants
 run verify-dma-sites python3 scripts/verify-dma-sites.py --mutants
