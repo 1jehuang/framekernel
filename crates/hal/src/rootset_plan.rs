@@ -234,6 +234,7 @@ verus! {
 
 /// Distinct loads, not an atomic snapshot. A negative answer has a non-root
 /// observation at *each* slot. In particular a stable witness cannot be missed.
+/// Vacant selects the first observed zero, not necessarily a still-free slot.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires forall|j: usize| j < SLOTS ==> get.requires((j,)),
@@ -243,7 +244,11 @@ verus! {
             #[trigger] missed(get, j, root, false),
         out == Observation::Full ==> forall|j: usize| j < SLOTS ==>
             #[trigger] missed(get, j, root, true),
-        match out { Observation::Vacant(j) => j < SLOTS && get.ensures((j,), 0), _ => true },
+        match out {
+            Observation::Vacant(j) => j < SLOTS && get.ensures((j,), 0)
+                && (forall|k: usize| k < j ==> #[trigger] missed(get, k, root, true)),
+            _ => true,
+        },
 ))]
 pub fn observe<F: Fn(usize) -> u64>(root: u64, get: F) -> Observation {
     let mut i = 0;
@@ -254,7 +259,11 @@ pub fn observe<F: Fn(usize) -> u64>(root: u64, get: F) -> Observation {
             forall|j: usize| j < SLOTS ==> get.requires((j,)),
             forall|j: usize| j < i ==> #[trigger] missed(get, j, root, false),
             free.is_none() ==> forall|j: usize| j < i ==> #[trigger] missed(get, j, root, true),
-            match free { Some(j) => j < i && get.ensures((j,), 0), None => true },
+            match free {
+                Some(j) => j < i && get.ensures((j,), 0)
+                    && (forall|k: usize| k < j ==> #[trigger] missed(get, k, root, true)),
+                None => true,
+            },
         decreases SLOTS - i,
     ))]
     while i < SLOTS {
