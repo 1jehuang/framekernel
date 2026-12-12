@@ -527,11 +527,11 @@ pub const fn pids_reap_step(used: u64) -> Option<u64> {
 
 /// `FdTable::install`: storing into a slot that was `was` occupied.
 /// Returns the new `charged` and how much to charge the ledger (only an
-/// empty slot is charged; replacing an open entry is free).
+/// empty slot needs headroom). Replacement is free even at `u64::MAX`.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires charged < u64::MAX,
+    requires was || charged < u64::MAX,
     ensures r == fd_occupy_spec(charged, was),
 ))]
 pub const fn fd_occupy_step(charged: u64, was: bool) -> (u64, u64) {
