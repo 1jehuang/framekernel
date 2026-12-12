@@ -31,7 +31,10 @@ and Verus-only files excluded):
   `hw::flush_all()`, and `X86::local_flush` runs `plan_local`;
 * `respond(` is called only by `respond_timed`, which is called only by
   `handle_ipi` (unpinned), `X86Waiter::answer` and `service_pending`
-  (unpinned); `impl Initiator`/`impl Responder` exist only for `X86`/
+  (unpinned); the pin counters `PINNED` are raised and lowered only by
+  `pinned_usercopy` at the Verus `tlb_pin::pin_slot`, and read only by
+  `handle_ipi` (`tlb_pin::may_answer`) and `X86Waiter::pinned`
+  (`tlb_pin::pinned_at`) at the CPU's own index; `impl Initiator`/`impl Responder` exist only for `X86`/
   `X86Responder` in production.
 
 Syntactic lint, not a proof. `--mutants` re-runs the check on in-memory
@@ -59,6 +62,10 @@ ALLOWED = {
     r"\bREQ_GEN\s*\.\s*(?:store|fetch_\w+|swap|compare_exchange\w*)\(": set(),
     r"(?<![\w.])ACK\[[^\]]*\]\s*\.\s*(?:store|fetch_\w+|swap|compare_exchange\w*)\(": set(),
     r"\bTLB_VECTOR as u32": {(TLB, "send_ipi")},
+    # Usercopy pin counters: raised/lowered only by `pinned_usercopy`, read
+    # only through the Verus `tlb_pin` decisions (handle_ipi, waiter).
+    r"\bPINNED\[[^\]]*\]\s*\.\s*(?:fetch_\w+|store|swap|compare_exchange\w*)\(": {(TLB, "pinned_usercopy")},
+    r"\bPINNED\[[^\]]*\]\s*\.\s*load\(": {(TLB, "handle_ipi"), (TLB, "pinned")},
     r"(?<![\w:])respond\(": {(TLB, "respond_timed")},
     r"\brespond_timed\(": {(TLB, "handle_ipi"), (TLB, "answer"), (TLB, "service_pending")},
     r"\bimpl\s+Initiator\s+for\s+(\w+)": {(TLB, None)},
@@ -83,7 +90,12 @@ BODIES = [
      [r"let Some\(mut generation\) = w\.guard else \{\s*return false;\s*\};",
       r"let ok = crate::tlb_ack::shootdown_rounds\(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES\);",
       r"\n\s*ok\s*$"]),
-    (TLB, None, "handle_ipi", [r"if me < MAX_CPUS && PINNED\[me\]\.load\(Ordering::Acquire\) == 0 \{\s*respond_timed\(me\);"]),
+    (TLB, None, "handle_ipi",
+     [r"if me < MAX_CPUS\s*&& crate::tlb_pin::may_answer\(me, MAX_CPUS, PINNED\[me\]\.load\(Ordering::Acquire\)\)\s*\{\s*respond_timed\(me\);"]),
+    (TLB, "impl Waiter for X86Waiter", "pinned",
+     [r"^\s*self\.me < MAX_CPUS\s*&& crate::tlb_pin::pinned_at\(\s*self\.me,\s*MAX_CPUS,\s*PINNED\[self\.me\]\.load\(Ordering::Acquire\),?\s*\)\s*$"]),
+    (TLB, None, "pinned_usercopy",
+     [r"let me = crate::tlb_pin::pin_slot\(self_index\(\), MAX_CPUS\);\s*PINNED\[me\]\.fetch_add\(1, Ordering::AcqRel\);\s*let r = f\(\);\s*PINNED\[me\]\.fetch_sub\(1, Ordering::AcqRel\);"]),
     (TLB, None, "service_pending", [r"if w\.pending\(\) && !w\.pinned\(\) \{\s*respond_timed\(me\);"]),
     (TLB, None, "respond_timed", [r"respond\(&mut X86Responder, me\);"]),
     (PROTO, None, "respond", [r"let g = r\.read_gen\(\);\s*r\.flush_all\(\);\s*r\.ack\(cpu, crate::tlb_ack::after_publish\(g\)\);"]),
@@ -219,8 +231,18 @@ MUTANTS = [
     ("responder acks without a full flush",
      TLB, "        hw::flush_all();\n        prune_roots(self_index());", "        prune_roots(self_index());"),
     ("pinned CPU answers from the IPI handler",
-     TLB, "    if me < MAX_CPUS && PINNED[me].load(Ordering::Acquire) == 0 {\n        respond_timed(me);",
-     "    if me < MAX_CPUS {\n        respond_timed(me);"),
+     TLB, "    if me < MAX_CPUS && crate::tlb_pin::may_answer(me, MAX_CPUS, PINNED[me].load(Ordering::Acquire))\n    {",
+     "    if me < MAX_CPUS\n    {"),
+    ("waiter reads the pin counter without the verified decision",
+     TLB, "            && crate::tlb_pin::pinned_at(self.me, MAX_CPUS, PINNED[self.me].load(Ordering::Acquire))",
+     "            && PINNED[self.me].load(Ordering::Acquire) != 0"),
+    ("usercopy pin raises a slot other than the verified pin_slot",
+     TLB, "let me = crate::tlb_pin::pin_slot(self_index(), MAX_CPUS);", "let me = self_index() % MAX_CPUS;"),
+    ("pin counter dropped outside pinned_usercopy",
+     TLB, "pub fn service_pending() {\n", "pub fn service_pending() {\n    PINNED[0].store(0, Ordering::Release);\n"),
+    ("IPI handler answers from a different CPU's pin slot",
+     TLB, "crate::tlb_pin::may_answer(me, MAX_CPUS, PINNED[me].load(Ordering::Acquire))",
+     "crate::tlb_pin::may_answer(me, MAX_CPUS, PINNED[0].load(Ordering::Acquire))"),
     ("someone acks directly from outside the responder",
      TLB, "pub fn service_pending() {\n", "pub fn service_pending() {\n    GEN.ack(0, u64::MAX);\n"),
     ("a flush entry drops the shootdown result",

@@ -406,27 +406,9 @@ const PIN_BUCKETS: usize = 1024;
 #[cfg(kani)]
 const PIN_BUCKETS: usize = 1;
 
-#[inline]
-fn pin_bucket(addr: u64) -> usize {
-    ((addr / PAGE_SIZE) as usize) & (PIN_BUCKETS - 1)
-}
-
-/// One DMA-pinned frame: outstanding device mappings and whether its owner
-/// already asked to free it (the free completes on the last unpin).
-#[derive(Clone, Copy)]
-struct DmaPin {
-    addr: u64,
-    count: u32,
-    free_deferred: bool,
-}
-
-impl DmaPin {
-    const EMPTY: Self = Self {
-        addr: 0,
-        count: 0,
-        free_deferred: false,
-    };
-}
+// The pin table and its bucket filter are the Verus-verified
+// `crate::dma_pins` operations (`find_b`, `pin_b`, `unpin_b`, `defer_free_b`).
+use crate::dma_pins::DmaPin;
 
 /// Reclamation checks issued-address membership and rejects already recycled frames.
 /// Outside `hal`, `PhysFrame` is a linear (non-`Copy`) owner token. Frames that
@@ -921,12 +903,9 @@ impl FrameAllocator {
 
     /// Index of the live pin for `addr`, if any.
     fn pin_slot(&self, addr: u64) -> Option<usize> {
-        if self.pin_buckets[pin_bucket(addr)] == 0 {
-            return None;
-        }
-        self.dma_pins[..self.pins_hw]
-            .iter()
-            .position(|p| p.count != 0 && p.addr == addr)
+        // Verus (`dma_pins::find_b`): exactly the live slot; a zero bucket
+        // is never consulted for a pinned frame.
+        crate::dma_pins::find_b(&self.dma_pins, self.pins_hw, &self.pin_buckets, addr)
     }
 
     /// Whether a device may currently DMA to `addr`.
@@ -945,24 +924,15 @@ impl FrameAllocator {
         if crate::dmaguard::claim_dma(frame.addr) == crate::dmaguard::Claim::Conflict {
             return false;
         }
-        if let Some(i) = self.pin_slot(frame.addr) {
-            let Some(c) = self.dma_pins[i].count.checked_add(1) else {
-                return false;
-            };
-            self.dma_pins[i].count = c;
-            return true;
-        }
-        let Some(i) = self.dma_pins.iter().position(|p| p.count == 0) else {
-            return false;
-        };
-        self.dma_pins[i] = DmaPin {
-            addr: frame.addr,
-            count: 1,
-            free_deferred: false,
-        };
-        self.pin_buckets[pin_bucket(frame.addr)] += 1;
-        self.pins_hw = self.pins_hw.max(i + 1);
-        true
+        // Verus (`dma_pins::pin_b`): one more mapping of exactly this frame,
+        // bucket counts kept exact; refused (table full, count would wrap)
+        // without any change.
+        crate::dma_pins::pin_b(
+            &mut self.dma_pins,
+            &mut self.pins_hw,
+            &mut self.pin_buckets,
+            frame.addr,
+        ) != crate::dma_pins::Pin::Refused
     }
 
     /// Drop one device mapping. Call only after the IOMMU unmap *and* IOTLB
@@ -970,19 +940,23 @@ impl FrameAllocator {
     /// the owner already freed the frame, the deferred free happens now.
     /// Returns false for a frame that was not pinned.
     pub fn dma_unpin(&mut self, addr: u64) -> bool {
-        let Some(i) = self.pin_slot(addr) else {
-            return false;
-        };
-        self.dma_pins[i].count -= 1;
-        if self.dma_pins[i].count == 0 {
-            let deferred = self.dma_pins[i].free_deferred;
-            self.dma_pins[i] = DmaPin::EMPTY;
-            self.pin_buckets[pin_bucket(addr)] -= 1;
-            if deferred {
-                self.try_dealloc_frame(PhysFrame::from_raw(addr));
+        // Verus (`dma_pins::unpin_b`): the frame stays pinned iff mappings
+        // remain; bucket counts kept exact.
+        match crate::dma_pins::unpin_b(
+            &mut self.dma_pins,
+            self.pins_hw,
+            &mut self.pin_buckets,
+            addr,
+        ) {
+            crate::dma_pins::Unpin::NotPinned => false,
+            crate::dma_pins::Unpin::Held => true,
+            crate::dma_pins::Unpin::Released { deferred } => {
+                if deferred {
+                    self.try_dealloc_frame(PhysFrame::from_raw(addr));
+                }
+                true
             }
         }
-        true
     }
 
     /// Issued and not currently free (recycled stack or bitmap).
@@ -1018,10 +992,15 @@ impl FrameAllocator {
         if frame.addr % PAGE_SIZE != 0 {
             return false;
         }
-        if let Some(i) = self.pin_slot(frame.addr) {
-            // A device may still write this frame: defer the free until the
-            // last IOMMU revocation completes. Never hand it to another owner.
-            self.dma_pins[i].free_deferred = true;
+        // A device may still write this frame: defer the free until the
+        // last IOMMU revocation completes. Never hand it to another owner.
+        // Verus (`dma_pins::defer_free_b`): true iff pinned.
+        if crate::dma_pins::defer_free_b(
+            &mut self.dma_pins,
+            self.pins_hw,
+            &self.pin_buckets,
+            frame.addr,
+        ) {
             return false;
         }
         // Fork CoW (P2.4): a frame still mapped by another address space is
@@ -1119,10 +1098,7 @@ impl FrameAllocator {
             lo,
             &mut r.start,
             &mut r.len,
-            |a| {
-                buckets[pin_bucket(a)] != 0
-                    && pins[..hw].iter().any(|p| p.count != 0 && p.addr == a)
-            },
+            |a| crate::dma_pins::find_b(pins, hw, buckets, a).is_some(),
         );
     }
 

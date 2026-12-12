@@ -1467,3 +1467,58 @@ frame among owners. Still open: SMP/IRQ lock protocol proof, BootInfo
 normalization proof, HAL-internal `from_raw` call sites, and the shared
 (CAS) leaf path in this lifecycle (covered separately by the `shared_refs`
 harnesses).
+
+### Pin gate and DMA pin table refinement (2026-12-11, branch `codev/p0-closure`)
+
+Two places where a verified model was not the code that runs were closed.
+Both replays are focused (`scripts/verify-verus.sh --roots ...`, Verus
+0.2026.11.29.f823b28, laptop), not the full mem64 gate.
+
+**Pinning during kernel access (P0.4 item 3).** `usercopy_remap` proved that
+a pinned copy only touches this address space's frames, assuming the
+shootdown `Ack` happens only while the copier is unpinned. The production
+decisions behind that assumption are now one verified file,
+`crates/hal/src/tlb_pin.rs`: `pin_slot` (the counter `pinned_usercopy`
+raises; in range, and the CPU's own slot for every real CPU index),
+`may_answer` (used by `handle_ipi`) and `pinned_at` (used by
+`X86Waiter::pinned`, so also `service_pending` and the initiator's wait
+loop), with `pinned_at` the exact complement of `may_answer` on real CPUs.
+`usercopy_remap::lemma_production_ack_unpinned` composes them with the event
+model: a production answer implies `enabled(s, Ev::Ack)`, at any nesting
+depth. Root `crates/hal/verus/usercopy_remap.rs`: 11 verified, 10 mutants
+killed (5 new: pin raises slot 0, every pin lands in the last slot,
+`handle_ipi` ignores the counter, out-of-range CPU reported pinned, spec
+answer condition ignores the counter). `scripts/verify-shootdown-sites.py`
+now also requires that `PINNED` is changed only by `pinned_usercopy` at
+`pin_slot` and read only through `may_answer`/`pinned_at` at the CPU's own
+index (15 mutants killed, 4 new). Trusted: SC atomics, `self_index` stable
+with IRQs off, counter never wraps, NMIs do not answer shootdowns.
+
+**DMA cutoff (P0.6, DMA-1).** `crates/hal/src/dma_pins.rs` was documented as
+"compiled by rustc into `hal`" but was not a module of `hal`: the allocator
+ran its own copy of the pin table plus a `u16` bucket filter that no proof
+covered. A wrong bucket count makes `is_dma_pinned` say "unpinned" for a
+frame a device can still write, so `try_dealloc_frame` would free it and
+`iommu::granted` would drop it. The module is now compiled in and
+`FrameAllocator` uses only `find_b`, `pin_b`, `unpin_b` and `defer_free_b`.
+They carry an exact counting invariant `bwf` (each bucket equals the number
+of live slots hashing to it, table <= `u16::MAX` slots so no wrap), proved for
+any table size, bucket count and history; `find_b` is exactly `find`, so the
+filter never hides a pin; `pin_b`/`unpin_b` change pinnedness only for their
+own frame, and `unpin_b` leaves the frame pinned iff mappings remain.
+`pin`'s `Incremented` postcondition was strengthened (prior count below
+`u32::MAX`). Root `crates/hal/verus/dma_pins.rs`: 20 verified, 6 mutants
+killed (it had none before: filter `<= 1`, uncounted insert, release keeps
+the count, decrement of a neighbour's bucket, count wraps, early release with
+a second mapping outstanding). `scripts/verify-dma-sites.py` forbids any
+direct indexing, iteration or assignment of `dma_pins`/`pin_buckets`/
+`pins_hw` and requires `find_b` in `pin_slot` and `coalesce_into_bump`
+(12 mutants killed, 3 new). Host: `justrust test -p hal --lib` 261 passed;
+UEFI `cargo check` unchanged at 8 pre-existing warnings. No QEMU or `.metal`
+rerun was done for this refactor.
+
+Closure checklist effect: no box is checked. These narrow the open
+"synchronization" part of the usercopy criterion and the "buffer ownership"
+part of the DMA criterion. Still open there: the SC-atomics and NMI premises,
+IOTLB coherence beyond `hw::unmap`'s reported result, and `.metal` reruns.
+

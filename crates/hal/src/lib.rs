@@ -43,6 +43,7 @@ pub mod cowref_step;
 pub mod debugreg;
 pub mod dev_retire;
 pub mod dma_isolation;
+pub(crate) mod dma_pins;
 pub mod dma_ledger;
 pub mod dmaguard;
 pub mod dmaguard_step;
@@ -125,6 +126,7 @@ pub mod syscall;
 pub mod syscall_msr;
 pub mod tlb;
 pub mod tlb_ack;
+pub mod tlb_pin;
 pub mod tlb_plan;
 pub(crate) mod tlb_retire;
 #[cfg_attr(

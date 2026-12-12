@@ -4,5 +4,7 @@
 
 #[path = "../src/usercopy_remap.rs"]
 pub mod usercopy_remap;
+#[path = "../src/tlb_pin.rs"]
+pub mod tlb_pin;
 
 fn main() {}

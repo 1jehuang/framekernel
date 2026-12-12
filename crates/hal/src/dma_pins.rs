@@ -126,7 +126,7 @@ pub fn find(pins: &[DmaPin], hw: usize, addr: u64) -> Option<usize> {
         match r {
             Pin::Refused => final(pins)@ == old(pins)@ && *final(hw) == *old(hw),
             Pin::Incremented => exists|i: int| 0 <= i < old(pins)@.len()
-                && live_for(old(pins)@, i, addr)
+                && live_for(old(pins)@, i, addr) && old(pins)@[i].count < u32::MAX
                 && final(pins)@ == old(pins)@.update(i, DmaPin {
                     count: (old(pins)@[i].count + 1) as u32, ..old(pins)@[i] })
                 && *final(hw) == *old(hw),
@@ -260,4 +260,279 @@ pub fn defer_free(pins: &mut [DmaPin], hw: usize, addr: u64) -> bool {
         ..p
     };
     true
+}
+
+// ---------------------------------------------------------------------------
+// Bucket-filtered table: the exact operations `mm::FrameAllocator` runs.
+//
+// `buckets[b]` counts the live slots whose frame hashes to `b`, so a zero
+// bucket answers "not pinned" without scanning (every free, munmap, exit and
+// CoW break asks). Proved for any table, bucket count and history: the
+// counting invariant [`bwf`] is preserved by [`pin_b`], [`unpin_b`] and
+// [`defer_free_b`], and [`find_b`] is exactly [`find`] (a zero bucket is
+// never consulted for a pinned frame). So the filter can never report a
+// device-reachable frame as unpinned (DMA cutoff: such a frame is never
+// freed, reissued or admitted by `iommu::granted` after its last unpin
+// only).
+// ---------------------------------------------------------------------------
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+pub open spec fn bucket_spec(addr: u64, nb: usize) -> int {
+    ((addr / 4096u64) % (nb as u64)) as int
+}
+
+/// Live slots among `s[..n]` whose frame hashes to bucket `b`.
+pub open spec fn bcount(s: Seq<DmaPin>, nb: usize, b: int, n: int) -> nat
+    decreases n,
+{
+    if n <= 0 { 0 } else {
+        bcount(s, nb, b, n - 1)
+            + if s[n - 1].count != 0 && bucket_spec(s[n - 1].addr, nb) == b { 1nat } else { 0nat }
+    }
+}
+
+/// Bucket invariant: one counter per bucket, each the exact live count.
+pub open spec fn bwf(s: Seq<DmaPin>, bk: Seq<u16>, nb: usize) -> bool {
+    &&& nb > 0 &&& bk.len() == nb &&& s.len() <= u16::MAX
+    &&& forall|b: int| 0 <= b < nb ==> #[trigger] bk[b] as nat == bcount(s, nb, b, s.len() as int)
+}
+
+pub proof fn lemma_bcount_le(s: Seq<DmaPin>, nb: usize, b: int, n: int)
+    requires 0 <= n <= s.len(),
+    ensures bcount(s, nb, b, n) <= n,
+    decreases n,
+{
+    if n > 0 { lemma_bcount_le(s, nb, b, n - 1); }
+}
+
+/// A live slot of `a` below `n` makes its bucket's count positive.
+pub proof fn lemma_live_counted(s: Seq<DmaPin>, nb: usize, n: int, i: int, a: u64)
+    requires 0 <= i < n <= s.len(), live_for(s, i, a),
+    ensures bcount(s, nb, bucket_spec(a, nb), n) >= 1,
+    decreases n,
+{
+    if i < n - 1 { lemma_live_counted(s, nb, n - 1, i, a); }
+}
+
+/// Count after replacing slot `i` by `v`.
+pub proof fn lemma_bcount_update(s: Seq<DmaPin>, nb: usize, b: int, n: int, i: int, v: DmaPin)
+    requires 0 <= i < s.len(), 0 <= n <= s.len(),
+    ensures
+        bcount(s.update(i, v), nb, b, n) + (if i < n && s[i].count != 0 && bucket_spec(s[i].addr, nb) == b { 1int } else { 0int })
+            == bcount(s, nb, b, n) as int + (if i < n && v.count != 0 && bucket_spec(v.addr, nb) == b { 1int } else { 0int }),
+    decreases n,
+{
+    if n > 0 { lemma_bcount_update(s, nb, b, n - 1, i, v); }
+}
+
+} // verus!
+
+/// Bucket of frame `addr` among `nb` buckets.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires nb > 0,
+    ensures r as int == bucket_spec(addr, nb), r < nb,
+))]
+pub fn bucket(addr: u64, nb: usize) -> usize {
+    ((addr / 4096) % (nb as u64)) as usize
+}
+
+/// [`find`] behind the bucket filter.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires wf(pins@, hw as int), bwf(pins@, buckets@, buckets@.len() as usize),
+    ensures
+        match r {
+            Some(i) => i < hw && live_for(pins@, i as int, addr),
+            None => !pinned(pins@, addr),
+        },
+))]
+pub fn find_b(pins: &[DmaPin], hw: usize, buckets: &[u16], addr: u64) -> Option<usize> {
+    let b = bucket(addr, buckets.len());
+    if buckets[b] == 0 {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+        let nb = buckets@.len() as usize;
+            assert forall|i: int| 0 <= i < pins@.len() implies !live_for(pins@, i, addr) by {
+                if live_for(pins@, i, addr) {
+                    lemma_live_counted(pins@, nb, pins@.len() as int, i, addr);
+                }
+            }
+        }
+        return None;
+    }
+    find(pins, hw, addr)
+}
+
+/// [`pin`], keeping the bucket counts exact.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        wf(old(pins)@, *old(hw) as int),
+        bwf(old(pins)@, old(buckets)@, old(buckets)@.len() as usize),
+    ensures
+        wf(final(pins)@, *final(hw) as int),
+        bwf(final(pins)@, final(buckets)@, final(buckets)@.len() as usize),
+        final(buckets)@.len() == old(buckets)@.len(),
+        r != Pin::Refused ==> pinned(final(pins)@, addr),
+        r == Pin::Refused ==> final(pins)@ == old(pins)@,
+        forall|a: u64| a != addr ==> (pinned(final(pins)@, a) <==> pinned(old(pins)@, a)),
+))]
+pub fn pin_b(pins: &mut [DmaPin], hw: &mut usize, buckets: &mut [u16], addr: u64) -> Pin {
+    let r = pin(pins, hw, addr);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let s0 = old(pins)@; let nb = old(buckets)@.len() as usize;
+        match r {
+            Pin::Incremented => {
+                let i = choose|i: int| 0 <= i < s0.len() && live_for(s0, i, addr) && s0[i].count < u32::MAX
+                    && pins@ == s0.update(i, DmaPin { count: (s0[i].count + 1) as u32, ..s0[i] });
+                assert(live_for(pins@, i, addr));
+                assert forall|b: int| 0 <= b < nb implies #[trigger] buckets@[b] as nat
+                    == bcount(pins@, nb, b, pins@.len() as int) by {
+                    lemma_bcount_update(s0, nb, b, s0.len() as int, i,
+                        DmaPin { count: (s0[i].count + 1) as u32, ..s0[i] });
+                }
+                assert forall|a: u64| a != addr implies (pinned(pins@, a) <==> pinned(s0, a)) by {
+                    if pinned(s0, a) { let k = choose|k: int| 0 <= k < s0.len() && live_for(s0, k, a); assert(k != i); assert(live_for(pins@, k, a)); }
+                    if pinned(pins@, a) { let k = choose|k: int| 0 <= k < pins@.len() && live_for(pins@, k, a); assert(k != i); assert(live_for(s0, k, a)); }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Pin::Inserted(i) = r {
+        let _ = i; // read only by the ghost proof
+        let b = bucket(addr, buckets.len());
+        #[cfg(verus_keep_ghost)]
+        proof! {
+        let s0 = old(pins)@; let nb = old(buckets)@.len() as usize;
+            lemma_bcount_update(s0, nb, b as int, s0.len() as int, i as int,
+                DmaPin { addr, count: 1, free_deferred: false });
+            lemma_bcount_le(pins@, nb, b as int, pins@.len() as int);
+            assert(s0[i as int].count == 0);
+            // The new slot is live, so its bucket now counts at least it.
+            lemma_live_counted(pins@, nb, pins@.len() as int, i as int, addr);
+        }
+        buckets[b] += 1;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+        let s0 = old(pins)@; let nb = old(buckets)@.len() as usize;
+            assert forall|c: int| 0 <= c < nb implies #[trigger] buckets@[c] as nat
+                == bcount(pins@, nb, c, pins@.len() as int) by {
+                lemma_bcount_update(s0, nb, c, s0.len() as int, i as int,
+                    DmaPin { addr, count: 1, free_deferred: false });
+            }
+            assert(live_for(pins@, i as int, addr));
+            assert forall|a: u64| a != addr implies (pinned(pins@, a) <==> pinned(s0, a)) by {
+                if pinned(s0, a) { let k = choose|k: int| 0 <= k < s0.len() && live_for(s0, k, a); assert(k != i as int); assert(live_for(pins@, k, a)); }
+                if pinned(pins@, a) { let k = choose|k: int| 0 <= k < pins@.len() && live_for(pins@, k, a); assert(k != i as int); assert(live_for(s0, k, a)); }
+            }
+        }
+    }
+    r
+}
+
+/// [`unpin`], keeping the bucket counts exact.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        wf(old(pins)@, hw as int),
+        bwf(old(pins)@, old(buckets)@, old(buckets)@.len() as usize),
+    ensures
+        wf(final(pins)@, hw as int),
+        bwf(final(pins)@, final(buckets)@, final(buckets)@.len() as usize),
+        final(buckets)@.len() == old(buckets)@.len(),
+        !pinned(final(pins)@, addr) <==> (r != Unpin::Held),
+        r == Unpin::NotPinned ==> !pinned(old(pins)@, addr) && final(pins)@ == old(pins)@,
+        forall|a: u64| a != addr ==> (pinned(final(pins)@, a) <==> pinned(old(pins)@, a)),
+))]
+pub fn unpin_b(pins: &mut [DmaPin], hw: usize, buckets: &mut [u16], addr: u64) -> Unpin {
+    let r = unpin(pins, hw, addr);
+    match r {
+        Unpin::NotPinned => {}
+        Unpin::Held => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+            let s0 = old(pins)@; let nb = old(buckets)@.len() as usize;
+                    let i = choose|i: int| 0 <= i < s0.len() && live_for(s0, i, addr) && s0[i].count > 1
+                        && pins@ == s0.update(i, DmaPin { count: (s0[i].count - 1) as u32, ..s0[i] });
+                    assert forall|b: int| 0 <= b < nb implies #[trigger] buckets@[b] as nat
+                        == bcount(pins@, nb, b, pins@.len() as int) by {
+                        lemma_bcount_update(s0, nb, b, s0.len() as int, i,
+                            DmaPin { count: (s0[i].count - 1) as u32, ..s0[i] });
+                    }
+                    assert forall|a: u64| a != addr implies (pinned(pins@, a) <==> pinned(s0, a)) by {
+                        if pinned(s0, a) { let k = choose|k: int| 0 <= k < s0.len() && live_for(s0, k, a); assert(k != i); assert(live_for(pins@, k, a)); }
+                        if pinned(pins@, a) { let k = choose|k: int| 0 <= k < pins@.len() && live_for(pins@, k, a); assert(k != i); assert(live_for(s0, k, a)); }
+                    }
+                }
+        }
+        Unpin::Released { .. } => {
+            let b = bucket(addr, buckets.len());
+            #[cfg(verus_keep_ghost)]
+            proof! {
+            let s0 = old(pins)@; let nb = old(buckets)@.len() as usize;
+                    let i = choose|i: int| 0 <= i < s0.len() && live_for(s0, i, addr) && s0[i].count == 1
+                        && pins@ == s0.update(i, DmaPin { addr: 0, count: 0, free_deferred: false });
+                    lemma_live_counted(s0, nb, s0.len() as int, i, addr);
+                    lemma_bcount_update(s0, nb, b as int, s0.len() as int, i,
+                        DmaPin { addr: 0, count: 0, free_deferred: false });
+                }
+            buckets[b] -= 1;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+            let s0 = old(pins)@; let nb = old(buckets)@.len() as usize;
+                    let i = choose|i: int| 0 <= i < s0.len() && live_for(s0, i, addr) && s0[i].count == 1
+                        && pins@ == s0.update(i, DmaPin { addr: 0, count: 0, free_deferred: false });
+                    assert forall|c: int| 0 <= c < nb implies #[trigger] buckets@[c] as nat
+                        == bcount(pins@, nb, c, pins@.len() as int) by {
+                        lemma_bcount_update(s0, nb, c, s0.len() as int, i,
+                            DmaPin { addr: 0, count: 0, free_deferred: false });
+                    }
+                    assert forall|a: u64| a != addr implies (pinned(pins@, a) <==> pinned(s0, a)) by {
+                        if pinned(s0, a) { let k = choose|k: int| 0 <= k < s0.len() && live_for(s0, k, a); assert(k != i); assert(live_for(pins@, k, a)); }
+                        if pinned(pins@, a) { let k = choose|k: int| 0 <= k < pins@.len() && live_for(pins@, k, a); assert(k != i); assert(live_for(s0, k, a)); }
+                    }
+                }
+        }
+    }
+    r
+}
+
+/// [`defer_free`] (bucket counts unchanged: liveness and frames are kept).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        wf(old(pins)@, hw as int),
+        bwf(old(pins)@, buckets@, buckets@.len() as usize),
+    ensures
+        wf(final(pins)@, hw as int),
+        bwf(final(pins)@, buckets@, buckets@.len() as usize),
+        r == pinned(old(pins)@, addr),
+        forall|a: u64| pinned(final(pins)@, a) <==> pinned(old(pins)@, a),
+))]
+pub fn defer_free_b(pins: &mut [DmaPin], hw: usize, buckets: &[u16], addr: u64) -> bool {
+    let _ = buckets; // the invariant's witness: unchanged by a deferral
+    let r = defer_free(pins, hw, addr);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let s0 = old(pins)@; let nb = buckets@.len() as usize;
+        if r {
+            let i = choose|i: int| 0 <= i < s0.len() && live_for(s0, i, addr)
+                && pins@ == s0.update(i, DmaPin { free_deferred: true, ..s0[i] });
+            assert forall|b: int| 0 <= b < nb implies #[trigger] buckets@[b] as nat
+                == bcount(pins@, nb, b, pins@.len() as int) by {
+                lemma_bcount_update(s0, nb, b, s0.len() as int, i, DmaPin { free_deferred: true, ..s0[i] });
+            }
+            assert forall|a: u64| pinned(pins@, a) <==> pinned(s0, a) by {
+                if pinned(s0, a) { let k = choose|k: int| 0 <= k < s0.len() && live_for(s0, k, a); assert(live_for(pins@, k, a)); }
+                if pinned(pins@, a) { let k = choose|k: int| 0 <= k < pins@.len() && live_for(pins@, k, a); assert(live_for(s0, k, a)); }
+            }
+        }
+    }
+    r
 }
