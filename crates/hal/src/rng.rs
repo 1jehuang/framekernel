@@ -101,55 +101,89 @@ pub fn rdtsc() -> u64 {
     }
 }
 
+#[cfg(any(test, kani, target_arch = "x86_64"))]
+use crate::rng_plan::EntropySource;
 #[cfg(any(
     test,
     kani,
     all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))
 ))]
-use crate::rng_plan::{EntropySource, mix_entropy};
+use crate::rng_plan::mix_entropy;
+
+#[cfg(all(target_arch = "x86_64", not(any(miri, kani))))]
+fn cpu_rng() -> impl EntropySource {
+    use core::arch::asm;
+
+    struct Hw;
+    impl EntropySource for Hw {
+        fn has_rdrand(&mut self) -> bool {
+            // CPUID is serializing (~100+ cycles, a VM exit under KVM)
+            // and this runs on every fork reseed: probe once, cache.
+            use core::sync::atomic::{AtomicU8, Ordering};
+            static CACHED: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 no, 2 yes
+            struct Probe;
+            impl crate::rng_plan::FeatureProbe for Probe {
+                fn leaf1_ecx(&mut self) -> u32 {
+                    core::arch::x86_64::__cpuid(1).ecx
+                }
+                fn publish(&mut self, byte: u8) {
+                    CACHED.store(byte, Ordering::Relaxed);
+                }
+            }
+            crate::rng_plan::probe_rdrand(&mut Probe, CACHED.load(Ordering::Relaxed))
+        }
+        fn rdrand(&mut self) -> (bool, u64) {
+            let val: u64;
+            let ok: u8;
+            // SAFETY: both request loops check CPUID support before executing RDRAND.
+            unsafe {
+                asm!(
+                    "rdrand {val}",
+                    "setc {ok}",
+                    val = out(reg) val,
+                    ok = out(reg_byte) ok,
+                    options(nomem, nostack),
+                );
+            }
+            (ok != 0, val)
+        }
+    }
+    Hw
+}
+
+#[cfg(any(test, kani, target_arch = "x86_64"))]
+fn try_draw(source: &mut impl EntropySource) -> Option<u64> {
+    let supported = source.has_rdrand();
+    let mut tries = 0;
+    while crate::rng_plan::may_rdrand(supported, tries) {
+        let (valid, value) = source.rdrand();
+        if valid {
+            return Some(value);
+        }
+        tries += 1;
+    }
+    None
+}
+
+/// Return the first valid RDRAND word, or None if unsupported or all eight
+/// attempts fail. Never substitute a clock reading or synthetic host seed.
+pub fn try_hardware_entropy_u64() -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", not(any(miri, kani))))]
+    {
+        try_draw(&mut cpu_rng())
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(any(miri, kani)))))]
+    {
+        None
+    }
+}
 
 /// Read 64 bits of hardware entropy from `RDRAND` (with `RDTSC` mixing fallback).
 pub fn hardware_entropy_u64() -> u64 {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        use core::arch::asm;
         let tsc = rdtsc();
-
-        struct Hw;
-        impl EntropySource for Hw {
-            fn has_rdrand(&mut self) -> bool {
-                // CPUID is serializing (~100+ cycles, a VM exit under KVM)
-                // and this runs on every fork reseed: probe once, cache.
-                use core::sync::atomic::{AtomicU8, Ordering};
-                static CACHED: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 no, 2 yes
-                struct Probe;
-                impl crate::rng_plan::FeatureProbe for Probe {
-                    fn leaf1_ecx(&mut self) -> u32 {
-                        core::arch::x86_64::__cpuid(1).ecx
-                    }
-                    fn publish(&mut self, byte: u8) {
-                        CACHED.store(byte, Ordering::Relaxed);
-                    }
-                }
-                crate::rng_plan::probe_rdrand(&mut Probe, CACHED.load(Ordering::Relaxed))
-            }
-            fn rdrand(&mut self) -> (bool, u64) {
-                let val: u64;
-                let ok: u8;
-                // SAFETY: only called after `has_rdrand` (proved in `proofs`).
-                unsafe {
-                    asm!(
-                        "rdrand {val}",
-                        "setc {ok}",
-                        val = out(reg) val,
-                        ok = out(reg_byte) ok,
-                        options(nomem, nostack),
-                    );
-                }
-                (ok != 0, val)
-            }
-        }
-        mix_entropy(&mut Hw, tsc)
+        mix_entropy(&mut cpu_rng(), tsc)
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
@@ -264,6 +298,10 @@ mod tests {
                         tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15),
                     )
                 };
+                let mut strict = Source { ..source };
+                let valid = (supported && mask != 0).then_some(123 + u64::from(first));
+                assert_eq!(try_draw(&mut strict), valid);
+                assert_eq!((strict.probes, strict.calls), (1, calls));
                 assert_eq!(mix_entropy(&mut source, tsc), expected);
                 assert_eq!((source.probes, source.calls), (1, calls));
             }
