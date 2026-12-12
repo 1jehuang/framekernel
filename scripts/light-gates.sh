@@ -11,6 +11,7 @@ run() { # name, cmd...
   local name=$1; shift
   if ! out=$("$@" 2>&1); then echo "$out" | tail -n 20; echo "light-gates: $name FAILED ($*)"; fail=1; fi
 }
+run serverless-scope python3 scripts/serverless-scope.py selftest
 run verify-hal-shells python3 scripts/verify-hal-shells.py
 run check-no-double-zero python3 scripts/check-no-double-zero.py
 run check-frame-mints bash scripts/check-frame-mints.sh

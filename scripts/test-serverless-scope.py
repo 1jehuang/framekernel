@@ -1,0 +1,47 @@
+"""Exercise scope pinning in an independent synthetic repository."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class Scope(unittest.TestCase):
+    def test_replay(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
+            base = Path(tmp)
+            repo = base / 'fixture'
+            root = Path(__file__).resolve().parents[1]
+            for name in ('scripts/serverless-scope.py', 'docs/SERVERLESS-RELEASE-CONTRACT.md'):
+                (repo / name).parent.mkdir(parents=True)
+                shutil.copyfile(root / name, repo / name)
+            for args in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture']):
+                subprocess.run(['git', *args], cwd=repo, check=True)
+            efi, hw, pin = (base / n for n in ('efi', 'hardware', 'pin'))
+            efi.write_bytes(b'fixture')
+            hw.write_bytes(b'configuration')
+
+            def run(action, error='', stage='operator'):
+                result = subprocess.run([sys.executable, 'scripts/serverless-scope.py', action,
+                    '--stage', stage, '--efi', efi, '--hardware', hw, '--record', pin],
+                    cwd=repo, text=True, capture_output=True)
+                self.assertEqual(result.returncode, int(bool(error)), result.stderr)
+                self.assertIn(error, result.stderr)
+
+            run('prepare')
+            run('check')
+            run('prepare', 'File exists')
+            run('check', 'differ', 'untrusted')
+            for path in (efi, hw, pin):
+                original = path.read_bytes()
+                path.write_bytes(original + b'x')
+                run('check', 'differ')
+                path.write_bytes(original)
+            (repo / 'untracked').touch()
+            run('check', 'clean candidate')
+
+
+if __name__ == '__main__':
+    unittest.main()
