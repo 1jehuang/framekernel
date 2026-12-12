@@ -7,6 +7,7 @@
 //! HMAC (an uninterpreted function of key and message with 32-byte output):
 //! - round trip: opening a seal for its tenant yields exactly the body;
 //! - tenant binding: opening it for any other tenant is `WrongTenant`;
+//! - truncated trailers and invalid tags yield `BadMac` for every tenant;
 //! - authenticity: whatever `open` accepts for `(key, tenant)` is exactly
 //!   `seal(key, tenant, body)` of the body it returns (no unsealed bytes);
 //! - key confinement (no secret in tenant): the sealed bytes depend on the
@@ -117,6 +118,17 @@ pub proof fn lemma_open_seal(key: Seq<u8>, t: u64, u: u64, body: Seq<u8>)
     lemma_seal_split(key, t, body);
     axiom_le8(t);
 }
+
+/// Even for arbitrary input, the BadMac verdict cannot reveal an owner
+/// match: its exact condition is independent of the requesting tenant.
+pub proof fn lemma_open_bad_mac(key: Seq<u8>, t: u64, s: Seq<u8>)
+    requires s.len() <= usize::MAX,
+    ensures (open_spec(key, t, s) == Opened::Err(SealError::BadMac)) <==> ({
+        let n = s.len() - TRAILER;
+        s.len() < TRAILER || s.subrange(n + OWNER, s.len() as int)
+            != hmac(key, s.subrange(n, n + OWNER) + s.subrange(0, n))
+    }),
+{}
 
 /// Authenticity: an accepted image is exactly the seal of what it returns.
 pub proof fn lemma_open_authentic(key: Seq<u8>, t: u64, s: Seq<u8>)
