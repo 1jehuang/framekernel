@@ -8,7 +8,7 @@
 //!
 //! Proved for any bitmap length (FA-1, refinement of
 //! `frame_spec::{alloc, free_private}`):
-//! - [`take_free`] returns only a frame whose bit was set (free) and clears
+//! - [`take_free`] returns the first free frame from the requested word and clears
 //!   exactly that bit: the free set loses exactly the issued frame, so a
 //!   frame is never issued twice without an intervening free.
 //! - [`release`] sets a bit only if it was clear (issued): a double free is
@@ -72,6 +72,9 @@ pub proof fn lemma_zero_word(b: u64)
                 &&& from <= w
                 // FA-1: the issued frame was free ...
                 &&& is_free(old(bm)@, w as int, b)
+                // First fit: no earlier eligible frame was skipped.
+                &&& forall|v: int, c: u64| from <= v && #[trigger] is_free(old(bm)@, v, c)
+                        ==> w < v || (w == v && b <= c)
                 // ... and is the only one that changes state.
                 &&& !is_free(final(bm)@, w as int, b)
                 &&& forall|v: int, c: u64| (v != w || c != b) ==>
@@ -112,6 +115,10 @@ pub fn take_free(bm: &mut [u64], from: usize) -> Option<(usize, u64)> {
     #[cfg(verus_keep_ghost)]
     proof! {
         assert((w >> bit) & 1 == 1);
+        assert forall|v: int, c: u64| from <= v && #[trigger] is_free(old(bm)@, v, c)
+            implies i < v || (i == v && bit <= c) by {
+            if v < i { lemma_zero_word(c); }
+        }
         lemma_clear_bit(w, bit, bit);
         assert forall|v: int, c: u64| (v != i || c != bit) implies
             (is_free(bm@, v, c) <==> #[trigger] is_free(old(bm)@, v, c)) by {
