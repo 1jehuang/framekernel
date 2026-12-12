@@ -275,14 +275,28 @@ impl TenantRoots {
     }
 
     /// The root admitted for `tenant`, if any.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.wf(),
+        ensures
+            r is Some <==> exists|k: int| 0 <= k < self.n() && self.tenant(k) == tenant,
+            forall|k: int| 0 <= k < self.n() && self.tenant(k) == tenant
+                ==> (r is Some) && r.unwrap()@ == self.root(k),
+    ))]
     pub fn root_of(&self, tenant: u64) -> Option<&[u8]> {
         let mut i = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant i <= self.tenants@.len(),
+            invariant
+                self.wf(), i <= self.tenants@.len(),
+                forall|k: int| 0 <= k < i ==> self.tenant(k) != tenant,
             decreases self.tenants@.len() - i,
         ))]
         while i < self.tenants.len() {
             if self.tenants[i] == tenant && i < self.roots.len() {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    self.lemma_wf();
+                    assert(self.tenant(i as int) == tenant);
+                }
                 return Some(self.roots[i].as_slice());
             }
             i += 1;
