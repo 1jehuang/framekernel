@@ -13,7 +13,8 @@
 //!   whole sequence of wake events so far (ghost), it returns true whenever
 //!   some event after `since` was a wake-all or a wake of a key the caller
 //!   waits on (ring overflow and [`WakeRing::reset`] answer true);
-//!   [`WakeRing::note`] appends exactly one event to `log`.
+//!   [`WakeRing::new`] establishes the empty history and [`WakeRing::note`]
+//!   appends one event, preserving the wake-all watermark for keyed wakes.
 //! * protocol ([`wake_sm`], VerusSync, any number of CPUs, tasks and keys):
 //!   syscall entry snapshots the wake sequence (possibly stale), the task
 //!   checks readiness of its keys, any CPU mutates a pipe/eventfd/socket and
@@ -100,7 +101,10 @@ impl<K> WakeRing<K> {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl<K: Copy> WakeRing<K> {
     /// Empty (`inv(Seq::empty())`: all slots past `all == seq == 0` vacuous).
-    #[cfg_attr(verus_keep_ghost, verifier::external)]
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures r.inv(Seq::empty()),
+    ))]
     pub const fn new() -> Self {
         Self {
             seq: 0,
@@ -141,6 +145,8 @@ impl<K: Copy> WakeRing<K> {
         with Ghost(log): Ghost<Seq<Option<K>>>
         requires old(self).inv(log), old(self).seq_spec() < u64::MAX,
         ensures final(self).inv(log.push(key)), final(self).seq_spec() == old(self).seq_spec() + 1,
+            final(self).all_spec() == if key is None { final(self).seq_spec() }
+                else { old(self).all_spec() },
     ))]
     pub fn note(&mut self, key: Option<K>) {
         self.seq = self.seq + 1;
