@@ -247,6 +247,23 @@ mod x86_64 {
         cr0 & (1 << 16) != 0
     }
 
+    /// Store `entry` into slot `index & 511` of page table `table` through
+    /// the FormLang G5 boundary ([`crate::pte_leaf::pte_set_noflush`], Lean
+    /// `noflush_post`). No invalidation: every caller either writes a table
+    /// no CPU walks yet or batches the shootdown (`tlb`, `tlb_retire`), which
+    /// `lemma_noflush_stale` says it must.
+    ///
+    /// # Safety
+    /// `table` is a live, identity/direct-mapped page-table frame and the
+    /// caller is its only software mutator for the duration of the store.
+    #[inline]
+    pub(super) unsafe fn store_pte(table: u64, index: usize, entry: u64) {
+        // SAFETY: by the caller contract the slot is a valid, aligned u64
+        // with no other live Rust reference; the &mut lives for one store.
+        let slot = unsafe { &mut *crate::phys::ptr::<u64>(table).add(index & 511) };
+        crate::pte_leaf::pte_set_noflush(slot, entry);
+    }
+
     /// Enable NXE and clone the firmware PML4 into a kernel-owned writable frame.
     pub fn init() -> u64 {
         enable_nxe();
@@ -261,7 +278,7 @@ mod x86_64 {
                 PAGE_SIZE as usize,
             );
             // Reserve PML4 slot 1 (0x0000_0080_0000_0000..0x0000_0100_0000_0000) cleanly for Ring 3.
-            *(crate::phys::ptr::<u64>(new_frame.addr())).add(1) = 0;
+            store_pte(new_frame.addr(), 1, 0);
             // Kernel direct map: point slots 256..510 at the same (just split)
             // tables as identity slots 0..254, supervisor-only, so the alias
             // has the firmware's memory types and shares every later change
@@ -274,9 +291,12 @@ mod x86_64 {
             let root = crate::phys::ptr::<u64>(new_frame.addr());
             for i in 0..crate::phys::KERNEL_HALF_SLOT - 1 {
                 let e = root.add(i).read_volatile();
-                let hi = root.add(crate::phys::KERNEL_HALF_SLOT + i);
                 if i != 1 && e & FLAG_PRESENT != 0 {
-                    hi.write_volatile(e & !FLAG_USER);
+                    store_pte(
+                        new_frame.addr(),
+                        crate::phys::KERNEL_HALF_SLOT + i,
+                        e & !FLAG_USER,
+                    );
                 }
             }
             crate::tlb::set_kernel_root(new_frame.addr(), old_pml4);
@@ -293,7 +313,7 @@ mod x86_64 {
         let high = crate::highhalf::running_high();
         if high {
             // SAFETY: the live kernel root; nothing translates through slot 0.
-            unsafe { crate::phys::ptr::<u64>(new_frame.addr()).write_volatile(0) };
+            unsafe { store_pte(new_frame.addr(), 0, 0) };
             assert!(crate::tlb::flush_all_cpus(), "identity map TLB shootdown");
         }
         // install_stack_guards ended with an all-CPU shootdown; every AP adopts
@@ -442,11 +462,7 @@ mod x86_64 {
                 "write into a shared page table"
             );
             // SAFETY: as for `read`; the caller holds the only mutator of the active tree.
-            unsafe {
-                (crate::phys::ptr::<u64>(table))
-                    .add(index & 511)
-                    .write_volatile(entry)
-            }
+            unsafe { store_pte(table, index, entry) }
         }
         fn alloc_table(&mut self) -> Option<u64> {
             // `alloc_frame` already zeroed it (`scrub_before_exposure`,
@@ -1593,7 +1609,7 @@ mod x86_64 {
         }
         fn set(&mut self, table: u64, index: usize, entry: u64) {
             // SAFETY: clone construction or serialized insertion into an exclusively owned table.
-            unsafe { (crate::phys::ptr::<u64>(table)).add(index).write(entry) }
+            unsafe { store_pte(table, index, entry) }
         }
         fn copy_leaf(&mut self, src: u64, dst: u64) {
             // SAFETY: source is a present user RAM frame and destination a distinct fresh frame.
