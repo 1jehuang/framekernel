@@ -15,6 +15,11 @@ def unique_fields(pairs):
     return fields
 
 
+# Golden results from the pinned exec-worker binary. Match parsed fields, not
+# JSON whitespace or key order. No commands are supplied by the host.
+TOOLS = Path(__file__).with_name('live-worker-tools.json').read_text(encoding='utf-8')
+
+
 def exchange(stream):
     if stream.readline(32) != b'RESTORED\n':
         raise ValueError('expected post-reap rebind readiness')
@@ -30,11 +35,25 @@ def exchange(stream):
         result = json.loads(row, object_pairs_hook=unique_fields)
         if result != expected or type(result['id']) is not int:
             raise ValueError('restored worker challenge response mismatch')
+    expected_tools = json.loads(TOOLS.replace('@NONCE@', str(ids[0])), object_pairs_hook=unique_fields)
+    if len(expected_tools) != 6:
+        raise ValueError('incomplete tool fixture')
+    for index, expected in enumerate(expected_tools):
+        row = stream.readline(8192)
+        if len(row) >= 8192 or not row.endswith(b'\n'):
+            raise ValueError('invalid tool result framing')
+        result = json.loads(row, object_pairs_hook=unique_fields)
+        if (result != expected or type(result['id']) is not int or
+                result['id'] != 2**31 + index or result['error'] is not None):
+            raise ValueError(f'restored worker tool result mismatch at index {index}')
+    if stream.read(1):
+        raise ValueError('unexpected extra worker response')
+    print('host verified restored tools: write edit read apply_patch agentgrep bash', flush=True)
     print('host verified restored worker RPC ids:', *ids, flush=True)
 
 
 def check_logs(host, serial):
-    match = re.fullmatch(r'host verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
+    match = re.fullmatch(r'host verified restored tools: write edit read apply_patch agentgrep bash\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
     if not match:
         raise ValueError('missing host receipt')
     rows = [r for r in serial.splitlines() if r.startswith(('REBIND-', 'LIVE-', 'RESTORED-LIMIT', '[memcg] memory.max reached:'))]

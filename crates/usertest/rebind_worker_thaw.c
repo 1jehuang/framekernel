@@ -47,6 +47,32 @@ static void rpc(FILE *tx, FILE *rx, int i, FILE *host) {
   dprintf(1, "LIVE-RPC controller=%d id=%d ok\n", getpid(), i);
 }
 #ifdef HOST_WORKER_PROBE
+// Operations and paths are fixed here. Only a numeric host challenge enters
+// the workspace, and the host independently checks every raw result.
+static void tool(FILE *tx, FILE *rx, FILE *host, unsigned n, const char *name,
+                 const char *input) {
+  CHECK(fprintf(tx, "{\"type\":\"call\",\"id\":%u,\"name\":\"%s\",\"input\":%s,"
+                    "\"session_id\":\"quota\",\"message_id\":\"m\",\"tool_call_id\":\"s%u\","
+                    "\"working_dir\":\"/workspace\"}\n", 2147483648u + n, name, input, n) > 0);
+  CHECK(!fflush(tx));
+  char line[8192];
+  CHECK(fgets(line, sizeof line, rx) && strchr(line, '\n'));
+  CHECK(fputs(line, host) >= 0 && !fflush(host));
+}
+
+static void tools(FILE *tx, FILE *rx, FILE *host, unsigned nonce) {
+  char input[512];
+  snprintf(input, sizeof input, "{\"file_path\":\"/workspace/proof.txt\",\"content\":\"start-%u\\n\"}", nonce);
+  tool(tx, rx, host, 0, "write", input);
+  tool(tx, rx, host, 1, "edit", "{\"file_path\":\"/workspace/proof.txt\",\"old_string\":\"start\",\"new_string\":\"edited\"}");
+  tool(tx, rx, host, 2, "read", "{\"file_path\":\"/workspace/proof.txt\"}");
+  snprintf(input, sizeof input, "{\"patch_text\":\"*** Begin Patch\\n*** Add File: patched.txt\\n+sealed-%u\\n*** End Patch\"}", nonce);
+  tool(tx, rx, host, 3, "apply_patch", input);
+  snprintf(input, sizeof input, "{\"mode\":\"grep\",\"path\":\"/workspace\",\"query\":\"sealed-%u\"}", nonce);
+  tool(tx, rx, host, 4, "agentgrep", input);
+  tool(tx, rx, host, 5, "bash", "{\"command\":\"read a < proof.txt && read b < patched.txt && echo $a:$b\",\"intent\":\"verify files\"}");
+}
+
 // Run inside the restored controller, not its original supervisor. Wait for
 // worker exit first so a quota fault cannot make RPC success timing-dependent.
 static void restored_limit(void) {
@@ -91,7 +117,7 @@ int main(void) {
     close(out[1]);
     execle("/bin/jcode", "jcode", "server", "exec-worker", (char *)0,
            (char *[]){"LD_LIBRARY_PATH=/usr/lib", "HOME=/workspace",
-                      "JCODE_NO_TELEMETRY=1", NULL});
+                      "JCODE_NO_TELEMETRY=1", "PATH=/bin", "SHELL=/bin/bash", NULL});
     _exit(127);
   }
   close(in[0]);
@@ -178,6 +204,7 @@ int main(void) {
     CHECK(id >= 2 && id <= INT32_MAX);
     rpc(tx, rx, (int)id, host);
   }
+  tools(tx, rx, host, ntohl(ids[0]));
   CHECK(!fclose(host));
 #else
   rpc(tx, rx, 2, NULL);

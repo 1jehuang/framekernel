@@ -1,0 +1,62 @@
+[
+  {
+    "type": "result",
+    "id": 2147483648,
+    "output": "Created /workspace/proof.txt (1 lines):\n1+ start-@NONCE@\n\nFile diff:\n```diff\n--- /dev/null\n+++ b//workspace/proof.txt\n@@ -0,0 +1 @@\n+start-@NONCE@\n```\n",
+    "title": "/workspace/proof.txt",
+    "metadata": {
+      "diff": "--- /dev/null\n+++ b//workspace/proof.txt\n@@ -0,0 +1 @@\n+start-@NONCE@\n"
+    },
+    "images": [],
+    "error": null
+  },
+  {
+    "type": "result",
+    "id": 2147483649,
+    "output": "Edited /workspace/proof.txt: replaced 1 occurrence(s)\n1- start\n1+ edited\n\nContext after edit (lines 1-1):\n   1│ edited-@NONCE@\n\nFile diff:\n```diff\n--- a//workspace/proof.txt\n+++ b//workspace/proof.txt\n@@ -1 +1 @@\n-start-@NONCE@\n+edited-@NONCE@\n```\n",
+    "title": "/workspace/proof.txt",
+    "metadata": {
+      "diff": "--- a//workspace/proof.txt\n+++ b//workspace/proof.txt\n@@ -1 +1 @@\n-start-@NONCE@\n+edited-@NONCE@\n"
+    },
+    "images": [],
+    "error": null
+  },
+  {
+    "type": "result",
+    "id": 2147483650,
+    "output": "    1\tedited-@NONCE@\n",
+    "title": null,
+    "metadata": null,
+    "images": [],
+    "error": null
+  },
+  {
+    "type": "result",
+    "id": 2147483651,
+    "output": "✓ patched.txt: created\n1+ sealed-@NONCE@\n\nFile diff:\n```diff\n--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+sealed-@NONCE@\n```\n",
+    "title": "patched.txt",
+    "metadata": {
+      "diff": "--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+sealed-@NONCE@\n"
+    },
+    "images": [],
+    "error": null
+  },
+  {
+    "type": "result",
+    "id": 2147483652,
+    "output": "query: sealed-@NONCE@\nmatches: 1 in 1 files\n\npatched.txt\n  symbols: no structural items detected\n    - <file scope>\n      - @ 1 sealed-@NONCE@",
+    "title": "agentgrep grep",
+    "metadata": null,
+    "images": [],
+    "error": null
+  },
+  {
+    "type": "result",
+    "id": 2147483653,
+    "output": "edited-@NONCE@:sealed-@NONCE@\n",
+    "title": "verify files",
+    "metadata": null,
+    "images": [],
+    "error": null
+  }
+]

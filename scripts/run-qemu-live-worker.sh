@@ -32,6 +32,13 @@ case "${LIVE_TRANSPORT:-internal}" in
   host)
     machine=q35,kernel-irqchip=split
     iommu=(-device intel-iommu,aw-bits=48,intremap=on)
+    for tool in bash rg; do
+      cp -L "/bin/$tool" "$D/root/bin/$tool"
+      ldd "/bin/$tool" > "$D/$tool.ldd"
+      while read -r lib; do cp -L "$lib" "$D/root/usr/lib/"; done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' "$D/$tool.ldd")
+    done
+    cp "$D/root/bin/bash" "$D/root/bin/sh"
+    mkdir -p "$D/root/tmp"
     fixture=rebind_worker_thaw; program=snap_host_worker; cflags=(-DHOST_WORKER_PROBE)
     # Short socket path in a mode-0700 directory. No host TCP listener or
     # hostfwd, no default slirp egress. Only the one guestfwd is reachable.
@@ -49,7 +56,9 @@ case "${LIVE_TRANSPORT:-internal}" in
 esac
 cc "${cflags[@]}" -Wall -Wextra -Werror -O2 -static "crates/usertest/$fixture.c" -o "$D/root/bin/$program"
 sha256sum "$PEER_WORKER_BIN" "$D/root/bin/jcode" > "$D/worker.sha256"
-tar --format=ustar -C "$D/root" -cf "$D/root.tar" bin workspace usr lib64
+dirs=(bin workspace usr lib64)
+[[ ! -d $D/root/tmp ]] || dirs+=(tmp)
+tar --format=ustar -C "$D/root" -cf "$D/root.tar" "${dirs[@]}"
 truncate -s $(( $(stat -c %s "$D/root.tar") + 64*1024*1024 )) "$D/nvme.img"
 dd if="$D/root.tar" of="$D/nvme.img" bs=512 seek=100 conv=notrunc status=none
 if [[ -f /usr/share/edk2/x64/OVMF_CODE.4m.fd ]]; then

@@ -18,6 +18,11 @@ class Peer(io.BytesIO):
         return len(data)
 
 
+def tools(nonce):
+    return b''.join(json.dumps(row).encode() + b'\n' for row in
+                    json.loads(host['TOOLS'].replace('@NONCE@', str(nonce))))
+
+
 def transcript(ids, output='    1\tframekernel-read-peer\n'):
     return b'RESTORED\n' + b''.join(json.dumps(dict(
         type='result', id=i, output=output, title=None, metadata=None,
@@ -26,7 +31,7 @@ def transcript(ids, output='    1\tframekernel-read-peer\n'):
 
 class HostChallenge(unittest.TestCase):
     def test_restored_quota_after_replies(self):
-        receipt = 'host verified restored worker RPC ids: 2 3 4 5\n'
+        receipt = 'host verified restored tools: write edit read apply_patch agentgrep bash\nhost verified restored worker RPC ids: 2 3 4 5\n'
         rows = ['LIVE-RPC controller=120 id=1 ok', 'REBIND-REAP',
                 'REBIND-REFUSED-PIPES-INTACT',
                 *(f'LIVE-RPC controller=120 id={i} ok' for i in range(2, 6)),
@@ -40,10 +45,20 @@ class HostChallenge(unittest.TestCase):
                 check_logs(receipt, '\n'.join(bad))
 
     def test_live(self):
-        peer = Peer(transcript(range(2, 6)))
+        peer = Peer(transcript(range(2, 6)) + tools(2))
         with patch('secrets.randbelow', side_effect=range(4)):
             exchange(peer)
         self.assertEqual(peer.sent, (2, 3, 4, 5))
+
+    def test_post_thaw_tool_controls(self):
+        valid = tools(2)
+        for bad in [b'', tools(3), valid[:-1], valid + b'x',
+                    valid.replace(b'"error": null', b'"error": "failed"', 1),
+                    valid.replace(b'2147483648', b'2147483648.0', 1),
+                    valid.replace(b'edited-2:sealed-2', b'edited-2:stale'),
+                    *[valid.replace(row, b'', 1) for row in valid.splitlines(True)]]:
+            with patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
+                exchange(Peer(transcript(range(2, 6)) + bad))
 
     def test_ambiguous_response_rejected(self):
         for field in (b'"id": 2.0', b'"id": 99, "id": 2'):
