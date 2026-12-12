@@ -41,4 +41,33 @@ theorem exact_cut {f n before after i o same}
   have hf : f > 0 := (bounds pre).1
   simp [eligible, hf, (cut i hi).1, (cut o ho).1, (cut i hi).2, (cut o ho).2]
 
+-- Linearized fetch_update attempts, returning the old counter on success
+-- and a zero sentinel on exhaustion. Failed internal CAS retries are silent.
+def attempt (n : Nat) : Nat × Nat :=
+  if n < limit then (n+1, n) else (n, 0)
+
+theorem attempts (s k : Nat) (hs : 0 < s) (cap : s ≤ limit) :
+    ∃ xs, Issued s (min (s+k) limit) xs ∧ xs.Nodup ∧ 0 ∉ xs := by
+  induction k with
+  | zero => exact ⟨[], by simpa [Nat.min_eq_left cap] using Issued.empty (start := s), by simp⟩
+  | succ k ih =>
+    obtain ⟨xs, h, hd, hz⟩ := ih
+    let n := min (s+k) limit
+    by_cases room : n < limit
+    · have fresh : n ∉ xs := fun hx => Nat.lt_irrefl n ((bounds h).2 n hx).2
+      have pos : n ≠ 0 := by omega
+      rw [show min (s+k.succ) limit = n+1 by omega]
+      exact ⟨n :: xs, .step h room, List.nodup_cons.mpr ⟨fresh, hd⟩, by simp [Ne.symm pos, hz]⟩
+    · rw [show min (s+k.succ) limit = n by omega]
+      exact ⟨xs, h, hd, hz⟩
+
+theorem update_cut {s n xs} (h : Issued s n xs) (cap : n ≤ limit) :
+    (attempt n).1 = min (n+1) limit ∧
+    ((attempt n).2 = 0 ∨ ((attempt n).2 ∉ xs ∧ Issued s (attempt n).1 ((attempt n).2 :: xs))) := by
+  unfold attempt
+  split
+  · rename_i room
+    exact ⟨by simp; omega, Or.inr ⟨fun hx => Nat.lt_irrefl n ((bounds h).2 n hx).2, .step h room⟩⟩
+  · simp; omega
+
 end WorkerPipes

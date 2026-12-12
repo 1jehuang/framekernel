@@ -5,8 +5,26 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 - <<'PY'
 from pathlib import Path
+abi = Path('crates/kernel/src/linux_abi.rs').read_text()
+live = Path('crates/kernel/src/linux_abi/tasks/live_snapshot.rs').read_text()
+issuer = Path('crates/kernel/src/linux_abi/pipe_serial.rs').read_text()
+def pin(text, fragment):
+    if ''.join(text.split()).count(''.join(fragment.split())) != 1:
+        raise SystemExit(f'Review worker serial wiring: {fragment}')
+
+pin(abi, 'static PIPE_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);')
+pin(abi, '''serial: PIPE_SERIAL.fetch_update(core::sync::atomic::Ordering::Relaxed,
+    core::sync::atomic::Ordering::Relaxed, pipe_serial::advance,).unwrap_or(0),''')
+pin(issuer, 'ensures match r { Some(next) => next == n + 1, None => n == u64::MAX, },')
+pin(live, 'fresh_pipe_floor: Some(PIPE_SERIAL.load(Ordering::Relaxed)),')
+pin(live, '''let input_serial = r.0.lock().serial;
+    let output_serial = w.lock().serial;
+    if !pipe_generation::eligible(floor, input_serial, output_serial, Arc::ptr_eq(&r.0, w)) {
+        return SyscallAction::Return(-EINVAL);
+    }''')
 rust = Path('crates/kernel/src/linux_abi/tasks/live_snapshot/pipe_generation.rs').read_text()
 lean = Path('proofs/lean/RkProofs/WorkerPipes.lean').read_text()
+pin(lean, 'def attempt (n : Nat) : Nat × Nat := if n < limit then (n+1, n) else (n, 0)')
 if rust.count('''ensures r == (!same_pipe && floor > 0 && floor <= input && floor <= output
         && input < u64::MAX && output < u64::MAX),''') != 1 or lean.count('''def limit : Nat := 2^64 - 1
 
