@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|return bits == 1;|return bits != 2;|NVMe fatal and ready mistaken for healthy"
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|let bits = s.sample() \& 3;|let bits = s.sample() \& 1;|NVMe ignores fatal sample and consumes later ready"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|if status == u32::MAX {|if false {|ENA treats all-ones status as reset progress"
   "crates/kernel/verus/drbg_seed.rs|crates/kernel/src/drbg_seed.rs|None => None,|None => Some([0; 8]),|missing entropy becomes a zero word"
   "crates/kernel/verus/drbg_seed.rs|crates/kernel/src/drbg_seed.rs|(x >> 56) as u8|(x >> 48) as u8|final seed byte repeats its predecessor"

@@ -41,3 +41,12 @@ for old, new, diagnostic in [
         raise SystemExit(f'unexpected result for {new}: {run.stdout}{run.stderr}')
     print(f'NVMe claim: rejected {old} -> {new}')
 PY
+
+model=RkProofs/NvmeEnable.lean
+lean -DwarningAsError=true "$model"
+if out=$(sed 's/\.fatal :: _ => some .fatal/.fatal :: _ => some .ready/' "$model" | lean --stdin 2>&1); then
+    echo 'NVMe fatal status accepted' >&2
+    exit 1
+fi
+grep -q 'case succ.cons.fatal' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'NVMe enable: rejected fatal-as-ready'

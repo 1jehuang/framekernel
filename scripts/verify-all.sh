@@ -40,6 +40,7 @@ GATES=(
   "verify-lean-link|mem64|scripts/verify-lean-link.sh|lean-compose"
   "verify-frame-scrub-lean|mem64|scripts/verify-frame-scrub-lean.sh|memory ownership"
   "verify-frame-admission-lean|mem64|scripts/verify-frame-admission-lean.sh|memory ownership"
+  "nvme-drop-sites|light|python3 scripts/verify-nvme-drop.py --selftest|iommu-dma"
   "verify-nvme-claim-lean|mem64|scripts/verify-nvme-claim-lean.sh|iommu-dma"
   "verify-stale-tickets-lean|mem64|scripts/verify-stale-tickets-lean.sh|memory ownership"
   "verify-worker-pipes|mem64|scripts/verify-worker-pipes.sh|worker snapshot isolation"
