@@ -10,7 +10,7 @@ sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "socket-dhcpv4", "proto-dhcpv4"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(rk_kani_long)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(rk_kani_long)', 'cfg(verus_keep_ghost)'] }
 
 [features]
 exit-frame-probe = []
