@@ -267,6 +267,22 @@ proof fn lemma_gs_classes(c: Cfg, v: u64)
 {
 }
 
+/// A stale or foreign tagged root must fail before any NMI body runs.
+/// Unlike transparency, this cannot assume coherence: the interrupted CR3
+/// may belong to another task, even in a Ring 0 stub window.
+pub proof fn lemma_nmi_rejects_foreign_root(c: Cfg, s: Cpu, body: Ev, then: Ev)
+    requires
+        cfg_ok(c),
+        s.cr3 & USER_ROOT_BIT != 0,
+        s.cr3 != c.ucr3,
+    ensures
+        nmi_enter(c, s).is_none(),
+        run(c, s, Ev::Nmi { body: Box::new(body), then: Box::new(then) }).is_none(),
+{
+    let root = s.cr3;
+    assert(root & 0x800u64 != 0 ==> root != 0) by (bit_vector);
+}
+
 /// One NMI at any coherent point: its body starts in kernel mode, and a
 /// body that preserves the state is undone exactly by the exit.
 pub proof fn lemma_nmi_transparent(c: Cfg, s: Cpu)
