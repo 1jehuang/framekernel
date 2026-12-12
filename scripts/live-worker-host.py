@@ -77,7 +77,7 @@ def exchange(stream):
         if (type(rid) is not int or rid not in hooks or
                 (timed_out and rid != timeout_id) or
                 reply != dict(type='hook_result', id=rid, outcome=dict(
-                    exit_code=124 if timed_out else 0, stdout=hooks[rid], stderr='', timed_out=timed_out))
+                    exit_code=124 if timed_out else 0, stdout=hooks[rid], stderr='hook timed out after 1500ms' if timed_out else '', timed_out=timed_out))
                 or type(reply['outcome']['exit_code']) is not int
                 or reply['outcome']['timed_out'] is not timed_out):
             raise ValueError('invalid or out-of-order hook result')

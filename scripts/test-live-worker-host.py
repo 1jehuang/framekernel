@@ -31,7 +31,7 @@ def batch():
 
 
 TIMEOUT = json.dumps(dict(type='hook_result', id=2147483683, outcome=dict(
-    exit_code=124, stdout='', stderr='', timed_out=True))).encode() + b'\n'
+    exit_code=124, stdout='', stderr='hook timed out after 1500ms', timed_out=True))).encode() + b'\n'
 RELEASE = json.dumps(dict(type='hook_result', id=2147483681, outcome=dict(
     exit_code=0, stdout='cancel-followup-ok\n', stderr='', timed_out=False))).encode() + b'\n'
 
@@ -107,7 +107,7 @@ class HostChallenge(unittest.TestCase):
                     TIMEOUT.replace(b': 124', b': 124.0'),
                     TIMEOUT.replace(b'true', b'false'), TIMEOUT.replace(b'true', b'1'),
                     TIMEOUT.replace(b'"stdout": ""', b'"stdout": "unexpected"'),
-                    TIMEOUT.replace(b'"stderr": ""', b'"stderr": "unexpected"')):
+                    TIMEOUT.replace(b'"stderr": "hook timed out after 1500ms"', b'"stderr": "unexpected"')):
             with self.subTest(bad=bad), patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
                 exchange(Peer(prefix + bad + RELEASE + PEER))
         for late in (PEER + TIMEOUT + RELEASE, RELEASE + TIMEOUT + PEER, RELEASE + PEER + TIMEOUT):
