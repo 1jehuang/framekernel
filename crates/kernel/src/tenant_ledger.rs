@@ -46,6 +46,10 @@ pub const fn is_tenant_domain(d: u8) -> bool {
 /// fixtures use for peers (2).
 pub const LAUNCH_TENANT: u8 = 3;
 
+// Both audit iterators use a u8 exclusive end. A wider HAL ledger must
+// not silently truncate the audit or leave a launch domain unaccounted.
+const _: () = assert!(TENANTS <= u8::MAX as usize && is_tenant_domain(LAUNCH_TENANT));
+
 /// What a process context / scheduler session may run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SessionKind {
@@ -300,18 +304,11 @@ impl Drop for MountCharge {
     }
 }
 
-// Parallel host tests share the emulated CPU. Isolate the mount lifetime
-// regression without changing that CPU's domain for the other threads.
-#[cfg(all(test, not(kani)))]
-std::thread_local! {
-    static TEST_MOUNT_OWNER: core::cell::Cell<Option<u8>> = const { core::cell::Cell::new(None) };
-}
-
 /// Tenant of the running CPU. Kani harnesses of mount tables run as the
 /// kernel (untracked) so they need no per-CPU HAL state.
 fn owner() -> u8 {
     #[cfg(all(test, not(kani)))]
-    if let Some(t) = TEST_MOUNT_OWNER.get() {
+    if let Some(t) = tests::TEST_MOUNT_OWNER.get() {
         return t;
     }
     #[cfg(kani)]
@@ -326,6 +323,45 @@ pub static TENANTS_LEDGER: TenantLedger = TenantLedger::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Parallel host tests share the emulated CPU. Isolate the mount lifetime
+    // regression without changing that CPU's domain for the other threads.
+    #[cfg(not(kani))]
+    std::thread_local! {
+        pub(super) static TEST_MOUNT_OWNER: core::cell::Cell<Option<u8>> = const { core::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn admission_and_residue_cover_every_domain_id() {
+        let ledger = TenantLedger::with_max(1024);
+        let mut audit = tenant_domains();
+        for id in 0..=u8::MAX {
+            let valid = id != 0 && (id as usize) < TENANTS;
+            let tenant = valid && id != 1;
+            assert_eq!(session_domain_ok(id, SessionKind::Tenant), tenant);
+            assert_eq!(session_domain_ok(id, SessionKind::KernelSelfTest), valid);
+            if tenant {
+                assert_eq!(audit.next(), Some(id));
+            }
+            assert_eq!(ledger.try_charge(id, Kind::Mounts, id as u32), valid);
+            assert_eq!(
+                ledger.try_charge(id, Kind::DmaGrants, 256 + id as u32),
+                valid
+            );
+        }
+        assert_eq!(audit.next(), None);
+        // Domain 1 is excluded from tenant launch but not from object accounting.
+        for id in 1..TENANTS as u8 {
+            assert!(
+                ledger
+                    .residue()
+                    .eq((id..TENANTS as u8).map(|d| (d, [d as u32, 256 + d as u32])))
+            );
+            assert_eq!(ledger.destroy(id), [id as u32, 256 + id as u32]);
+            assert_eq!(ledger.destroy(id), [0; KINDS]);
+        }
+        assert_eq!(ledger.residue().next(), None);
+    }
 
     #[test]
     fn charge_limit_destroy() {

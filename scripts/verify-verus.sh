@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/charge_domain.rs|crates/hal/src/charge_domain.rs|        return 0;|        return 1;|refund invents an owner for an uncharged frame"
+  "crates/hal/verus/ipi_charge.rs|crates/hal/src/ipi_charge.rs|granted: s.granted + n|granted: s.granted|successful take undercounts granted IPIs"
+  "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|if a < MAX_CPUS { a } else { MAX_CPUS - 1 }|if a < MAX_CPUS { a } else { 0 }|invalid TSC_AUX aliases CPU zero"
   "crates/kernel/verus/destroy_plan.rs|crates/kernel/src/destroy_plan.rs|return kind_at(i);|return if row[1] != 0 { kind_at(1) } else { kind_at(i) };|teardown hides earlier residue"
   "crates/kernel/verus/lease_step.rs|crates/kernel/src/lease_step.rs|let s1 = if s.mine[k as int] { upd(s, k as int, Cpu { want: false, ..x }) } else { s };|let s1 = if s.mine[k as int] { upd(s, k as int, Cpu { want: true, ..x }) } else { s };|lease request survives finish"
   "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|Err(now) => cur = now,|Err(now) => cur = now \| 1,|failed CAS invents an observation"
