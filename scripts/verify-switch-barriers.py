@@ -102,7 +102,22 @@ BODIES = [
     (MIT, "mod imp", "ibpb_barrier", [r"\"wrmsr\",\s*in\(\"ecx\"\) IA32_PRED_CMD,\s*in\(\"eax\"\) 1u32"]),
     (MIT, "mod imp", "l1d_flush", [r"\"wrmsr\",\s*in\(\"ecx\"\) IA32_FLUSH_CMD,\s*in\(\"eax\"\) 1u32"]),
     (MIT, "mod imp", "verw_mds_clear", [r"asm!\(\"verw \[\{0\}\]\""]),
-    (FEN, None, "enter_on", [r"let a = switch_actions\(prev, next, p\);\s*issue_on\(hw, a\);\s*prev != next\s*$"]),
+    # Pin both proof-only blocks too: a runtime early return between them
+    # must not be mistaken for ghost instrumentation.
+    (FEN, None, "enter_on", [r"\A\s*" + re.escape("""let a = switch_actions(prev, next, p);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = hw.log().len() as int; }
+    issue_on(hw, a);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost issued = hw.log().skip(start);
+        assert(issued =~= seq_for(a));
+        assert forall|res: (u64, u64, u64)| #[trigger] apply(res, next, issued)
+            == after(res, next, a) by {
+            lemma_issued_clean(p, prev, res, next);
+        }
+    }
+    prev != next""") + r"\s*\Z"]),
     (PG, None, "switch_tenant_pml4", [r"cross_tenant_barrier\(caps\);\s*switch_pml4\("]),
     (KL, None, "run_fixture_as", [
         r"let tenant = hal::percpu::begin_session\(\);\s*assert!\(\s*hal::mitigation::enter_tenant\(tenant\),"]),
@@ -274,6 +289,8 @@ def check(srcs):
 
 
 MUTANTS = [
+    ("skip verified issue after action selection", FEN,
+     "    issue_on(hw, a);", "    return false; issue_on(hw, a);"),
     ("gate_for drops the fence (Ring 3 entered with another tenant's residue)",
      PC, "    crate::mitigation::enter_tenant(g.want);\n", "    let _ = g.want;\n"),
     ("gate_for fences before taking the claim",
