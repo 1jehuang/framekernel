@@ -147,13 +147,29 @@ impl<S: Store, G: Groups<K = S::K>> Links<S, G> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires old(self).wf(),
         ensures final(self).wf(),
+        final(self).view_rev().view_store().fwd()
+            == old(self).view_rev().view_store().fwd().insert(*a, ino).insert(*b, ino),
+        forall|i: u64, q: S::K| q != *a && q != *b ==>
+            #[trigger] final(self).view_groups().mem(i, q) == old(self).view_groups().mem(i, q),
         final(self).view_groups().mem(ino, *a), final(self).view_groups().mem(ino, *b),
     ))]
     pub(crate) fn link(&mut self, a: &S::K, b: &S::K, ino: u64) {
         self.set(a, ino);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost g1 = self.view_groups(); }
         self.set(b, ino);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost g2 = self.view_groups(); }
         self.g.add(ino, a);
         self.g.add(ino, b);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|i: u64, q: S::K| q != *a && q != *b implies
+                #[trigger] self.g.mem(i, q) == old(self).g.mem(i, q) by {
+                assert(g1.mem(i, q) == old(self).g.mem(i, q));
+                assert(g2.mem(i, q) == g1.mem(i, q));
+            }
+        }
     }
 
     /// Rename of one name: `from` gets the number `fresh`, `to` carries
@@ -161,6 +177,10 @@ impl<S: Store, G: Groups<K = S::K>> Links<S, G> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires old(self).wf(),
         ensures final(self).wf(),
+        final(self).view_rev().view_store().fwd()
+            == old(self).view_rev().view_store().fwd().insert(*from, fresh).insert(*to, ino),
+        forall|i: u64, q: S::K| q != *from && q != *to ==>
+            #[trigger] final(self).view_groups().mem(i, q) == old(self).view_groups().mem(i, q),
         !final(self).view_groups().mem(ino, *from) || *from == *to,
     ))]
     pub(crate) fn move_name(&mut self, from: &S::K, to: &S::K, ino: u64, fresh: u64) {
@@ -190,6 +210,11 @@ impl<S: Store, G: Groups<K = S::K>> Links<S, G> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(self).wf(),
         ensures final(self).wf(),
+        final(self).view_rev().view_store().fwd()
+            == old(self).view_rev().view_store().fwd().insert(*p, fresh),
+        !final(self).view_groups().mem(ino, *p),
+        forall|i: u64, q: S::K| i != ino && q != *p ==>
+            #[trigger] final(self).view_groups().mem(i, q) == old(self).view_groups().mem(i, q),
         r matches Some(h) ==> old(self).view_groups().mem(ino, h) && h != *p,
     ))]
     pub(crate) fn forget(&mut self, p: &S::K, ino: u64, fresh: u64) -> Option<S::K> {
@@ -218,6 +243,8 @@ impl<S: Store, G: Groups<K = S::K>> Links<S, G> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires old(self).wf(),
         ensures final(self).wf(),
+        forall|i: u64, q: S::K| #[trigger] final(self).view_groups().mem(i, q)
+            == (old(self).view_groups().mem(i, q) && i != from),
     ))]
     pub(crate) fn reissue<F: Issue>(&mut self, from: u64, f: &mut F) {
         self.g.drop_group(from);
