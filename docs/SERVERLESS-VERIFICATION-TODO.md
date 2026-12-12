@@ -288,3 +288,9 @@ python3 scripts/verify-frame-release-sites.py --mutants # 28
 ```
 
 Host replay: `rustup run stable cargo test --offline -p kernel --lib -- --test-threads=4` on a clean `git archive 6e7783b8` passed 498/498. An earlier unrestricted run at `7c9800ad` exposed shared-domain interference in the mount lifetime test (serial passed). With test isolation, one unrestricted run passed and a second missed `bench::tests::microbenchmarks_run_cleanly`'s CAS cycle ceiling. The ceiling is unchanged. Do not infer benchmark acceptance.
+
+### Worker pipe issuance and rebinding (2026-12-12, focused evidence)
+
+- [x] `871366e3`: `scripts/verify-worker-pipes.sh` passed. Verus checked the production counter callback and admission predicate and rejected five mutants. Lean checked uniqueness, saturation and the pre/post-freeze cut for serial histories. The manual translation has source drift checks, not a proof of atomic ordering, FD provenance or the caller.
+- [x] `976a6085`: local QEMU revision runs with `LIVE_TRANSPORT=rebind` and `LIVE_TRANSPORT=host` via `scripts/run-qemu-live-worker-revision.sh`, prebuilt worker `sha256:d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797`. Refused bindings preserved pipes, reaping passed, and the host verified four restored RPC IDs. Both runs disabled the IOMMU requirement. Neither establishes Nitro isolation.
+- [ ] Establish the concurrent publication and freeze ordering argument for serials from other CPUs, including transfer of pipe FDs to the snapshot owner. The sequential cut alone does not establish it.
