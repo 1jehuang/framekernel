@@ -159,6 +159,18 @@ def check_fatal(ins, kdata, fn_lo, fn_hi):
     raise Fail("rk_kpti_ring0_fatal: no CR3 switch")
 
 
+def stub_name(symbol):
+    if not symbol.startswith('_R'):
+        return symbol
+    # A disambiguator can contain a decimal length that happens to match
+    # the remaining bytes. Parse the entire v0 path, never guess a suffix.
+    path = subprocess.run(['llvm-cxxfilt', symbol], check=True, text=True,
+                          capture_output=True).stdout.strip()
+    if not re.fullmatch(r'(?:[A-Za-z_]\w*::)+[A-Za-z_]\w*', path):
+        raise Fail(f'unrecognized .kentry Rust symbol: {symbol}')
+    return path.rsplit('::', 1)[1]
+
+
 def check(secs, pubs, src_kentry, src_kdata):
     src_kentry, optional = src_kentry
     span = {}
@@ -178,12 +190,7 @@ def check(secs, pubs, src_kentry, src_kdata):
         raise Fail(f".kdata spans more than {KDATA_MAX_PAGES} pages")
     got = {}
     for n, va in pubs.get(".kentry", []):
-        short = n
-        for k in range(len(n)):  # v0 mangling: last <len><ident>
-            m = re.fullmatch(r"(\d+)([A-Za-z_]\w*)", n[k:])
-            if m and int(m.group(1)) == len(m.group(2)):
-                short = m.group(2)
-                break
+        short = stub_name(n)
         if short not in src_kentry and short not in optional:
             raise Fail(f".kentry holds {n}, which is not a source `.kentry` stub")
         got[short] = va
@@ -259,6 +266,8 @@ def main():
     print(f"check-kpti-image: ok: {n} .kentry stubs, .kentry {span['.kentry'][0]:#x}..{span['.kentry'][1]:#x}, "
           f".kdata {span['.kdata'][0]:#x}..{span['.kdata'][1]:#x} ({len(sd)} reviewed statics)")
     if "--selftest" in sys.argv:
+        if stub_name('_RNvNtNtCs6hhLO29aNA5_3hal4trap6x86_647isr_nmi') != 'isr_nmi':
+            raise Fail('ambiguous crate disambiguator hid the NMI stub')
         def sec_edit(name, f):
             return [f(s) if s[0] == name else s for s in secs]
         ke = next(s for s in secs if s[0] == ".kentry")
@@ -266,6 +275,7 @@ def main():
             ".kdata misaligned": (sec_edit(".kdata", lambda s: (s[0], s[1] + 8, s[2])), pubs, sk, sd),
             ".text shares a .kentry page": (secs + [(".x", ke[1] + ke[2], 8)], pubs, sk, sd),
             "non-stub symbol in .kentry": (secs, {**pubs, ".kentry": pubs[".kentry"] + [("_RNv3hal6secret", ke[1])]}, sk, sd),
+            "non-stub with allowed suffix": (secs, {**pubs, ".kentry": pubs[".kentry"] + [("_RNvC3hal11bad7isr_nmi", ke[1])]}, sk, sd),
             "stub left in .text": (secs, {**pubs, ".kentry": pubs[".kentry"][1:]}, sk, sd),
             "unreviewed .kdata static": (secs, pubs, sk, sd | {"KEY_MATERIAL"}),
             ".kdata too large": (sec_edit(".kdata", lambda s: (s[0], s[1], (KDATA_MAX_PAGES + 1) * PAGE)), pubs, sk, sd),
