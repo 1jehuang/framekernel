@@ -30,12 +30,14 @@ def batch():
         images=[], error=None)).encode() + b'\n' for i in reversed(range(16)))
 
 
+TIMEOUT = json.dumps(dict(type='hook_result', id=2147483683, outcome=dict(
+    exit_code=124, stdout='', stderr='', timed_out=True))).encode() + b'\n'
 RELEASE = json.dumps(dict(type='hook_result', id=2147483681, outcome=dict(
     exit_code=0, stdout='cancel-followup-ok\n', stderr='', timed_out=False))).encode() + b'\n'
 
 
 PEER = RELEASE.replace(b'2147483681', b'2147483682').replace(b'cancel-followup-ok', b'independent-peer-ok')
-FOLLOW = RELEASE + PEER
+FOLLOW = TIMEOUT + RELEASE + PEER
 
 
 def transcript(ids, output='    1\tframekernel-read-peer\n'):
@@ -50,6 +52,7 @@ class HostChallenge(unittest.TestCase):
         rows = ['LIVE-RPC controller=120 id=1 ok', 'REBIND-REAP',
                 'REBIND-SCM-STALE-REFUSED', 'REBIND-REFUSED-PIPES-INTACT',
                 *(f'LIVE-RPC controller=120 id={i} ok' for i in range(2, 6)),
+                'LIVE-TIMEOUT hook and child gone, peer alive',
                 'LIVE-CANCEL hook and child gone, peer completed', '[memcg] memory.max reached: OOM kill (SIGKILL)',
                 'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']
         check_logs(receipt, '\r\n'.join(rows))
@@ -57,7 +60,9 @@ class HostChallenge(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 check_logs(receipt.replace('4 5', '4 ' + invalid),
                            '\n'.join(rows).replace('id=5 ', f'id={invalid} '))
-        for bad in (rows[:2] + rows[3:], rows[:-4] + rows[-3:], rows[:-3] + rows[-1:], rows[:-3] + rows[-2:],
+        for bad in (rows[:2] + rows[3:], rows[:-5] + rows[-4:],
+                    rows[:-4] + rows[-5:], rows[:-5] + rows[-5:-3][::-1] + rows[-3:],
+                    rows[:-4] + rows[-3:], rows[:-3] + rows[-1:], rows[:-3] + rows[-2:],
                     rows[:-2] + rows[-1:], rows[:-2] + rows[-3:],
                     rows[:-3] + rows[-2:-1] + rows[-3:-2] + rows[-1:]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -90,12 +95,30 @@ class HostChallenge(unittest.TestCase):
 
     def test_peer_can_reply_first(self):
         with patch('secrets.randbelow', side_effect=range(4)):
-            exchange(Peer(transcript(range(2, 6)) + tools(2) + batch() + PEER + RELEASE))
+            exchange(Peer(transcript(range(2, 6)) + tools(2) + batch() + TIMEOUT + PEER + RELEASE))
+
+    def test_timeout_controls(self):
+        prefix = transcript(range(2, 6)) + tools(2) + batch()
+        for bad in (b'', TIMEOUT * 2, TIMEOUT[:-1],
+                    TIMEOUT.replace(b'hook_result', b'result'),
+                    TIMEOUT.replace(b'2147483683', b'2147483680'),
+                    TIMEOUT.replace(b'2147483683', b'2147483683.0'),
+                    TIMEOUT.replace(b': 124', b': 0'),
+                    TIMEOUT.replace(b': 124', b': 124.0'),
+                    TIMEOUT.replace(b'true', b'false'), TIMEOUT.replace(b'true', b'1'),
+                    TIMEOUT.replace(b'"stdout": ""', b'"stdout": "unexpected"'),
+                    TIMEOUT.replace(b'"stderr": ""', b'"stderr": "unexpected"')):
+            with self.subTest(bad=bad), patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
+                exchange(Peer(prefix + bad + RELEASE + PEER))
+        for late in (PEER + TIMEOUT + RELEASE, RELEASE + TIMEOUT + PEER, RELEASE + PEER + TIMEOUT):
+            with self.subTest(late=late), patch('secrets.randbelow', side_effect=range(4)), self.assertRaises(ValueError):
+                exchange(Peer(prefix + late))
 
     def test_batch_and_cancel_controls(self):
         valid = batch() + FOLLOW
-        for bad in (batch(), batch() + PEER, batch() + RELEASE, batch() + PEER * 2,
-                    batch() + RELEASE * 2, valid.replace(b'independent-peer-ok', b'wrong'),
+        hooks = batch() + TIMEOUT
+        for bad in (hooks, hooks + PEER, hooks + RELEASE, hooks + PEER * 2,
+                    hooks + RELEASE * 2, valid.replace(b'independent-peer-ok', b'wrong'),
                     valid + FOLLOW, valid.replace(b'batch-0-end', b'batch-1-end'),
                     valid.replace(b'2147483664', b'2147483665'),
                     valid.replace(b'2147483681', b'2147483680'),
