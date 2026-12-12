@@ -130,12 +130,13 @@ impl Tally {
 
     /// First candidate in `0..n` that `p` accepts, probing in order and
     /// stopping at the first hit. Adds the probes made to the work and `n`
-    /// to the bound (saturating; exact while `bound + n` fits).
+    /// to the bound. Work saturates independently, even if the bound overflows.
     #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
         ({
             let k: nat = match r { Some(i) => i as nat + 1, None => n as nat };
             &&& final(p).calls() == old(p).calls() + k
             &&& k <= n
+            &&& final(self).w() == sat(old(self).w(), k)
             &&& old(self).b() + n <= usize::MAX ==> final(self).w() == old(self).w() + k
                 && final(self).b() == old(self).b() + n
         }),
@@ -162,6 +163,7 @@ impl Tally {
             p.calls() == old(p).calls() + i, p.oracle() == old(p).oracle(),
             p.begun() == old(p).begun(), p.sizes() == old(p).sizes(),
             self.work >= w0,
+            self.w() == sat(old(self).w(), i as nat),
             forall|j: nat| j < i ==> #[trigger] missed(old(p).oracle(), old(p).calls(), j),
             decreases n - i,
         ))]
@@ -189,6 +191,8 @@ impl Tally {
         final(self).b() == sat(old(self).b(),
             total(final(r).sizes().subrange(old(r).sizes().len() as int, final(r).sizes().len() as int))),
         final(self).w() <= final(self).b(),
+        old(self).w() <= final(self).w() <= sat(old(self).w(),
+            total(final(r).sizes().subrange(old(r).sizes().len() as int, final(r).sizes().len() as int))),
     ))]
     pub(crate) fn rehome_all<R: Fds>(&mut self, held: usize, r: &mut R) {
         let mut k = 0;
@@ -198,6 +202,8 @@ impl Tally {
             r.sizes().len() == old(r).sizes().len() + k,
             r.sizes().subrange(0, old(r).sizes().len() as int) == old(r).sizes(),
             self.b() == sat(old(self).b(),
+                total(r.sizes().subrange(old(r).sizes().len() as int, r.sizes().len() as int))),
+            old(self).w() <= self.w() <= sat(old(self).w(),
                 total(r.sizes().subrange(old(r).sizes().len() as int, r.sizes().len() as int))),
             decreases held - k,
         ))]
