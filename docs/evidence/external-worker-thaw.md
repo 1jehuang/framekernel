@@ -68,3 +68,17 @@ LIVE_SMP=2 LIVE_TRANSPORT=host PEER_WORKER_BIN=/path/to/jcode scripts/run-qemu-l
 ```
 
 **Trust boundary:** QEMU connects to a Unix socket in a per-run mode-0700 host directory. Restricted slirp has one guestfwd rule; the opt-in EFI grants only TCP `10.0.2.100:18081` to the fixture. There is no host TCP listener, management command protocol, guest credential or public bind. Other transport modes still disable networking. The nonce rejects stale responses; it is not a credential or cryptographic proof of worker identity. The host trusts its QEMU process and the guest relay. Snapshot authority belongs to the guest supervisor, not the host client. This does not authenticate a remote control plane, restore a network connection, establish cross-root authority, or verify Nitro hardware.
+
+## Quota and VT-d replay
+
+The same command above at `45154e36be52ba9272557093a666bb3bcc24319e` booted the same host-probe EFI twice. Missing `RkMemMax` stopped handoff with QEMU status 35. With a 512 MiB launch ceiling (131072 frames), two vCPUs, VT-d translation and interrupt remapping enabled, the host verified restored RPC IDs `524184179 1874396432 477387019 1449150324`. This tests the launch configuration, not conservation of every charge across restore. The host probe requires a provisioned limit. Other builds can still omit it. The hardware and authentication limitations above still apply.
+
+SHA-256 of the local replay inputs and receipts:
+
+```text
+76d526c1624ec508acac9824168123d3d937529facf176b5302e7f84dd2a0524  esp/EFI/BOOT/BOOTX64.EFI
+d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
+c07d2c4d47a58a0064c1666578b1e83b6460e4210ddcc86cd3f8529a14811a55  missing-quota.log
+3c9beb6ca096b42a8112db7576c0996d71d72df85f0871bf3a72fa1b3d4ce6a5  host.log
+bffdfe4fbdaf27b3950fb23ac426a88c8f73ba5ef8c26661967b5e209b1dcf1a  serial.log
+```
