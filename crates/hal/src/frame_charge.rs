@@ -13,6 +13,7 @@
 //! [`charge_bit`]/[`uncharge_bit`] (the charge-map update of both paths)
 //! keep usage equal to the number of set charge-map bits (`total`): memory.current
 //! is exactly the charged resident frames, a frame is counted at most once.
+//! Both operations preserve every other frame’s charge, even in the same word.
 //! Which frames are charged is enforced by construction: every frame a
 //! tenant causes (leaf, page-table frame, user PML4 and its KPTI shadow,
 //! fork tables) is taken through `mm::alloc_frame_charged`, and
@@ -56,6 +57,8 @@ pub(crate) fn release(used: &mut u64) {
         *old(used) == total(old(cm)@),
     ensures
         *final(used) == total(final(cm)@),
+        forall|i: int, b: u64| 0 <= i < old(cm)@.len() && b < 64 && (i != word || b != shift)
+            ==> #[trigger] is_charged(final(cm)@, i, b) == is_charged(old(cm)@, i, b),
         r ==> is_charged(final(cm)@, word as int, shift),
         r == (is_charged(old(cm)@, word as int, shift) || *old(used) < limit),
         !r || is_charged(old(cm)@, word as int, shift) ==>
@@ -85,6 +88,11 @@ pub(crate) fn charge_bit(
         lemma_pc_set(w, shift);
         lemma_total_update(old(cm)@, word as int, w | (1u64 << shift));
         lemma_set_is_charged(w, shift);
+        assert forall|b: u64| b < 64 && b != shift implies
+            #[trigger] is_charged(cm@, word as int, b) == is_charged(old(cm)@, word as int, b) by {
+            assert(b < 64 && shift < 64 && b != shift ==>
+                ((w | (1u64 << shift)) >> b) & 1 == (w >> b) & 1) by (bit_vector);
+        }
     }
     true
 }
@@ -98,6 +106,8 @@ pub(crate) fn charge_bit(
         *old(used) == total(old(cm)@),
     ensures
         *final(used) == total(final(cm)@),
+        forall|i: int, b: u64| 0 <= i < old(cm)@.len() && b < 64 && (i != word || b != shift)
+            ==> #[trigger] is_charged(final(cm)@, i, b) == is_charged(old(cm)@, i, b),
         r == is_charged(old(cm)@, word as int, shift),
         !is_charged(final(cm)@, word as int, shift),
         !r ==> final(cm)@ == old(cm)@ && *final(used) == *old(used),
@@ -110,16 +120,21 @@ pub(crate) fn uncharge_bit(cm: &mut [u64], used: &mut u64, word: usize, shift: u
         return false;
     }
     let c = w & !(1u64 << shift);
+    cm[word] = c;
     #[cfg(verus_keep_ghost)]
     proof! {
         assert((w >> shift) & 1 != 0 ==> (w >> shift) & 1 == 1) by (bit_vector);
         lemma_clear_parts(w, shift);
+        assert forall|b: u64| b < 64 && b != shift implies
+            #[trigger] is_charged(cm@, word as int, b) == is_charged(old(cm)@, word as int, b) by {
+            assert(b < 64 && shift < 64 && b != shift ==>
+                ((w & !(1u64 << shift)) >> b) & 1 == (w >> b) & 1) by (bit_vector);
+        }
         lemma_pc_set(c, shift);
         lemma_total_update(old(cm)@, word as int, c);
         assert(old(cm)@[word as int] == w);
         assert(total(old(cm)@) >= 1);
     }
-    cm[word] = c;
     release(used);
     true
 }
@@ -334,4 +349,3 @@ pub proof fn lemma_history_limit_race(u: nat, limit: nat, cap: nat, h: Seq<LStep
 }
 
 } // verus!
-
