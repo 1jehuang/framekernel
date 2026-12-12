@@ -40,7 +40,7 @@ has a usable x86-TSO model (FormLang M4).
 | G15 | Speculation barriers: `lfence`, `verw`, IBPB/flush via MSR (`nospec`, `mitigation`) | Microarchitectural-state effects in the cost/security model, so barrier placement is provable, not just functional no-ops | FormLang model (`Sys/X86Spec`): barriers architecturally erasable (`arch_erase`) yet `ni_exit_verw` proves noninterference for every world with `MD_CLEAR`; leaks without `VERW`, without `MD_CLEAR`, unfenced bounds check, no IBPB; `VERW`/IBPB lower bounds over all programs, placement cost = 1 `VERW` + 1 IBPB (resource counts, not cycles). Open: other channels (RSB, BHI, L1TF), backend and kernel use |
 | G16 | Emitted leaf ABI must be checkable by the caller (exit-35 boot: SysV leaf called with MS x64 ABI) | `.o` carries its calling convention (and arity) in a form the kernel build can check, or a generated Rust decl with `extern "sysv64"` (ties to G3) | Implemented: `x64obj` emits `form_frame_abi.rs` from the same symbol descriptions. `hal/build.rs` checks the included copy and both pinned ELF hashes. `verify-form-leaf.py` checks UEFI code bytes plus four rejected mutations. Interface annotations and toolchain remain trusted. |
 | G17 | Leaf object format and addressing for UEFI kernels | PE/COFF output (or documented objcopy path) and byte-pointer arguments instead of word indices `addr / 8` over base-0 memory; `frameZero` taking `n` like `bulkCopy` | open (FormLang). Kernel side: `objcopy -O pe-x86-64`, `/ 8` shim, `n == FRAME_WORDS` only for the zero leaf |
-| G18 | Lock-free PTE rewrite preserving concurrent hardware A/D updates (`paging` fork CoW `cas`/`cow_mark`, `leaf_slot` CoW break) | Locked `cmpxchg` on a page-table word in `X86.Machine` with the page walker as a concurrent A/D writer (extends G5 with G8 locked RMW) | open |
+| G18 | Lock-free PTE rewrite preserving concurrent hardware A/D updates (`paging` fork CoW `cas`/`cow_mark`, `leaf_slot` CoW break) | Locked `cmpxchg` with the walker as a concurrent A/D writer | Partial: `Experiments/PteCas` (FormLang `b7a54fe`) proves the exact A/D union across finite marking retries on one aligned, live slot under atomic updates. `fork_plan` (kernel `3b2f34ef`) proves both word transforms preserve 0x60. The CAS and retry wiring is linted, not proved. Open: replacement/reuse, generic `cas`, other slot writers, progress and compiler refinement. |
 | G19 | Nested trap delivery and delayed debug exceptions | Prove dedicated IST frames cannot overwrite interrupted frames under allowed nesting | open: model delayed #DB after `mov ss` and connect to the kernel entry gate |
 | G20 | Session quota conservation | Linear release tokens covering all callers including thaw | open: `pids_flow` and call-site lint cover per-process accounting only |
 | G21 | O(1) snapshot/fork/rollback cost (K-b3, P3.4): `CowVfs` freeze clones `Arc`/HAMT roots, cost independent of workspace bytes | Persistent (shared, refcounted) heap structures in `Sys` with a cost theorem that `freeze`/`fork` are constant in the region size, plus write isolation under path copying. Today `Sys/KSnapshot.lean` `freeze`/`fork` are `bulkCopy` with exact cost `6 + 7n`, i.e. O(n): it cannot express or link the kernel's O(1) claim | Partial: `Experiments/SharedSnapshot.lean` proves positive refcounts and `forkUpdate_isolated` with three modelled root operations. No payload edit or final reclamation costs. Not a production VFS or process snapshot bound. |
@@ -59,9 +59,14 @@ The kernel's separate `proofs/lean/lakefile.toml` dependency stays pinned at
   20,000 copies, 2,000 zeros, 20,000 descriptor writes and 4,000 user reads
   (1,828 faulting). Both usercopy fixup mutants were rejected.
 - Hosted HAL/kernel tests passed (762), plus three HAL tests with real leaves.
-  Selected Verus roots: `form_leaf`, `pte_leaf`, `tlb_retire`, `pids_flow`.
+  Selected Verus roots: `form_leaf`, `pte_leaf`, `tlb_retire`, `pids_flow`, `fork_plan`.
   `scripts/kani-ipi-count-mutants.sh` checked both bounded harnesses and six
   mutants. These are **not** full Verus or Kani results.
+- `bash scripts/verify-lean-link.sh` passed including the snapshot, isolation,
+  cost, page-table and side-door checks. The thaw extractor now requires
+  `-ENOSYS` for a missing session store. Its mutants reject returning success,
+  panicking and consulting a different store. The side-door `rk_snapshot_o1`
+  theorem is not a size bound for all of `LiveSnapshot`.
 - Release QEMU boot, SMP4 entry and `rustc` SMP4 acceptance passed with
   the feature. `verify-entry-asm.py` checked 40 contracts across 681 paths.
   This is not Nitro hardware evidence. P0 through P3 remain open.
