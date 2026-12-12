@@ -92,6 +92,8 @@ GATES=(
   "run-qemu-iommu|std|scripts/run-qemu-iommu.sh|iommu-dma"
   "run-qemu-iommu-required|std|scripts/run-qemu-iommu-required.sh|iommu-dma"
   "run-qemu-amd-iommu|std|scripts/run-qemu-amd-iommu.sh|iommu-dma"
+  "nvme-reset-timeout|local|scripts/run-qemu-nvme-reset-timeout.sh intel REV|iommu-dma"
+  "nvme-command-timeout|local|scripts/run-qemu-nvme-command-timeout.sh intel REV|iommu-dma"
   "ir-gate|local|scripts/ir-gate.sh REV|irq-isolation"
 )
 

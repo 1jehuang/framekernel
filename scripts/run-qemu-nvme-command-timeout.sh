@@ -4,13 +4,13 @@ set -euo pipefail
 case "${1:-intel}" in
     intel) mode=1; unit=VT-d ;;
     amd) mode=amd; unit=AMD-Vi ;;
-    *) echo 'usage: run-qemu-nvme-command-timeout.sh [intel|amd]' >&2; exit 2 ;;
+    *) echo 'usage: run-qemu-nvme-command-timeout.sh [intel|amd] [revision]' >&2; exit 2 ;;
 esac
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/nvme-command.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$root"
-revision=$(git rev-parse --verify HEAD^{commit})
+revision=$(git rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
 printf 'NVMe command-timeout clean source: %s\n' "$revision"
 git archive "$revision" | tar -x -C "$tmp"
 cd "$tmp"

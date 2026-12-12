@@ -5,7 +5,7 @@ root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/nvme-reset.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$root"
-revision=$(git rev-parse --verify 'HEAD^{commit}')
+revision=$(git rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
 printf 'NVMe reset-timeout clean source: %s\n' "$revision"
 git archive "$revision" | tar -x -C "$tmp"
 cd "$tmp"
@@ -208,7 +208,7 @@ unset CARGO_TARGET_DIR RK_TEST_PARTIAL_RESET_LOSS
 case "${1:-intel}" in
     intel) mode=1; unit=VT-d ;;
     amd) mode=amd; unit=AMD-Vi ;;
-    *) echo 'usage: run-qemu-nvme-reset-timeout.sh [intel|amd]' >&2; exit 2 ;;
+    *) echo 'usage: run-qemu-nvme-reset-timeout.sh [intel|amd] [revision]' >&2; exit 2 ;;
 esac
 export CARGO_NET_OFFLINE=true IOMMU="$mode" RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS="-nic none"
 mkdir -p target
