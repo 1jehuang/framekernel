@@ -2,7 +2,7 @@
 //! (`crates/kernel/verus/unix_keys.rs`) proves, for names of ANY length:
 //! [`abstract_key`] is injective in `(ns, name)`, so no two namespaces
 //! (tenants) share an abstract name, and no abstract key equals any
-//! path-socket [`inode_key`].
+//! path-socket [`inode_key`]. Distinct inode IDs also have distinct keys.
 
 #[cfg(not(verus_keep_ghost))]
 use alloc::vec::Vec;
@@ -61,6 +61,16 @@ pub proof fn lemma_abstract_key_injective(n1: u64, a: Seq<u8>, n2: u64, b: Seq<u
     lemma_le8_injective(n1, n2);
     assert(a =~= ka.subrange(9, ka.len() as int));
     assert(b =~= kb.subrange(9, kb.len() as int));
+}
+
+/// Path sockets with distinct inode IDs cannot alias in the registry.
+pub proof fn lemma_inode_key_injective(x: u64, y: u64)
+    requires inode_key_spec(x) =~= inode_key_spec(y),
+    ensures x == y,
+{
+    assert(le8(x) =~= inode_key_spec(x).subrange(1, 9));
+    assert(le8(y) =~= inode_key_spec(y).subrange(1, 9));
+    lemma_le8_injective(x, y);
 }
 
 /// Abstract and path-socket keys never collide (tags 2 vs 1).
