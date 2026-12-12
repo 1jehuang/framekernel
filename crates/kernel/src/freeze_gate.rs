@@ -246,8 +246,13 @@ fn contains(v: &[i64], x: i64) -> bool {
 /// The answer from `running` alone, without looking at any parked task:
 /// `Some(false)` if nothing but `root` runs, `Some(true)` if a direct child
 /// of `root` runs, else `None` (walk the tree).
+/// The two equivalences rule out falling back to a parked scan when the
+/// running set already decides the gate, even for an empty running set.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
+        (r == Some(false)) <==> (forall|a: int| 0 <= a < running.len() ==> running@[a].0 == root),
+        (r == Some(true)) <==> (exists|a: int| 0 <= a < running.len()
+            && running@[a].0 != root && running@[a].1 == root),
         forall|parked: Seq<(i64, i64)>| #[trigger] spec_tree_running(parked, running@, root)
             == (r == Some(true)) || r is None,
 ))]
