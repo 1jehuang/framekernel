@@ -315,6 +315,21 @@ def check_fork(src, by):
     for m in OWN.finditer(src):
         errs.append(f"paging.rs redefines `{m.group(1)}` outside verified fork_plan")
     spans = [x for x in fn_spans(src) if not test_region(src, x[1])]
+    # G18: the bit-preservation postcondition in fork_plan applies to the
+    # word used to compute the proposal. A plain store or a second load for
+    # the expected value can overwrite hardware A/D changes. The ForkMemory
+    # default implementation is not the hardware implementation.
+    def compact(name):
+        return [re.sub(r"//[^\n]*|\s+", "", src[a:b]) for n, a, b in spans if n == name]
+
+    mark = "slot.compare_exchange(expect,marked,Ordering::AcqRel,Ordering::Acquire).map(|_|marked)"
+    if sum(body.endswith(mark) for body in compact("cow_mark")) != 1:
+        errs.append("hardware cow_mark must CAS against the exact word it marked")
+    install = "slot.compare_exchange(e,ne,Ordering::AcqRel,Ordering::Acquire).is_ok()"
+    if sum(install in body for body in compact("cow_fault")) != 1:
+        errs.append("CoW break must CAS against the observed leaf")
+    if not any("Err(now)=>{m.free(e&ADDRESS);e=now;}" in body for body in compact("populate_slot")):
+        errs.append("lost CoW mark CAS must release the old reference and retry the new entry")
     for fn, (need, forbid) in FORK.items():
         bodies = [src[a:b] for n, a, b in spans if n == fn]
         if not bodies:
@@ -408,6 +423,13 @@ MUTANTS = [
     ("CoW mark bypasses cow_mark_entry",
      "            let marked = cow_mark_entry(expect);\n            // SAFETY",
      "            let marked = expect & !FLAG_WRITABLE;\n            // SAFETY"),
+    ("CoW mark compares a fresh load to a stale proposal",
+     "slot.compare_exchange(expect, marked,", "slot.compare_exchange(slot.load(Ordering::Acquire), marked,"),
+    ("CoW break compares a fresh load to a stale proposal",
+     "slot.compare_exchange(e, ne,", "slot.compare_exchange(slot.load(Ordering::Acquire), ne,"),
+    ("failed mark retries without the observed dirty bit",
+     "m.free(e & ADDRESS);\n                            e = now;",
+     "m.free(e & ADDRESS);\n                            e = now & !0x40;"),
     ("local unverified CoW decision",
      "/// Outcome of [`cow_fault`].",
      "pub const fn cow_break_step(e: u64) -> u64 { e }\n/// Outcome of [`cow_fault`]."),

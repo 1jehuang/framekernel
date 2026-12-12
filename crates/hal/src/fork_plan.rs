@@ -145,11 +145,14 @@ pub const fn cow_candidate(e: u64) -> bool {
 
 /// Write-protect a private leaf for fork CoW: clear W, set `FLAG_COW`, keep
 /// the logical write permission in `FLAG_COW_W`, bump the generation.
+/// Preserve x86 accessed/dirty (bits 5/6) exactly. This covers the observed
+/// word, not a later load: hardware must CAS against this same input.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         r == mark_spec(e),
+        r & 0x60u64 == e & 0x60u64,
         r & W == 0,
         r & COW != 0,
         r & ADDR == e & ADDR,
@@ -180,6 +183,7 @@ pub const fn cow_mark_entry(e: u64) -> u64 {
             && g & !0x07e0_0000_0000_0000u64 == 0u64
             ==> r & 2u64 == 0 && r & 0x800u64 != 0
                 && r & 0x000f_ffff_ffff_f000u64 == e & 0x000f_ffff_ffff_f000u64
+                && r & 0x60u64 == e & 0x60u64
                 && (r & 0x10_0000_0000_0000u64 != 0) == (w != 0)
                 && r & (1u64 | 4u64 | 0x8000_0000_0000_0000u64 | 0x200u64 | 0x80u64 | 0x100u64 | 0x400u64)
                     == e & (1u64 | 4u64 | 0x8000_0000_0000_0000u64 | 0x200u64 | 0x80u64 | 0x100u64 | 0x400u64)
@@ -198,6 +202,7 @@ pub const fn cow_mark_entry(e: u64) -> u64 {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         r == break_spec(e, frame),
+        r & 0x60u64 == e & 0x60u64,
         r & ADDR == frame & ADDR,
         r & W != 0,
         r & COW_SOFT == 0,
@@ -211,6 +216,7 @@ pub const fn cow_break_entry(e: u64, frame: u64) -> u64 {
         assert(r == (e & !(0x000f_ffff_ffff_f000u64 | 0x07f0_0000_0000_0800u64))
                 | (frame & 0x000f_ffff_ffff_f000u64) | 2u64
             ==> r & 0x000f_ffff_ffff_f000u64 == frame & 0x000f_ffff_ffff_f000u64
+                && r & 0x60u64 == e & 0x60u64
                 && r & 2u64 != 0 && r & 0x07f0_0000_0000_0800u64 == 0
                 && r & (1u64 | 4u64 | 0x8000_0000_0000_0000u64 | 0x200u64 | 0x80u64 | 0x100u64)
                     == e & (1u64 | 4u64 | 0x8000_0000_0000_0000u64 | 0x200u64 | 0x80u64 | 0x100u64))

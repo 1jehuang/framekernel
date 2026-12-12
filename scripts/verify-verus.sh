@@ -440,6 +440,8 @@ MUTANTS=(
   "crates/kernel/verus/unix_keys.rs|crates/kernel/src/unix_keys.rs|    push_le8(\&mut k, ns);|    push_le8(\&mut k, ns \& 0xff);|abstract key drops namespace bits (cross-tenant name collision)"
   "crates/kernel/verus/unix_keys.rs|crates/kernel/src/unix_keys.rs|    k.push(1u8);|    k.push(2u8);|path key shares the abstract tag"
   "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    let r = (e \& !(W \| COW_SOFT)) \| COW \| w \| generation;|    let r = (e \& !COW_SOFT) \| COW \| w \| generation;|fork CoW mark leaves the parent/child leaf hardware-writable (writes reach the shared frame)"
+  "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    let r = (e \& !(W \| COW_SOFT)) \| COW \| w \| generation;|    let r = (e \& !(W \| COW_SOFT \| 0x20u64)) \| COW \| w \| generation;|G18 fork mark loses the hardware accessed bit"
+  "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    let r = (e \& !(ADDR \| COW_SOFT)) \| (frame \& ADDR) \| W;|    let r = (e \& !(ADDR \| COW_SOFT \| 0x40u64)) \| (frame \& ADDR) \| W;|G18 CoW break loses the hardware dirty bit"
   "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    let w = if e \& (W \| COW_W) != 0 { COW_W } else { 0 };|    let w = if e \& W != 0 { COW_W } else { 0 };|re-fork of a CoW leaf drops its logical write permission"
   "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    let generation = ((e \& GEN_MASK) + GEN_ONE) \& GEN_MASK;|    let generation = e \& GEN_MASK;|fork CoW mark keeps the generation (ABA: stale break CAS re-enables W)"
   "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    if !shared {|    if !shared \|\| e \& W == 0 {|CoW fault writes a still-shared frame in place"
