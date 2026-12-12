@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 STALL_RUN="$ROOT/scripts/stall-run.sh"
-export RK_REQUIRE_IOMMU=0
+export RK_REQUIRE_IOMMU=1
 scripts/build-usertests.sh
 mkdir -p "$ROOT/target"
 RUN=$(mktemp -d "$ROOT/target/memcg-peer.XXXXXXXX")
@@ -43,7 +43,7 @@ boot() { # n vars
   # Console-stall kill (180s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
   : > "$RUN/boot$n.log"
   "$STALL_RUN" "${QEMU_STALL_SECS:-180}" "$RUN/boot$n.log" \
-  timeout 300 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp 2,cores=2,threads=1 -m 1G \
+  timeout 300 qemu-system-x86_64 -machine q35,kernel-irqchip=split -device intel-iommu,aw-bits=48,intremap=on -nic none -enable-kvm -cpu host -smp 2,cores=2,threads=1 -m 1G \
     -nographic -serial stdio -monitor none \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive if=pflash,format=raw,file="$RUN/$vars.fd" \
@@ -58,6 +58,12 @@ boot() { # n vars
 need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; exit 1; }; }
 
 boot 1 quota
+need 1 'VT-d unit 0 at 0xfed90000 translating'
+need 1 'VT-d unit at 0xfed90000 interrupt remapping on (256 IRTEs, all blocked; compat format blocked)'
+if grep -aq 'device interrupts NOT isolated' "$RUN/boot1.log"; then
+  echo 'peer pressure: interrupt isolation unavailable' >&2
+  exit 1
+fi
 need 1 'tenant memory quota: Firmware(16384)'; need 1 'memcg launch quota: 16384 frames'
 # Validate kernel samples, verified reap and ordered userspace readbacks together.
-python3 scripts/check-memcg-pressure.py --require-weights --require-post-reap "$RUN/boot1.log"
+python3 scripts/check-memcg-pressure.py --require-weights --require-post-reap --require-launch-domains "$RUN/boot1.log"

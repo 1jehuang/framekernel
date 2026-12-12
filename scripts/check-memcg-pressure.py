@@ -3,8 +3,8 @@
 import re
 import sys
 
-SAMPLE = re.compile(r'\[memcg-pressure\] request=(\d+) cpu=1 peer=(\d+) victim=(\d+) used=(\d+) end=(\d+) cycles=(\d+) bound=(\d+)', re.ASCII)
-PASS = re.compile(r'\[memcg-peer\] PASS victim_tenant=(\d+) domain=(\d+) peer_tenant=(\d+) domain=(\d+) held_frames=1 unchanged_peer_kills=0', re.ASCII)
+SAMPLE = re.compile(r'\[memcg-pressure\] request=([0-9]{1,20}) cpu=1 peer=([0-9]{1,20}) victim=([0-9]{1,20}) used=([0-9]{1,20}) end=([0-9]{1,20}) cycles=([0-9]{1,20}) bound=([0-9]{1,20})', re.ASCII)
+PASS = re.compile(r'\[memcg-peer\] PASS victim_tenant=([0-9]{1,20}) domain=([0-9]{1,20}) peer_tenant=([0-9]{1,20}) domain=([0-9]{1,20}) held_frames=1 unchanged_peer_kills=0', re.ASCII)
 
 
 WEIGHTS = ('[memcg-weight] peer retained 800 at all three pressure samples',
@@ -18,7 +18,7 @@ POST_REAP = ('MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact',
 PEER_CURRENT = re.compile(r'MEMCG-PEER-CURRENT before=([0-9]{1,19}) peak=([0-9]{1,19}) after=([0-9]{1,19})')
 
 
-def check(lines, require_weights=False, require_post_reap=False):
+def check(lines, require_weights=False, require_post_reap=False, require_launch_domains=False):
     receipts = 0
     measured = False
     step = last = phase = 0
@@ -56,6 +56,12 @@ def check(lines, require_weights=False, require_post_reap=False):
             if not match:
                 return False
             n, peer, victim, used, end, cycles, hz = map(int, match.groups())
+            if max(cycles, hz) >= 1 << 64 or not (0 < peer < 64 and 0 < victim < 64):
+                return False
+            # The archive predates tenant-ledger launch binding. Never count
+            # domain 1 (kernel self-tests) as a victim in a new fixture run.
+            if require_launch_domains and (peer, victim) != (2, 3):
+                return False
             if (phase or n != step + 1 or n > 3 or peer == victim or
                     used < n * 4096 or not last < used <= end <= 16384 or cycles >= hz or
                     (ids is not None and ids != (peer, victim, hz))):
@@ -87,6 +93,9 @@ def check(lines, require_weights=False, require_post_reap=False):
             if phase != 2 or not match or (require_post_reap and receipts != len(POST_REAP)):
                 return False
             vt, victim, pt, peer = map(int, match.groups())
+            # The core scheduler reserves 0 and boot tenant 1, with 48-bit IDs.
+            if require_launch_domains and not 1 < vt < pt < (1 << 48):
+                return False
             if vt == pt or (peer, victim) != ids[:2]:
                 return False
             phase = 3
@@ -100,6 +109,8 @@ if __name__ == '__main__':
     parser.add_argument('--require-weights', action='store_true')
     parser.add_argument('--require-post-reap', action='store_true',
                         help='require ordered parent reuse and peer readback receipts')
+    parser.add_argument('--require-launch-domains', action='store_true',
+                        help='require launch domain 3, peer 2 and fresh nonboot session IDs')
     args = parser.parse_args()
     with open(args.log, errors='replace') as src:
-        sys.exit(0 if check(src, args.require_weights, args.require_post_reap) else 'invalid peer pressure evidence')
+        sys.exit(0 if check(src, args.require_weights, args.require_post_reap, args.require_launch_domains) else 'invalid peer pressure evidence')
