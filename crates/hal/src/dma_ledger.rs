@@ -187,10 +187,13 @@ impl<const N: usize> DmaLedger<N> {
 
     /// Grant `pfn` to `did`. Idempotent for the same domain; fails if any
     /// other domain (including [`DID_IOMMU`]) owns it.
+    /// A same-domain retry succeeds without changing any slot, even at capacity.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(self).wf(),
         ensures
             final(self).wf(),
+            old(self).owns(pfn, did) ==> r == Ok::<(), DmaError>(())
+                && *final(self) == *old(self),
             r == Ok::<(), DmaError>(()) ==> final(self).owns(pfn, did)
                 && final(self).same_except(old(self), pfn),
             r == Ok::<(), DmaError>(()) ==> forall|d: u16| final(self).owns(pfn, d) ==> d == did,
