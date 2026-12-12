@@ -26,9 +26,9 @@
 //! word), so the emitted leaf must step 8 bytes per word (gap G10).
 //!
 //! The zero leaf (`rk_form_frame_zero`) has the same shape with `src`
-//! replaced by the constant 0. FormLang has no `frameZero` theorem yet
-//! (deliverable of G4); until it does, the spec here is checked only by the
-//! verified Rust loop and the differential test.
+//! replaced by the constant 0. FormLang's `frameZero_spec`/`frameZero8_spec`
+//! (`Sys/ByteMem.lean`) fix the length at 512 words, so only `n == FRAME_WORDS`
+//! goes to the leaf.
 //!
 //! Until the leaf is linked, both entry points run the verified Rust loops.
 
@@ -39,12 +39,38 @@ use vstd::prelude::*;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const FRAME_WORDS: usize = 512;
 
+// Emitted symbols and ABI (FormLang `x64obj`, `scripts/x64/harness*.c`):
+// FormLang memory is word addressed with base 0, so every pointer argument is
+// a *word index* `addr / 8` and the leaf stores to `8 * index`. The pointer
+// must be 8-aligned (all `u64` slices are). `form_frame_zero` takes no length:
+// it is `frameZero8 = lower (zeroWords 512)`, exactly one 4 KiB frame.
+// The objects are SysV; `extern "sysv64"` keeps that on x86_64-unknown-uefi,
+// whose `extern "C"` is the Microsoft x64 ABI.
 #[cfg(all(feature = "form-leaf", form_leaf_linked))]
-unsafe extern "C" {
-    /// FormLang `bulkCopy`: copy `n` u64 words from `src` to `dst`.
-    fn rk_form_bulk_copy(dst: *mut u64, src: *const u64, n: usize);
-    /// FormLang frame zero: store 0 to `n` u64 words at `dst`.
-    fn rk_form_frame_zero(dst: *mut u64, n: usize);
+unsafe extern "sysv64" {
+    /// FormLang `bulkCopy8`: copy `n` u64 words from word `src_w` to word `dst_w`.
+    fn form_bulk_copy(dst_w: u64, src_w: u64, n: u64);
+    /// FormLang `frameZero8`: store 0 to the 512 u64 words from word `dst_w`.
+    fn form_frame_zero(dst_w: u64);
+}
+
+/// Shim: pointer API to the word-index leaf.
+#[cfg(all(feature = "form-leaf", form_leaf_linked))]
+#[inline]
+unsafe fn rk_form_bulk_copy(dst: *mut u64, src: *const u64, n: usize) {
+    debug_assert!(dst.is_aligned() && src.is_aligned());
+    // SAFETY: forwarded from the caller; aligned pointers make `addr / 8`
+    // exact, so the leaf addresses exactly `[dst, dst + n)`, `[src, src + n)`.
+    unsafe { form_bulk_copy(dst as u64 / 8, src as u64 / 8, n as u64) }
+}
+
+/// Shim: pointer API to the word-index frame-zero leaf (`FRAME_WORDS` words).
+#[cfg(all(feature = "form-leaf", form_leaf_linked))]
+#[inline]
+unsafe fn rk_form_frame_zero(dst: *mut u64) {
+    debug_assert!(dst.is_aligned());
+    // SAFETY: forwarded from the caller (`FRAME_WORDS` writable words at `dst`).
+    unsafe { form_frame_zero(dst as u64 / 8) }
 }
 
 /// True when the FormLang leaves are linked into this build.
@@ -142,13 +168,15 @@ pub fn copy_words(dst: &mut [u64], src: &[u64], n: usize) {
 #[inline]
 pub fn zero_words(dst: &mut [u64], n: usize) {
     assert!(n <= dst.len());
+    // The emitted leaf is fixed at one frame (`frameZero` = `zeroWords 512`);
+    // other lengths use the verified Rust loop.
     #[cfg(all(feature = "form-leaf", form_leaf_linked))]
-    // SAFETY: `n` is within `dst` (checked above); the leaf stores only to
-    // `[dst, dst + n)` words and follows the SysV ABI.
-    unsafe {
-        rk_form_frame_zero(dst.as_mut_ptr(), n);
+    if n == FRAME_WORDS {
+        // SAFETY: `n == FRAME_WORDS <= dst.len()` (checked above); the leaf
+        // stores only to `[dst, dst + FRAME_WORDS)` words, SysV ABI.
+        unsafe { rk_form_frame_zero(dst.as_mut_ptr()) };
+        return;
     }
-    #[cfg(not(all(feature = "form-leaf", form_leaf_linked)))]
     zero_words_rust(dst, n);
 }
 
@@ -232,6 +260,17 @@ mod tests {
             zero_words_rust(&mut b, n);
             assert_eq!(a, b, "zero diverged: len={len} n={n} iter={iter}");
             assert!(copy_post(&old, &zeros, n, &a));
+
+            // Full frame: the only length the zero leaf takes; `len` may
+            // exceed it, so words past the frame must survive.
+            if len >= FRAME_WORDS {
+                let mut a = old.clone();
+                let mut b = old.clone();
+                zero_words(&mut a, FRAME_WORDS);
+                zero_words_rust(&mut b, FRAME_WORDS);
+                assert_eq!(a, b, "frame zero diverged: len={len} iter={iter}");
+                assert!(copy_post(&old, &zeros, FRAME_WORDS, &a));
+            }
         }
     }
 
