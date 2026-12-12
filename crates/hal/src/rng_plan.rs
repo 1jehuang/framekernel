@@ -89,6 +89,41 @@ pub(crate) trait EntropySource {
     fn rdrand(&mut self) -> (bool, u64);
 }
 
+/// Strict seed acquisition. No clock or synthetic fallback is permitted here.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    final(e).probes() == old(e).probes() + 1,
+    old(e).calls() <= final(e).calls() <= old(e).calls() + 8,
+    !old(e).supported() ==> final(e).calls() == old(e).calls(),
+    forall|i:int| old(e).calls() <= i < final(e).calls()-1 ==> !#[trigger] (old(e).stream())(i).0,
+    if final(e).calls() > old(e).calls() && (old(e).stream())(final(e).calls()-1).0 {
+        r == Some((old(e).stream())(final(e).calls()-1).1)
+    } else {
+        final(e).calls() == old(e).calls() + (if old(e).supported() { 8int } else { 0int })
+        && r.is_none()
+    },
+))]
+pub(crate) fn try_draw<E: EntropySource>(e: &mut E) -> Option<u64> {
+    let supported = e.has_rdrand();
+    let mut tries = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        tries <= 8, !supported ==> tries == 0,
+        supported == old(e).supported(), supported == e.supported(),
+        e.calls() == old(e).calls() + tries, e.probes() == old(e).probes()+1,
+        e.stream() == old(e).stream(),
+        forall|i:int| old(e).calls() <= i < e.calls() ==> !#[trigger] (old(e).stream())(i).0,
+        decreases 8 - tries,
+    ))]
+    while may_rdrand(supported, tries) {
+        tries += 1;
+        let (ok, val) = e.rdrand();
+        if ok {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Legacy non-strict consumers only.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
     final(e).probes() == old(e).probes() + 1,
     old(e).calls() <= final(e).calls() <= old(e).calls() + 8,
@@ -103,20 +138,8 @@ pub(crate) trait EntropySource {
     },
 ))]
 pub(crate) fn mix_entropy<E: EntropySource>(e: &mut E, tsc: u64) -> u64 {
-    let supported = e.has_rdrand();
-    let mut tries = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
-        tries <= 8, !supported ==> tries == 0,
-        supported == old(e).supported(), supported == e.supported(),
-        e.calls() == old(e).calls() + tries, e.probes() == old(e).probes()+1,
-        e.stream() == old(e).stream(),
-        forall|i:int| old(e).calls() <= i < e.calls() ==> !#[trigger] (old(e).stream())(i).0,
-        decreases 8 - tries,
-    ))]
-    while may_rdrand(supported, tries) {
-        tries += 1;
-        let (ok, val) = e.rdrand();
-        if let Some(seed) = accept(ok, val, tsc) {
+    if let Some(val) = try_draw(e) {
+        if let Some(seed) = accept(true, val, tsc) {
             return seed;
         }
     }

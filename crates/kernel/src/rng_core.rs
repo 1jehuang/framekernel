@@ -1,6 +1,6 @@
-//! Pure arithmetic of the per-sandbox CSPRNG (`rng::SandboxRng`): the
+//! Noncryptographic arithmetic of the legacy per-sandbox PRNG (`rng::SandboxRng`): the
 //! xoshiro256** state step and the fork/thaw reseed mix. `rng.rs` calls only
-//! these for every state change, so Verus (`crates/kernel/verus/rng_core.rs`)
+//! these for legacy state changes, not getrandom output, so Verus (`crates/kernel/verus/rng_core.rs`)
 //! checks the exact production code. Proved for all inputs:
 //! - `reseed_mix` is injective in the drawn entropy: two forks/thaws of the
 //!   same parent (same state, same epoch) that draw different hardware

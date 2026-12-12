@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|        if ok {|        if true {|strict entropy accepts invalid draw"
+  "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|return Some(val);|return Some(0);|strict entropy substitutes a constant"
   "crates/kernel/verus/rng_core.rs|crates/kernel/src/rng_core.rs|let result = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);|let result = s[1].wrapping_mul(5).rotate_left(8).wrapping_mul(9);|wrong sandbox output rotation"
   "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|None => Opened::Err(SealError::BadMac),|None => Opened::Err(SealError::WrongTenant),|malformed seal classified as a tenant mismatch"
   "crates/kernel/verus/image_parse.rs|crates/kernel/src/image_parse.rs|Some(b) => take_spec(b, ns.last()),|Some(b) => if b == ns.last() { None } else { take_spec(b, ns.last()) },|orphan sequence rejects exact fit"
@@ -225,7 +227,7 @@ MUTANTS=(
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|overflow \\|\\| matches!(observe|false \\|\\| matches!(observe|overflow CPU omitted from shootdown"
   "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|    fallback(tsc)|    fallback(0)|fallback ignores the observed timestamp"
   "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|let (ok, val) = e.rdrand();|let _ = e.rdrand(); let (ok, val) = e.rdrand();|unaccounted extra entropy draw"
-  "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|return seed;|if tries == 8 { return seed; }|first valid entropy sample ignored"
+  "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|return Some(val);|if tries == 8 { return Some(val); }|first valid entropy sample ignored"
   "crates/hal/verus/rng_plan.rs|crates/hal/src/rng_plan.rs|let supported = e.has_rdrand();|let _ = e.has_rdrand(); let supported = e.has_rdrand();|duplicate capability probe per entropy request"
   "crates/kernel/verus/shm_cover.rs|crates/kernel/src/shm_cover.rs|        if !skip {|        if !skip \&\& !busy {|shm sweep ignores later slots after contention"
   "crates/kernel/verus/shm_zap_plan.rs|crates/kernel/src/shm_zap_plan.rs|        (COMMIT, round)|        (COMMIT, 0)|shm commit forgets its retry count"

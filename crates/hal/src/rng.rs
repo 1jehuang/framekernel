@@ -152,18 +152,7 @@ fn cpu_rng() -> impl EntropySource {
 }
 
 #[cfg(any(test, kani, target_arch = "x86_64"))]
-fn try_draw(source: &mut impl EntropySource) -> Option<u64> {
-    let supported = source.has_rdrand();
-    let mut tries = 0;
-    while crate::rng_plan::may_rdrand(supported, tries) {
-        let (valid, value) = source.rdrand();
-        if valid {
-            return Some(value);
-        }
-        tries += 1;
-    }
-    None
-}
+use crate::rng_plan::try_draw;
 
 /// Return the first valid RDRAND word, or None if unsupported or all eight
 /// attempts fail. Never substitute a clock reading or synthetic host seed.

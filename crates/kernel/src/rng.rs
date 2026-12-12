@@ -57,7 +57,7 @@ impl SandboxRng {
         Some(())
     }
 
-    /// Create a freshly seeded CSPRNG from hardware entropy.
+    /// Attempt to seed the output generator. Failed seeding disables output.
     pub fn from_hardware() -> Self {
         let mut rng = Self {
             output: None,
