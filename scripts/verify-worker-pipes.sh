@@ -34,15 +34,33 @@ def eligible (floor i o : Nat) (same : Bool) : Prop :=
   same = false ∧ floor > 0 ∧ floor ≤ i ∧ floor ≤ o ∧ i < limit ∧ o < limit''') != 1:
     raise SystemExit('Review the worker pipe Verus/Lean contract translation')
 PY
+python3 scripts/verify-pipe-identity.py --selftest
+bash scripts/test-pipe-atomic.sh
 bash scripts/verify-verus.sh --roots crates/kernel/verus/pipe_generation.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
-lean -DwarningAsError=true RkProofs/WorkerPipes.lean
+# Never import stale oleans from an earlier candidate.
+tmp=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/pipe-cut.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir "$tmp/RkProofs"
+export LEAN_PATH="$tmp"
+for module in WorkerPipes PipeTransfer WorkerPipeCut; do
+  lean -DwarningAsError=true -o "$tmp/RkProofs/$module.olean" "RkProofs/$module.lean"
+done
 # Weakening either coherence bound by one should break the cut proof.
 python3 - <<'PY'
 from pathlib import Path
 import subprocess
 
+transfer = Path('RkProofs/PipeTransfer.lean').read_text()
+old = 'bind receiver dst (t src)'
+if transfer.count(old) != 1:
+    raise SystemExit('review SCM capture point')
+late = subprocess.run(['lean', '--stdin'], input=transfer.replace(old, 'bind receiver dst (receiver src)'),
+                      text=True, capture_output=True)
+if late.returncode != 1 or 'unsolved goals' not in late.stdout or 'cons.scm' not in late.stdout:
+    raise SystemExit('late SCM lookup did not fail the transfer proof: ' + late.stdout)
+print('Rejected SCM lookup after slot reuse')
 source = Path('RkProofs/WorkerPipes.lean').read_text()
 for old, new in [('x + 1 ≤ f', 'x ≤ f'), ('f < x + 1', 'f ≤ x + 1')]:
     if source.count(old) != 1:
