@@ -241,6 +241,8 @@ MUTANTS=(
   "crates/kernel/verus/tenant_roots.rs|crates/kernel/src/tenant_roots.rs|\|\| is_under_bytes(\&root, \&self.roots[i])|\|\| false|C2: a root nested under another tenant's root admitted"
   "crates/kernel/verus/tenant_roots.rs|crates/kernel/src/tenant_roots.rs|\|\| is_under_bytes(\&self.roots[i], \&root);|\|\| false;|C2: a root covering another tenant's root admitted"
   "crates/kernel/verus/tenant_roots.rs|crates/kernel/src/tenant_roots.rs|                self.roots.remove(i);|                self.roots.remove(0);|teardown unmounts another tenant's root (registry pairs desync)"
+  "crates/kernel/verus/pipe_generation.rs|crates/kernel/src/linux_abi/pipe_serial.rs|n.checked_add(1)|Some(n)|worker generation reissued"
+  "crates/kernel/verus/pipe_generation.rs|crates/kernel/src/linux_abi/pipe_serial.rs|n.checked_add(1)|None|worker generation exhausted prematurely"
   "crates/kernel/verus/pipe_generation.rs|crates/kernel/src/linux_abi/tasks/live_snapshot/pipe_generation.rs|    !same_pipe|    true|aliased worker pipes"
   "crates/kernel/verus/pipe_generation.rs|crates/kernel/src/linux_abi/tasks/live_snapshot/pipe_generation.rs|(floor..u64::MAX).contains(&input)|(0..u64::MAX).contains(&input)|stale worker input"
   "crates/kernel/verus/pipe_generation.rs|crates/kernel/src/linux_abi/tasks/live_snapshot/pipe_generation.rs|(floor..u64::MAX).contains(&output)|(0..u64::MAX).contains(&output)|stale worker output"

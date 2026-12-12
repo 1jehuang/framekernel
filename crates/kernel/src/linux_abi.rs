@@ -1769,7 +1769,7 @@ impl ProcessContext {
                 .fetch_update(
                     core::sync::atomic::Ordering::Relaxed,
                     core::sync::atomic::Ordering::Relaxed,
-                    |n| n.checked_add(1),
+                    pipe_serial::advance,
                 )
                 .unwrap_or(0),
             data: VecDeque::new(),
@@ -7333,6 +7333,7 @@ mod dock;
 mod futex_shared;
 mod inet_sys;
 mod mount_sys;
+mod pipe_serial;
 mod pipe_transfer;
 mod pipe_wake;
 pub(crate) mod prctl;
