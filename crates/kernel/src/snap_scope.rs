@@ -19,12 +19,16 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 verus! {
 
-/// Counter after `k` successful allocations from `start`.
+pub closed spec fn fresh(scope: SnapScope) -> bool {
+    scope.epoch == 0 && scope.next_id == 1
+}
+
 /// The resolution rule (`may_resolve`'s exact spec).
 pub open spec fn resolves(owner: i64, epoch: u64, caller: i64, cur: u64) -> bool {
     owner == caller && epoch == cur
 }
 
+/// Counter after `k` successful allocations from `start`.
 pub open spec fn after(start: int, k: nat) -> int
     decreases k,
 {
@@ -63,6 +67,10 @@ pub fn may_resolve(owner: i64, epoch: u64, caller: i64, cur_epoch: u64) -> bool 
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl SnapScope {
+    /// Fresh tables start at the first usable handle in epoch zero.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures fresh(r),
+    ))]
     pub const fn new() -> Self {
         SnapScope {
             epoch: 0,
