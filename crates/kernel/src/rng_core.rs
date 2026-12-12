@@ -5,6 +5,7 @@
 //! - `reseed_mix` is injective in the drawn entropy: two forks/thaws of the
 //!   same parent (same state, same epoch) that draw different hardware
 //!   entropy get different states;
+//! - `step` returns the exact xoshiro256** scramble of the old second word;
 //! - `step` is injective on the 256-bit state, so two
 //!   different states stay different after ANY number of outputs (unbounded,
 //!   by induction): forked children never converge onto one stream.
@@ -18,6 +19,14 @@ use vstd::prelude::*;
 verus! {
 
 pub type St = (u64, u64, u64, u64);
+
+/// Both products wrap modulo 2^64, with a seven-bit rotation between them.
+pub open spec fn output_spec(word: u64) -> u64 {
+    let modulus = 0x1_0000_0000_0000_0000int;
+    let product = ((word as int * 5) % modulus) as u64;
+    let rotated = (product << 7u64) | (product >> 57u64);
+    ((rotated as int * 9) % modulus) as u64
+}
 
 /// xoshiro256** state transition (output is a function of the old s1).
 pub open spec fn step_spec(s: St) -> St {
@@ -134,6 +143,7 @@ pub proof fn lemma_child_differs(s: St, e: St, epoch: u64, k: nat)
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
+        r == output_spec(old(s)[1]),
         (final(s)[0], final(s)[1], final(s)[2], final(s)[3]) == step_spec((old(s)[0], old(s)[1], old(s)[2], old(s)[3])),
 ))]
 pub fn step(s: &mut [u64; 4]) -> u64 {
