@@ -3,7 +3,8 @@
 //! other CPUs (`Sched::running_mm`), and the retry rule around it.
 //!
 //! Verus checks the production loop for any number of slots, including holes
-//! and duplicate roots. If no retry is requested, every nonzero root whose
+//! and duplicate roots. Even on retry, each unseen nonzero slot must allow
+//! Gone or Busy at that exact index. If no retry is requested, every nonzero root whose
 //! callback cannot report Gone is in `seen`. Existing entries are preserved;
 //! additions are distinct, come from the input and require a successful visit.
 //! This is coverage of a completed round, not eventual lock acquisition or
@@ -51,13 +52,15 @@ verus! {
     ensures
         old(seen)@.is_prefix_of(final(seen)@),
         old(seen)@.no_duplicates() ==> final(seen)@.no_duplicates(),
-        forall|i: int| 0 <= i < roots.len() && !retry ==>
+        forall|i: int| 0 <= i < roots.len() ==>
             root(#[trigger] roots@[i]) == 0 || final(seen)@.contains(root(roots@[i]))
-            || visit.ensures((i as usize, root(roots@[i])), Visit::Gone),
+            || visit.ensures((i as usize, root(roots@[i])), Visit::Gone)
+            || (retry && visit.ensures((i as usize, root(roots@[i])), Visit::Busy)),
         forall|r: u64| final(seen)@.contains(r) && !old(seen)@.contains(r) ==>
             r != 0 && exists|i: int| 0 <= i < roots.len() && root(#[trigger] roots@[i]) == r
                 && visit.ensures((i as usize,r), Visit::Done),
-        retry ==> exists|j: usize, r: u64| j < roots.len() && r != 0 && visit.ensures((j,r), Visit::Busy)
+        retry ==> exists|j: usize, r: u64| j < roots.len() && r != 0 && root(roots@[j as int]) == r
+            && visit.ensures((j,r), Visit::Busy)
             && !old(seen)@.contains(r),
 ))]
 pub fn sweep<T, F: Fn(usize, u64) -> Visit>(
@@ -73,13 +76,15 @@ pub fn sweep<T, F: Fn(usize, u64) -> Visit>(
             forall|j: usize, r: u64| j < roots.len() && r != 0 && root(roots@[j as int]) == r ==> visit.requires((j,r)),
             old(seen)@.is_prefix_of(seen@),
             old(seen)@.no_duplicates() ==> seen@.no_duplicates(),
-            forall|k: int| 0 <= k < i && !busy ==>
+            forall|k: int| 0 <= k < i ==>
                 root(#[trigger] roots@[k]) == 0 || seen@.contains(root(roots@[k]))
-                || visit.ensures((k as usize, root(roots@[k])), Visit::Gone),
+                || visit.ensures((k as usize, root(roots@[k])), Visit::Gone)
+                || (busy && visit.ensures((k as usize, root(roots@[k])), Visit::Busy)),
             forall|r: u64| seen@.contains(r) && !old(seen)@.contains(r) ==>
                 r != 0 && exists|k: int| 0 <= k < i && root(#[trigger] roots@[k]) == r
                     && visit.ensures((k as usize,r), Visit::Done),
-            busy ==> exists|j: usize, r: u64| j < roots.len() && r != 0 && visit.ensures((j,r), Visit::Busy)
+            busy ==> exists|j: usize, r: u64| j < i && r != 0 && root(roots@[j as int]) == r
+                && visit.ensures((j,r), Visit::Busy)
                 && !old(seen)@.contains(r),
         decreases roots.len() - i,
     ))]
@@ -125,15 +130,17 @@ pub fn sweep<T, F: Fn(usize, u64) -> Visit>(
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            assert forall|k:int| 0 <= k < i && !busy implies
-                root(#[trigger] roots@[k]) == 0 || seen@.contains(root(roots@[k])) || visit.ensures((k as usize, root(roots@[k])), Visit::Gone) by {
+            assert forall|k:int| 0 <= k < i implies
+                root(#[trigger] roots@[k]) == 0 || seen@.contains(root(roots@[k])) || visit.ensures((k as usize, root(roots@[k])), Visit::Gone)
+                || (busy && visit.ensures((k as usize, root(roots@[k])), Visit::Busy)) by {
                 let v = root(roots@[k]);
                 if before.contains(v) {
                     let j = choose|j:int| 0 <= j < before.len() && before[j] == v;
                     assert(seen@[j] == v);
                 }
             }
-            assert(!busy ==> r == 0 || seen@.contains(r) || visit.ensures((i,r), Visit::Gone));
+            assert(r == 0 || seen@.contains(r) || visit.ensures((i,r), Visit::Gone)
+                || (busy && visit.ensures((i,r), Visit::Busy)));
         }
         i += 1;
     }
