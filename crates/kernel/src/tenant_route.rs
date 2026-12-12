@@ -62,3 +62,24 @@ pub(crate) fn admit(route: Route, granted: bool) -> Result<bool, i64> {
         Route::Unreachable => Err(-101),
     }
 }
+
+// Compose both production decisions for arbitrary raw addresses. Compare the
+// two grant states: toggling permission must change exactly eligible unicast
+// destinations, and only from EACCES to NIC selection. This does not verify
+// the caller's address conversion or lookup of the grant itself.
+#[cfg(verus_keep_ghost)]
+verus! {
+fn check_grant_effect(dst: u32, host: Option<u32>, broadcast: Option<u32>) {
+    let route = classify(dst, host, broadcast);
+    let without = admit(route, false);
+    let with_grant = admit(route, true);
+    let eligible = host.is_some() && host != Some(dst) && broadcast != Some(dst)
+        && dst != 0 && dst != 0xa9fea9fe && dst != u32::MAX
+        && (dst < 0x7f000000 || dst >= 0x80000000)
+        && (dst < 0xe0000000 || dst >= 0xf0000000);
+    assert((without != with_grant) == eligible);
+    assert(eligible ==> without == Err::<bool, i64>(-13i64)
+        && with_grant == Ok::<bool, i64>(true));
+    assert(!eligible ==> with_grant != Ok::<bool, i64>(true));
+}
+}
