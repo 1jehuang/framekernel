@@ -42,6 +42,14 @@ pub(crate) fn take_drained_probe<T>(
     }
 }
 
+/// Applies after reset acknowledgement or before descriptor publication.
+/// A pinned page needs positive revocation evidence even after reset.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (!pinned || revoked)))]
+pub(crate) fn frame_reusable(pinned: bool, revoked: bool) -> bool {
+    !pinned || revoked
+}
+
 /// Retirement gate for `Ena::drop`: the driver closes submission (`&mut self`)
 /// and DMA frames may be revoked and returned only if the device acknowledged
 /// reset (H1, `dev_retire`). Otherwise every frame and pin is retained.

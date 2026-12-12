@@ -894,6 +894,30 @@ impl<T> AuxPages<T> {
     }
 }
 
+// Reset covers posted RX, outstanding TX and admin commands together.
+// Never move even one queue page before the acknowledgement gate.
+fn retire_queues<T, const N: usize>(
+    acked: bool,
+    aux: &mut AuxPages<T>,
+    rings: [&mut T; 8],
+    tx: &mut [T; N],
+    rx: &mut [T; N],
+    empty: impl Fn() -> T,
+    mut revoke: impl FnMut(T),
+) -> bool {
+    if !aux.retire(acked, &mut revoke) {
+        return false;
+    }
+    for slot in rings {
+        revoke(core::mem::replace(slot, empty()));
+    }
+    for (out, input) in tx.iter_mut().zip(rx) {
+        revoke(core::mem::replace(out, empty()));
+        revoke(core::mem::replace(input, empty()));
+    }
+    true
+}
+
 /// Live polled ENA NIC with one TX and one RX host-placement queue.
 ///
 /// DMA frames return to the allocator only through `Drop`, after the device
@@ -951,7 +975,9 @@ impl Ena {
     /// freed only after its IOMMU revocation completed; otherwise it stays
     /// pinned forever rather than become reusable.
     fn release_frame(dev: &PciDevice, f: PhysFrame) {
-        if !crate::mm::is_dma_pinned(f.addr()) || crate::iommu::unmap_dma(dev, &f) {
+        let pinned = crate::mm::is_dma_pinned(f.addr());
+        let revoked = pinned && crate::iommu::unmap_dma(dev, &f);
+        if slots::frame_reusable(pinned, revoked) {
             crate::mm::dealloc_frame(f);
         }
     }
@@ -974,29 +1000,25 @@ impl Drop for Ena {
     fn drop(&mut self) {
         let acked = self.reset_device();
         let dev = self.dev;
-        if !self
-            .aux_pages
-            .retire(acked, |f| Self::release_frame(&dev, f))
-        {
+        if !retire_queues(
+            acked,
+            &mut self.aux_pages,
+            [
+                &mut self.aq,
+                &mut self.acq,
+                &mut self.aenq,
+                &mut self.tx_sq,
+                &mut self.tx_cq,
+                &mut self.rx_sq,
+                &mut self.rx_cq,
+                &mut self.mmio_resp,
+            ],
+            &mut self.tx_bufs,
+            &mut self.rx_bufs,
+            PhysFrame::placeholder,
+            |f| Self::release_frame(&dev, f),
+        ) {
             crate::kprintln!("ENA reset timeout: retaining NIC DMA frames");
-            return;
-        }
-        let z = PhysFrame::placeholder;
-        for f in [
-            core::mem::replace(&mut self.aq, z()),
-            core::mem::replace(&mut self.acq, z()),
-            core::mem::replace(&mut self.aenq, z()),
-            core::mem::replace(&mut self.tx_sq, z()),
-            core::mem::replace(&mut self.tx_cq, z()),
-            core::mem::replace(&mut self.rx_sq, z()),
-            core::mem::replace(&mut self.rx_cq, z()),
-            core::mem::replace(&mut self.mmio_resp, z()),
-        ] {
-            Self::release_frame(&dev, f);
-        }
-        for i in 0..BUF_FRAMES {
-            Self::release_frame(&dev, core::mem::replace(&mut self.tx_bufs[i], z()));
-            Self::release_frame(&dev, core::mem::replace(&mut self.rx_bufs[i], z()));
         }
     }
 }
@@ -1843,6 +1865,53 @@ mod tests {
             Some(42)
         );
         assert!(pages.retire(true, |_| panic!("double release")));
+    }
+
+    #[test]
+    fn reset_loss_preserves_every_slot_and_failed_revoke_is_local() {
+        const END: usize = 12 + 2 * BUF_FRAMES;
+        for failed in 0..=END {
+            let mut aux = AuxPages {
+                host: Some(0),
+                rss_get: Some(1),
+                rss_set: Some(2),
+                probe: Some(3),
+            };
+            let mut rings: [usize; 8] = core::array::from_fn(|i| 4 + i);
+            let mut tx: [usize; BUF_FRAMES] = core::array::from_fn(|i| 12 + i);
+            let mut rx: [usize; BUF_FRAMES] = core::array::from_fn(|i| 12 + BUF_FRAMES + i);
+            let mut seen = [false; END];
+            for acked in [false, true] {
+                assert_eq!(
+                    retire_queues(
+                        acked,
+                        &mut aux,
+                        rings.each_mut(),
+                        &mut tx,
+                        &mut rx,
+                        || {
+                            assert!(acked);
+                            usize::MAX
+                        },
+                        |id| {
+                            assert!(acked && !seen[id]);
+                            seen[id] = true;
+                            assert_eq!(slots::frame_reusable(true, id != failed), id != failed);
+                            assert!(slots::frame_reusable(false, false));
+                        }
+                    ),
+                    acked
+                );
+            }
+            assert!(seen.into_iter().all(|v| v));
+            assert!(
+                rings
+                    .iter()
+                    .chain(&tx)
+                    .chain(&rx)
+                    .all(|&id| id == usize::MAX)
+            );
+        }
     }
 
     #[test]
