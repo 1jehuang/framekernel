@@ -174,6 +174,51 @@ pub open spec fn wake_from(
     }
 }
 
+/// Count deliverable wakes in the original suffix, independent of the
+/// scan budget and queue edits. A stale parked waiter contributes nothing.
+pub open spec fn deliverable(q: Seq<Entry>, key: int, waker: int, up: spec_fn(Entry) -> bool) -> nat
+    decreases q.len(),
+{
+    if q.len() == 0 {
+        0
+    } else {
+        let e = q[0];
+        let hit = e.key == key && e.pid != waker && !e.woken && (!e.parked || up(e));
+        deliverable(q.drop_first(), key, waker, up) + if hit { 1nat } else { 0nat }
+    }
+}
+
+/// The wake count exhausts either the budget or all deliverable waiters.
+/// Conservation alone would allow counting a failed unpark as delivered.
+pub proof fn lemma_wake_count(
+    q: Seq<Entry>, i: int, n: nat, key: int, max: nat, waker: int, up: spec_fn(Entry) -> bool,
+)
+    requires 0 <= i <= q.len(), n <= max,
+    ensures ({
+        let r = wake_from(q, i, n, key, max, waker, up);
+        let total = n + deliverable(q.subrange(i, q.len() as int), key, waker, up);
+        n + r.1 + r.2 == if total < max { total } else { max }
+    }),
+    decreases q.len() - i,
+{
+    let suffix = q.subrange(i, q.len() as int);
+    if i == q.len() || n == max { return; }
+    assert(suffix[0] == q[i]);
+    if !elig(q[i], key, waker) {
+        assert(suffix.drop_first() =~= q.subrange(i + 1, q.len() as int));
+        lemma_wake_count(q, i + 1, n, key, max, waker, up);
+    } else if !q[i].parked {
+        let next = q.update(i, Entry { woken: true, ..q[i] });
+        assert(suffix.drop_first() =~= next.subrange(i + 1, next.len() as int));
+        lemma_wake_count(next, i + 1, n + 1, key, max, waker, up);
+    } else {
+        let next = q.remove(i);
+        let credit: nat = if up(q[i]) { 1 } else { 0 };
+        assert(suffix.drop_first() =~= next.subrange(i, next.len() as int));
+        lemma_wake_count(next, i, n + credit, key, max, waker, up);
+    }
+}
+
 /// Counting, uniqueness, and FIFO of [`wake_from`]: entries before the
 /// stop index are not eligible, the rest of the queue is untouched, and it
 /// stops early only at `max`.
@@ -314,9 +359,12 @@ pub proof fn lemma_wake_inductive(s: State, key: int, max: nat, waker: int, up: 
         let (s2, n) = step_wake(s, key, max, waker, up);
         &&& inv(s2)
         &&& n <= max
+        &&& n == if deliverable(s.q, key, waker, up) < max { deliverable(s.q, key, waker, up) } else { max }
         &&& s2.counted == s.counted + n
     }),
 {
+    assert(s.q.subrange(0, s.q.len() as int) =~= s.q);
+    lemma_wake_count(s.q, 0, 0, key, max, waker, up);
     lemma_wake_from(s.q, 0, 0, key, max, waker, up);
 }
 
