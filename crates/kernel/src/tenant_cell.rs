@@ -195,6 +195,21 @@ pub proof fn lemma_cell_within(w: u64, op: CellOp)
     }
 }
 
+/// Only explicit limit changes have authority over the quota, even across
+/// forced adoption, destruction, and usage above a lowered limit.
+pub open spec fn configured_max(initial: u32, log: Seq<CellOp>) -> u32
+    decreases log.len(),
+{
+    if log.len() == 0 {
+        initial
+    } else {
+        match log.last() {
+            CellOp::SetMax(x) => x,
+            _ => configured_max(initial, log.drop_last()),
+        }
+    }
+}
+
 tokenized_state_machine!{ tcell_sm {
     fields {
         /// Initial word.
@@ -214,6 +229,11 @@ tokenized_state_machine!{ tcell_sm {
     pub fn inv_bound(&self) -> bool {
         &&& uw(self.word) as nat <= cap_cell(self.init, self.log)
         &&& mw(self.word) as nat <= cap_cell(self.init, self.log)
+    }
+
+    #[invariant]
+    pub fn inv_configured_max(&self) -> bool {
+        mw(self.word) == configured_max(mw(self.init), self.log)
     }
 
     init!{
@@ -242,6 +262,18 @@ tokenized_state_machine!{ tcell_sm {
     fn commit_inductive(pre: Self, post: Self, op: CellOp) {
         assert(post.log.drop_last() =~= pre.log);
         lemma_cell_bound(post.init, post.log);
+        assert(post.log.last() == op);
+        let u = uw(pre.word);
+        let m = mw(pre.word);
+        match op {
+            CellOp::Charge(n) => lemma_pack((u + n) as u32, m),
+            CellOp::Release(n) => lemma_pack((u - n) as u32, m),
+            CellOp::SetMax(x) => lemma_pack(u, x),
+            CellOp::Destroy => lemma_pack(0, m),
+            CellOp::Forced(n) => lemma_pack(
+                if u as int + n as int <= u32::MAX as int { (u + n) as u32 } else { u32::MAX }, m,
+            ),
+        }
     }
 }}
 
