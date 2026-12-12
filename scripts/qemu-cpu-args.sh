@@ -16,6 +16,7 @@ select_qemu_cpu_args() {
   fi
   if [[ $explicit_cpu == 0 ]]; then
     if [[ -n ${QEMU_CPU:-} ]]; then CPU_ARGS+=(-cpu "$QEMU_CPU")
-    elif [[ $effective_accel == kvm ]]; then CPU_ARGS+=(-cpu host); fi
+    elif [[ $effective_accel == kvm ]]; then CPU_ARGS+=(-cpu host)
+    else CPU_ARGS+=(-cpu qemu64,+rdrand); fi
   fi
 }

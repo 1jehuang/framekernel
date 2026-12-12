@@ -15,7 +15,7 @@ MUTANTS=(
   'H2|crates/kernel/src/linux_abi/tasks.rs|    SCHED.lock().pids.set_max(max);|    let _ = max;|lowering pids.max is ignored (charges keep succeeding past it)'
   'H3|crates/kernel/src/tenant_route.rs|        Route::Denied => Err(-13),|        Route::Denied => Ok(false),|denied destinations (IMDS, host address) rewritten instead of refused'
   'H4|crates/kernel/src/linux_abi.rs|        uaccess::copy_to_user(user_ptr, src).or_else(\|_\| {\n            if self.fault_in_range_rw(user_ptr, src.len(), true) {|        uaccess::copy_to_user(user_ptr, src).or_else(\|_\| {\n            if user_ptr >= 0xffff_8000_0000_0000 {\n                return Ok(());\n            }\n            if self.fault_in_range_rw(user_ptr, src.len(), true) {|syscall copy-out treats a faulting kernel-half pointer as success (no EFAULT)'
-  'H5|crates/kernel/src/elf.rs|    let rand_bytes = at_random_bytes(hal::rng::hardware_entropy_u64);|    let rand_bytes = at_random_bytes(\|\| 0x5eed);|exec AT_RANDOM is a constant, not fresh entropy'
+  'H5|crates/kernel/src/elf.rs|    let rand_bytes = at_random_bytes(hal::rng::try_hardware_entropy_u64)|    let rand_bytes = at_random_bytes(\|\| Some(0x5eed))|exec AT_RANDOM is a constant, not fresh entropy'
   'H6|crates/kernel/src/linux_abi/tasks/live_snapshot.rs|            let vfs = cur.vfs.fork_from(&snap.vfs);|            let vfs = cur.vfs.share();|thawed tenant shares the freezer live VFS (root not its own)'
 )
 want=("$@")

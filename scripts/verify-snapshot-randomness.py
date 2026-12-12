@@ -22,7 +22,7 @@ call-site gaps:
    AT_RANDOM (elf.rs, per exec), the image seal key (kernel-only secret) and
    the snapshot principal (lib.rs). Anything new must be reviewed here.
 4. AT_RANDOM (libc stack canary + pointer guard) is written exactly once,
-   from `at_random_bytes(hal::rng::hardware_entropy_u64)` in the ELF loader,
+   from `at_random_bytes(hal::rng::try_hardware_entropy_u64)` in the ELF loader,
    so every execve gets fresh canaries. fork/thaw clones inherit the user
    stack bytes exactly like Linux fork (changing a live canary would crash
    the process); they diverge on the next execve and every getrandom.
@@ -42,11 +42,12 @@ SRC = ROOT / "crates/kernel/src"
 VDSO = ROOT / "crates/kernel/vdso"
 
 ENTROPY_SITES = {
-    "elf.rs": ["let rand_bytes = at_random_bytes(hal::rng::hardware_entropy_u64);"],
+    "elf.rs": ["let rand_bytes = at_random_bytes(hal::rng::try_hardware_entropy_u64)"],
     "linux_abi/tasks/live_snapshot/image_io.rs": [
-        "None => SealKey::from_entropy(hal::rng::hardware_entropy_u64),"
+        "None => SealKey::try_from_entropy(hal::rng::try_hardware_entropy_u64).ok_or(-EAGAIN)?,"
     ],
-    "lib.rs": ["let principal = hal::rng::hardware_entropy_u64() | (1 << 63);"],
+    "lib.rs": ["if hal::rng::try_hardware_entropy_u64().is_none() {",
+               "let Some(word) = hal::rng::try_hardware_entropy_u64() else {"],
 }
 RNG_FILES = {"rng.rs", "rng_core.rs", "fuzz_tests.rs"}
 
@@ -162,6 +163,8 @@ def load():
 
 
 MUTANTS = [
+    ('linux_abi/tasks/live_snapshot/image_io.rs', 'hal::rng::try_hardware_entropy_u64', '|| Some(0)'),
+    ('lib.rs', 'let Some(word) = hal::rng::try_hardware_entropy_u64()', 'let Some(word) = Some(hal::rng::hardware_entropy_u64())'),
     ("linux_abi.rs", "rng: SandboxRng::from_hardware(),", "rng: crate::rng::FrozenRng::zero().thaw(),"),
     ('linux_abi.rs', 'if self.rng.fill_bytes(kbuf).is_none()', 'if false'),
     ('rng.rs', 'self.output = None;', ''),
@@ -170,16 +173,16 @@ MUTANTS = [
     ('rng.rs', 'self.output.as_mut()?.generate(buf);', 'buf.fill(0);'),
     ('rng.rs', 'self.remaining -= 1;', ''),
     ("linux_abi.rs", "Ok(()) => self.sys_getrandom(args.a1, args.a2),", "Ok(()) => 0,"),
-    ("elf.rs", "let rand_bytes = at_random_bytes(hal::rng::hardware_entropy_u64);",
-     "let rand_bytes = at_random_bytes(|| 0x1234);"),
+    ("elf.rs", "let rand_bytes = at_random_bytes(hal::rng::try_hardware_entropy_u64)",
+     "let rand_bytes = at_random_bytes(|| Some(0x1234))"),
     ("elf.rs", "    hal::uaccess::copy_to_user(rand_addr, &rand_bytes)",
      "    hal::uaccess::copy_to_user(rand_addr, &[0u8; 16])"),
     ("linux_abi/tasks.rs", "    child.rng.reseed_on_fork();\n",
      "    child.rng = parent.rng.fork();\n"),
     ("linux_abi/tasks.rs", "    child.rng.reseed_on_fork();\n",
      "    core::mem::swap(&mut child.rng, &mut SandboxRng::from_hardware());\n"),
-    ("lib.rs", "let principal = hal::rng::hardware_entropy_u64() | (1 << 63);",
-     "let principal = hal::rng::hardware_entropy_u64() | (1 << 63); let x = hal::rng::hardware_entropy_u64();"),
+    ("lib.rs", "let Some(word) = hal::rng::try_hardware_entropy_u64() else {",
+     "let Some(word) = hal::rng::try_hardware_entropy_u64() else { let x = hal::rng::hardware_entropy_u64();"),
     ("linux_abi/tasks/live_snapshot/image_io.rs", "fn in_vdso(", "fn in_vdso_unused("),
     ("@vdso.S", ".globl\t__vdso_time", ".globl\t__vdso_getrandom\n\t.globl\t__vdso_time"),
 ]

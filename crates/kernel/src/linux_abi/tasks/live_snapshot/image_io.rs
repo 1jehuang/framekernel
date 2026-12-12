@@ -28,13 +28,16 @@ use hal::syscall::FxState;
 /// provisioned host key, portable images verify only within this boot.
 static SEAL: SpinLock<Option<SealKey>> = SpinLock::new(None);
 
-fn seal_key(principal: core::num::NonZeroU64) -> (SealKey, u64) {
+fn seal_key(principal: core::num::NonZeroU64) -> Result<(SealKey, u64), i64> {
     let mut g = SEAL.lock();
-    let root = g.get_or_insert_with(|| match hal::boot::host_key::take() {
-        Some(mut host) => SealKey::from_host(&mut host),
-        None => SealKey::from_entropy(hal::rng::hardware_entropy_u64),
-    });
-    (root.tenant(principal.get()), principal.get())
+    if g.is_none() {
+        *g = Some(match hal::boot::host_key::take() {
+            Some(mut host) => SealKey::from_host(&mut host),
+            None => SealKey::try_from_entropy(hal::rng::try_hardware_entropy_u64).ok_or(-EAGAIN)?,
+        });
+    }
+    let root = g.as_ref().ok_or(-EAGAIN)?;
+    Ok((root.tenant(principal.get()), principal.get()))
 }
 
 fn current_principal() -> Result<core::num::NonZeroU64, i64> {
@@ -1778,7 +1781,7 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     let body = img
         .encode_bounded(MAX_IMAGE, 8 + snapshot_seal::TAG)
         .ok_or(-ENOMEM)?;
-    let (seal_k, tenant) = seal_key(principal);
+    let (seal_k, tenant) = seal_key(principal)?;
     let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);
     // `SealKey::drop` wipes the derived key.
     drop(seal_k);
@@ -1936,7 +1939,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     if sealed.len() > MAX_IMAGE {
         return Err(-EINVAL);
     }
-    let (seal_k, tenant) = seal_key(principal);
+    let (seal_k, tenant) = seal_key(principal)?;
     let opened = snapshot_seal::open(&seal_k, tenant, sealed);
     // `SealKey::drop` wipes the derived key.
     drop(seal_k);

@@ -89,7 +89,7 @@ def check(files):
             errs.append(f"{rel}: host_key::set outside the loader")
         if "host_key::take(" in s and rel != IMAGE_IO:
             errs.append(f"{rel}: host_key::take outside image_io::seal_key")
-        if re.search(r"SealKey::from_(host|entropy)\(|\.tenant\(principal", s) and rel not in (IMAGE_IO, SEAL_RS):
+        if re.search(r"SealKey::(?:try_)?from_(host|entropy)\(|\.tenant\(principal", s) and rel not in (IMAGE_IO, SEAL_RS):
             errs.append(f"{rel}: SealKey minted outside seal_key")
         if rel != IMAGE_IO and re.search(r"\bseal_key\b", s):
             errs.append(f"{rel}: seal_key referenced outside image_io")
@@ -102,7 +102,7 @@ def check(files):
     rest = io.replace(body, "")
     if io.count("host_key::take(") != body.count("host_key::take("):
         errs.append("image_io: host_key::take outside seal_key")
-    for mint in ("SealKey::from_host(", "SealKey::from_entropy(", ".tenant("):
+    for mint in ("SealKey::from_host(", "SealKey::from_entropy(", "SealKey::try_from_entropy(", ".tenant("):
         if io.count(mint) != body.count(mint):
             errs.append(f"image_io: {mint} outside seal_key")
     seal_uses = [m.start() for m in re.finditer(r"\bSEAL\b", rest)]
@@ -123,10 +123,12 @@ def check(files):
     # The cached derivation root must never leave seal_key. In particular,
     # the result and the authenticated trailer must use the caller's ID.
     compact = re.sub(r"\s+", "", body)
-    if (compact.count("root") != 2 or compact.count("g.") != 1 or
-            "letroot=g.get_or_insert_with(||matchhal::boot::host_key::take(){" not in compact or
-            not compact.endswith("(root.tenant(principal.get()),principal.get())}") or
-            not re.match(r"\s*fn seal_key\(principal: core::num::NonZeroU64\) -> \(SealKey, u64\)", sig)):
+    expected = ("{letmutg=SEAL.lock();ifg.is_none(){*g=Some(matchhal::boot::host_key::take(){"
+                "Some(muthost)=>SealKey::from_host(&muthost),"
+                "None=>SealKey::try_from_entropy(hal::rng::try_hardware_entropy_u64).ok_or(-EAGAIN)?,"
+                "});}letroot=g.as_ref().ok_or(-EAGAIN)?;Ok((root.tenant(principal.get()),principal.get()))}")
+    if (compact != expected or
+            not re.match(r"\s*fn seal_key\(principal: core::num::NonZeroU64\) -> Result<\(SealKey, u64\), i64>", sig)):
         errs.append("image_io: unexpected root use or tenant key derivation")
     # SealKey: the type-level no-export marker must stay opaque.
     ss0 = src[SEAL_RS]
@@ -148,13 +150,13 @@ def check(files):
         errs.append("image_io: unexpected number of key derivation sites")
     for name in ("export", "import_inner"):
         _, b = fn_body(rest, name)
-        if not b or b.count("let principal = current_principal()?;") != 1 or b.count("principal =") != 1 or b.count("let (seal_k, tenant) = seal_key(principal);") != 1:
+        if not b or b.count("let principal = current_principal()?;") != 1 or b.count("principal =") != 1 or b.count("let (seal_k, tenant) = seal_key(principal)?;") != 1:
             errs.append(f"image_io::{name}: expected key derivation from caller principal")
             continue
         for m in re.finditer(r"\bseal_k\b", b):
             left, right = b[:m.start()], b[m.end():]
             ok = (
-                (left.endswith('let (') and right.startswith(', tenant) = seal_key(principal);'))
+                (left.endswith('let (') and right.startswith(', tenant) = seal_key(principal)?;'))
                 or (left.endswith(('snapshot_seal::seal_owned(&', 'snapshot_seal::open(&')) and right.startswith(', '))
                 or (left.endswith('drop(') and right.startswith(');'))
             )
@@ -162,7 +164,7 @@ def check(files):
                 errs.append(f"image_io::{name}: unrecognized sealing key use")
         operation = ("let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);"
                      if name == "export" else "let opened = snapshot_seal::open(&seal_k, tenant, sealed);")
-        sequence = ("let (seal_k, tenant) = seal_key(principal);", operation, "drop(seal_k);")
+        sequence = ("let (seal_k, tenant) = seal_key(principal)?;", operation, "drop(seal_k);")
         if not re.search(r"\s*".join(map(re.escape, sequence)), b):
             errs.append(f"image_io::{name}: expected uninterrupted derivation, use and observed wipe")
     # snapshot_seal: key reaches only the HMAC constructor.
@@ -197,6 +199,7 @@ def check(files):
 
 
 MUTANTS = [
+    (IMAGE_IO, "hal::rng::try_hardware_entropy_u64", "|| Some(0)", "ephemeral root seeded with constants"),
     (IMAGE_IO, "let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);",
      "let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE); if sealed.is_none() { return Err(-ENOMEM); }",
      "export error returns before drop"),

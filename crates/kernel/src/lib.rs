@@ -234,7 +234,11 @@ fn run_fixture_with_egress(
 ) -> (linux_abi::ProcessContext, i32) {
     // Each ordinary acceptance launch gets an ephemeral principal. The low
     // half of the ID space is reserved for explicit operator assignments.
-    let principal = hal::rng::hardware_entropy_u64() | (1 << 63);
+    let Some(word) = hal::rng::try_hardware_entropy_u64() else {
+        kprintln!("[rust-kernel] fixture launch refused: no principal entropy");
+        hal::exit_qemu(0x11);
+    };
+    let principal = word | (1 << 63);
     run_fixture_as(vfs, pid, path, argv, cwd, egress, principal)
 }
 
@@ -872,6 +876,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         boot_info.usable_region_count,
         boot_info.total_usable_bytes / (1024 * 1024),
     );
+    // Check before mandatory boot fixtures. Each secret still requires its
+    // own successful draws: a successful probe is not an entropy reserve.
+    if hal::rng::try_hardware_entropy_u64().is_none() {
+        kprintln!("[rust-kernel] launch refused: hardware entropy unavailable");
+        hal::exit_qemu(0x11);
+    }
     match boot_info.rsdp_addr {
         Some(addr) => kprintln!("[rust-kernel] ACPI RSDP @ {addr:#x}"),
         None => kprintln!("[rust-kernel] ACPI RSDP: not found"),

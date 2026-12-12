@@ -74,6 +74,7 @@ GATES=(
   "kani-tenant-reach-mutants|local|scripts/kani-tenant-reach-mutants.sh|tenancy (justrust hosted Kani)"
   "verify-miri|mem64|scripts/verify-miri.sh|ub (C8 OPEN: discovery)"
   "run-qemu|std|scripts/run-qemu.sh|all (also runs check-kernel-softfloat)"
+  "entropy-refusal|std|scripts/test-entropy-boot.sh|boot isolation"
   "hostile-mutants|std|scripts/hostile-mutants.sh|tenancy (tenant_hostile H1-H6 mutants)"
   "run-qemu-smt-coresched|std|scripts/run-qemu-smt-coresched.sh|coresched"
   "run-qemu-worker-lifecycle|std|scripts/run-qemu-worker-lifecycle.sh|acceptance-worker"
