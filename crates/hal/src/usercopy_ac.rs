@@ -11,7 +11,7 @@
 //! interpreter of [`WRAPPER`] with the trap semantics, for every SMAP mode,
 //! completion or #PF at the copy instruction, and any number of interrupts
 //! before, during and after the copy:
-//! - AC is clear at exit (SMAP re-armed) whenever it was clear at entry;
+//! - SMAP forces AC clear at exit even on set entry, otherwise AC is preserved;
 //! - every interrupt or fault handler runs with AC clear when SMAP is on, so
 //!   handler code cannot touch user memory;
 //! - the result is exactly 0 on completion and exactly `-EFAULT` on a
@@ -106,7 +106,7 @@ fn irqs(smap: bool, ac: bool, n: u32) -> (bool, bool) {
 /// Returns (AC at exit, RAX, every handler ran with AC clear or no user window was open).
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
-        !ac0 ==> !r.0,
+        r.0 == (ac0 && !smap),
         r.1 == if fault { -EFAULT } else { 0 },
         smap ==> r.2,
 ))]
@@ -128,7 +128,7 @@ pub fn run_copy(
             smap ==> ok,
             pc == 0 ==> ac == ac0,
             1 <= pc <= 2 ==> ac == (ac0 || smap),
-            pc == 3 ==> (!ac0 ==> !ac),
+            pc == 3 ==> ac == (ac0 && !smap),
             pc >= 2 ==> rax == if fault { -EFAULT } else { 0 },
         decreases 3 - pc,
     ))]
@@ -256,10 +256,12 @@ mod tests {
         for smap in [false, true] {
             for fault in [false, true] {
                 for n in 0..3 {
-                    let (ac, rax, ok) = run_copy(smap, false, fault, n, n, n);
-                    assert!(!ac);
-                    assert_eq!(rax, if fault { -EFAULT } else { 0 });
-                    assert!(ok);
+                    for ac0 in [false, true] {
+                        let (ac, rax, ok) = run_copy(smap, ac0, fault, n, n, n);
+                        assert_eq!(ac, ac0 && !smap);
+                        assert_eq!(rax, if fault { -EFAULT } else { 0 });
+                        assert_eq!(ok, smap || !ac0 || (n == 0 && !fault));
+                    }
                 }
             }
         }
