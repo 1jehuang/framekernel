@@ -167,3 +167,19 @@ d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
 ea50321e42af126930103b918336968bd1b2a4608c1431511a8c3f4a0405f8e7  host.log
 e77cd4e2f38adca528438cd75b9f7569d891d1abee5c7981e184894017585593  serial.log
 ```
+
+## Transferred endpoints after sender exit
+
+Clean revision `e2ea99beae69fac380e0afe32d55bb3a8c3babd7` passed the two-vCPU protected host run. A separate task created two post-cut pipes and sent all four ends plus an inherited pre-cut writer over AF_UNIX in one SCM_RIGHTS message. The owner waited for sender exit before receiving. It rejected the stale alias with EINVAL, verified both new pipes remained usable, rebound the fresh pair, and completed the tools, peer cancellation and pressure checks. Two vCPUs do not guarantee that the guest scheduled the tasks on distinct CPUs.
+
+```text
+REBIND-REAP
+REBIND-SCM-STALE-REFUSED
+REBIND-REFUSED-PIPES-INTACT
+REBIND-PASS
+e91a957e10f447c177e6fbd0fa45de05f43d8d30b78d5a419b3f8752f1865453  esp/EFI/BOOT/BOOTX64.EFI
+d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
+b954bad66b5effd09dae9be4d8af5d61980afaf480a1e817ba9c43d1efd0f19b  root.tar
+47ba6ea01069e90e44276600213b3d424de2b369cb1540ea2e23238143703412  host.log
+95217ed3fe9a48d339e96ce30cf19c82e7be6150eb643a98d52417c672b33abc  serial.log
+```
