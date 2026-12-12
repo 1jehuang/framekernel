@@ -648,6 +648,34 @@ pub open spec fn sys_step(s: Sys, act: Act, caps: crate::tlb_plan::FlushCaps) ->
     }
 }
 
+/// Exact reuse bookkeeping, even for dormant tags with no cached entries.
+/// `sinv` alone permits spurious pending bits or a flush that never retires
+/// its bit. Only release changes ownership, and only a matching tagged load
+/// on this CPU consumes the obligation (not a flip or nested restore).
+pub proof fn lemma_reuse_transition(s: Sys, act: Act, caps: crate::tlb_plan::FlushCaps,
+    cpu: int, k: int)
+    requires 1 <= k <= MAX_KPCID,
+    ensures
+        (sys_step(s, act, caps).owner)(k) == match act {
+            Act::Release(q, a) if q == k => a,
+            _ => (s.owner)(k),
+        },
+        (sys_step(s, act, caps).pending)(cpu, k) == match act {
+            Act::Release(q, _) => q == k || (s.pending)(cpu, k),
+            Act::Load(c, _, lookup, _, _, _) => (s.pending)(cpu, k)
+                && !(cpu == c && caps.pcide && lookup == Some(k as u16)),
+            _ => (s.pending)(cpu, k),
+        },
+{
+    match act {
+        Act::Load(_, pml4, lookup, _, _, _) => {
+            assert((switch_cr3_spec(pml4, lookup, caps.pcide).1 as int == k)
+                == (caps.pcide && lookup == Some(k as u16)));
+        },
+        _ => {},
+    }
+}
+
 pub proof fn lemma_sys_step(s: Sys, act: Act, caps: crate::tlb_plan::FlushCaps)
     requires sinv(s, caps.pcide), enabled(s, act, caps),
     ensures sinv(sys_step(s, act, caps), caps.pcide),
