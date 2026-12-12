@@ -15,6 +15,19 @@ verus! {
 global size_of usize == 8;
 }
 
+/// An all-ones MMIO result is ambiguous, never evidence of device progress.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_none() <==> status == u32::MAX,
+    status != u32::MAX ==> r == Some(((status & mask) != 0) == set),
+))]
+pub(crate) fn status_match(status: u32, mask: u32, set: bool) -> Option<bool> {
+    if status == u32::MAX {
+        return None;
+    }
+    Some((status & mask != 0) == set)
+}
+
 /// Once revoked, retain a probe frame until its slot and the TX ring are clear.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (!slot_owned && inflight == 0)))]

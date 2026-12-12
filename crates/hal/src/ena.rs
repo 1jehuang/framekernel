@@ -777,6 +777,35 @@ fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
     frames[i / BUFS_PER_FRAME].addr() + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
 }
 
+fn poll_status(
+    mut read: impl FnMut() -> u32,
+    mask: u32,
+    set: bool,
+    limit: u32,
+) -> Result<(), &'static str> {
+    for _ in 0..limit {
+        match slots::status_match(read(), mask, set) {
+            None => return Err("ENA device status unavailable"),
+            Some(true) => return Ok(()),
+            Some(false) => core::hint::spin_loop(),
+        }
+    }
+    Err("ENA device status timeout")
+}
+
+// Always deassert reset, even when its start could not be observed.
+fn reset_sequence<T>(
+    dev: &mut T,
+    mut drive: impl FnMut(&mut T, u32),
+    mut read: impl FnMut(&mut T) -> u32,
+    limit: u32,
+) -> bool {
+    drive(dev, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
+    let started = poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, true, limit);
+    drive(dev, 0);
+    started.is_ok() && poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, false, limit).is_ok()
+}
+
 // One external ENA is supported per boot. Even a failed IOMMU attach or
 // partial queue setup may leave device-visible state. `Drop` reclaims DMA
 // frames only after a reset ack, but re-admission is still not offered.
@@ -984,10 +1013,12 @@ impl Ena {
 
     /// ena_com_dev_reset: true iff the device acknowledged the reset in time.
     fn reset_device(&mut self) -> bool {
-        self.wr(REG_DEV_CTL, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
-        let started = self.wait_sts(DEV_STS_RESET_IN_PROGRESS, true).is_ok();
-        self.wr(REG_DEV_CTL, 0);
-        started && self.wait_sts(DEV_STS_RESET_IN_PROGRESS, false).is_ok()
+        reset_sequence(
+            self,
+            |nic, value| nic.wr(REG_DEV_CTL, value),
+            |nic| nic.rd(REG_DEV_STS),
+            200_000,
+        )
     }
 }
 
@@ -1169,13 +1200,7 @@ impl Ena {
     }
 
     fn wait_sts(&mut self, mask: u32, set: bool) -> Result<(), &'static str> {
-        for _ in 0..200_000u32 {
-            if (self.rd(REG_DEV_STS) & mask != 0) == set {
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        Err("ENA device status timeout")
+        poll_status(|| self.rd(REG_DEV_STS), mask, set, 200_000)
     }
 
     /// Reset the device, bring up admin queues, and create one TX + one RX I/O queue.
@@ -1263,7 +1288,7 @@ impl Ena {
         nic.wr(REG_MMIO_RESP_HI, (nic.mmio_resp.addr() >> 32) as u32);
 
         // Device reset (ena_com_dev_reset).
-        if nic.rd(REG_DEV_STS) & DEV_STS_READY == 0 {
+        if slots::status_match(nic.rd(REG_DEV_STS), DEV_STS_READY, true) != Some(true) {
             return Err("ENA device not ready before reset");
         }
         nic.wr(REG_DEV_CTL, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
@@ -1820,6 +1845,43 @@ pub fn stale_probe_verdict(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reset_requires_two_valid_observations_in_order() {
+        const BUSY: u32 = DEV_STS_RESET_IN_PROGRESS;
+        for (reads, expected, consumed, before_clear) in [
+            ([0, BUSY, BUSY, 0], true, 4, 2),
+            ([BUSY, 0, 0, 0], true, 2, 1),
+            ([0, 0, BUSY, 0], false, 2, 2),
+            ([BUSY, BUSY, BUSY, 0], false, 3, 1),
+            ([u32::MAX, 0, 0, 0], false, 1, 1),
+            ([BUSY, u32::MAX, 0, 0], false, 2, 1),
+        ] {
+            let mut state = (0usize, 0usize);
+            let ok = reset_sequence(
+                &mut state,
+                |s, value| {
+                    match s.1 {
+                        0 => assert_eq!(
+                            (s.0, value),
+                            (0, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28))
+                        ),
+                        1 => assert_eq!((s.0, value), (before_clear, 0)),
+                        _ => panic!("unexpected reset write"),
+                    }
+                    s.1 += 1;
+                },
+                |s| {
+                    assert_ne!(s.1, 0);
+                    let value = reads[s.0];
+                    s.0 += 1;
+                    value
+                },
+                2,
+            );
+            assert_eq!((ok, state), (expected, (consumed, 2)));
+        }
+    }
+
     #[test]
     fn stage_queues_rolls_back_every_partial_prefix() {
         let count = 2 * BUF_FRAMES + 8;
