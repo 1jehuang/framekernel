@@ -9,7 +9,7 @@
 //! Verus (root `crates/hal/verus/percpu_id.rs`, every input): `cpu_id` is
 //! always `< MAX_CPUS`, and for every index a CPU can be brought up with
 //! (`< MAX_CPUS`) the value read back is exactly the index written
-//! (`lemma_identity_roundtrip`), so two CPUs never share an id. The
+//! (`identity_roundtrip`), so two initialized CPUs never share an id. The
 //! instruction semantics (WRMSR writes EDX:EAX, RDTSCP returns TSC_AUX[31:0]
 //! in ECX) are trusted hardware.
 
@@ -39,12 +39,15 @@ pub fn tsc_aux_regs(index: usize) -> (u32, u32) {
 }
 
 /// CPU index from the TSC_AUX value RDTSCP returned in ECX; never out of
-/// range even if TSC_AUX was clobbered.
+/// range even if TSC_AUX was clobbered. Out-of-range values can alias
+/// the last CPU slot, but cannot select any lower slot (including CPU 0).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         r < MAX_CPUS,
         (aux as usize) < MAX_CPUS ==> r == aux as usize,
+        (aux as usize) >= MAX_CPUS ==> r == MAX_CPUS - 1,
+        r < MAX_CPUS - 1 ==> aux == r as u32,
 ))]
 pub fn id_from_aux(aux: u32) -> usize {
     let a = aux as usize;
