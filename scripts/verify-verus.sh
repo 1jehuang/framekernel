@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/drbg_seed.rs|crates/kernel/src/drbg_seed.rs|None => None,|None => Some([0; 8]),|missing entropy becomes a zero word"
+  "crates/kernel/verus/drbg_seed.rs|crates/kernel/src/drbg_seed.rs|(x >> 56) as u8|(x >> 48) as u8|final seed byte repeats its predecessor"
   "crates/kernel/verus/drbg_budget.rs|crates/kernel/src/drbg_budget.rs|let reseed = remaining == 0;|let reseed = remaining < len as u32;|DRBG charges bytes instead of calls for reseed"
   "crates/kernel/verus/drbg_budget.rs|crates/kernel/src/drbg_budget.rs|available - 1|available|DRBG generation consumes no budget"
   "crates/kernel/verus/drbg_budget.rs|crates/kernel/src/drbg_budget.rs|if len > 256 |if len > 257 |DRBG oversized request admitted"

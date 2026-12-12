@@ -6,6 +6,8 @@
 
 #[path = "drbg_budget.rs"]
 mod drbg_budget;
+#[path = "drbg_seed.rs"]
+mod drbg_seed;
 #[path = "sandbox_drbg.rs"]
 mod sandbox_drbg;
 use sandbox_drbg::Drbg;
@@ -62,7 +64,7 @@ impl SandboxRng {
         self.remaining = 0;
         let mut seed = SecretBytes([0u8; 48]);
         for word in seed.0.chunks_exact_mut(8) {
-            word.copy_from_slice(&draw()?.to_le_bytes());
+            word.copy_from_slice(&drbg_seed::encode(draw())?);
         }
         self.output = Some(Drbg::new(&seed.0));
         self.remaining = 1 << 20;
@@ -232,6 +234,32 @@ mod tests {
     }
 
     #[test]
+    fn ordered_seed_words_reach_generator_exactly_once() {
+        let mut rng = SandboxRng::from_hardware();
+        let mut draws = 0;
+        rng.reset_output(|| {
+            let offset = draws * 8;
+            draws += 1;
+            Some(u64::from_le_bytes(core::array::from_fn(|i| {
+                (offset + i) as u8
+            })))
+        })
+        .unwrap();
+        assert_eq!(draws, 6);
+        let mut out = [0; 33];
+        rng.fill_with(&mut out, || panic!("unexpected reseed"))
+            .unwrap();
+        // Same independent Python HMAC vector as sandbox_drbg, now through reset_output.
+        assert_eq!(
+            out,
+            [
+                15, 251, 128, 135, 90, 62, 144, 34, 164, 148, 26, 63, 161, 176, 211, 97, 29, 241,
+                78, 28, 246, 81, 167, 60, 233, 34, 155, 159, 58, 213, 104, 135, 104
+            ]
+        );
+    }
+
+    #[test]
     fn unavailable_entropy_invalidates_output_even_after_partial_draws() {
         let mut rng = SandboxRng::from_hardware();
         let mut bytes = [0xa5; 256];
@@ -245,6 +273,8 @@ mod tests {
                 })
                 .is_none()
             );
+            assert_eq!(n, fail_at + 1);
+            assert_eq!(rng.remaining, 0);
             assert!(rng.output.is_none());
             assert_eq!(rng.fill_with(&mut bytes, || None), None);
             assert_eq!(bytes, [0xa5; 256]);

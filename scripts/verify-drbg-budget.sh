@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 scripts/verify-snapshot-randomness.py --selftest
-scripts/verify-verus.sh --roots crates/kernel/verus/drbg_budget.rs
+scripts/verify-verus.sh --roots crates/kernel/verus/{drbg_budget,drbg_seed}.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 check_model() {
@@ -20,3 +20,5 @@ check_model RkProofs/DrbgBudget.lean 's/ready.remaining - 1/ready.remaining - 2/
 check_model RkProofs/DrbgBudget.lean 's/s.discarded + s.budget.remaining/s.discarded/' 'lost credit on reset'
 # The source guard pins the loop. Lean checks its byte-level model, not codegen.
 check_model RkProofs/WipeBytes.lean 's/i = start + n then/i = start + n + 1 then/' 'shifted volatile store'
+check_model RkProofs/SeedAssembly.lean 's/none :: _ => (1, none)/none :: _ => (0, none)/' 'failed entropy draw not counted'
+check_model RkProofs/SeedAssembly.lean 's/seed.map (littleEndian w ++ ·)/seed.map (· ++ littleEndian w)/' 'reversed seed words'

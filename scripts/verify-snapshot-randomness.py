@@ -107,12 +107,20 @@ def check(files, vdso):
                 errs.append(f"{r}: unvetted generator copy: {s}")
     # 2. getrandom draws from the per-process generator.
     gr = fn_body(la, "sys_getrandom")
-    guard = 'if self.rng.fill_bytes(kbuf).is_none() { return -EAGAIN; } self.copy_out(buf_ptr, kbuf)'
-    if guard not in ' '.join(gr.split()):
-        errs.append('getrandom must fail before copying unseeded output')
+    expected_getrandom = """fn sys_getrandom(&mut self, buf_ptr: u64, count: u64) -> i64 {
+        let len = (count as usize).min(256);
+        let mut storage = crate::rng::SecretBytes([0u8; 256]);
+        let kbuf = &mut storage.0[..len];
+        if self.rng.fill_bytes(kbuf).is_none() {
+            return -EAGAIN;
+        }
+        self.copy_out(buf_ptr, kbuf)
+            .map(|()| len as i64)
+            .unwrap_or_else(|e| e)
+    }"""
+    if gr.split() != expected_getrandom.split():
+        errs.append('getrandom must use wiped storage and copy only after successful generation')
     rng = files.get('rng.rs', '')
-    if 'let mut storage = crate::rng::SecretBytes([0u8; 256]);' not in gr or '&mut storage.0[..len]' not in gr:
-        errs.append('getrandom must wipe its scratch buffer')
     drbg = files.get('sandbox_drbg.rs', '')
     for source, declaration, fields in [
         (rng, 'impl<const N: usize> Drop for SecretBytes<N>', ['0']),
@@ -122,12 +130,24 @@ def check(files, vdso):
         expected = declaration + ' { fn drop(&mut self) { ' + wipe + ' } }'
         if expected not in ' '.join(strip_tests(source).split()):
             errs.append('missing erasure: ' + declaration)
+    # Match the complete reset, not just ordered fragments: extra draws,
+    # reversed chunks and mutations between filling and publication matter.
+    reset = """fn reset_output(&mut self, mut draw: impl FnMut() -> Option<u64>) -> Option<()> {
+        self.output = None;
+        self.remaining = 0;
+        let mut seed = SecretBytes([0u8; 48]);
+        for word in seed.0.chunks_exact_mut(8) {
+            word.copy_from_slice(&drbg_seed::encode(draw())?);
+        }
+        self.output = Some(Drbg::new(&seed.0));
+        self.remaining = 1 << 20;
+        Some(())
+    }"""
+    if fn_body(rng, 'reset_output').split() != reset.split():
+        errs.append('reset_output: expected ordered fail-closed six-word seed assembly')
     for method, steps in {
         'from_hardware': ['rng.reset_output(hal::rng::try_hardware_entropy_u64)'],
         'reseed_on_fork': ['self.reset_output(hal::rng::try_hardware_entropy_u64)'],
-        'reset_output': ['self.output = None;', 'self.remaining = 0;', 'let mut seed = SecretBytes([0u8; 48]);',
-                         'seed.0.chunks_exact_mut(8)', 'draw()?.to_le_bytes()',
-                         'self.output = Some(Drbg::new(&seed.0));', 'self.remaining = 1 << 20;'],
         'fill_bytes': ['self.fill_with(buf, hal::rng::try_hardware_entropy_u64)'],
         'fill_with': ['let (reseed, next) = drbg_budget::plan(self.remaining, buf.len())?;', 'if reseed {', 'self.reset_output(draw)?;',
                       'self.output.as_mut()?.generate(buf);', 'self.remaining = next;'],
@@ -183,8 +203,11 @@ MUTANTS = [
     ('lib.rs', 'let Some(word) = hal::rng::try_hardware_entropy_u64()', 'let Some(word) = Some(hal::rng::hardware_entropy_u64())'),
     ("linux_abi.rs", "rng: SandboxRng::from_hardware(),", "rng: crate::rng::FrozenRng::zero().thaw(),"),
     ('linux_abi.rs', 'if self.rng.fill_bytes(kbuf).is_none()', 'if false'),
+    ('linux_abi.rs', 'if self.rng.fill_bytes(kbuf).is_none()', 'let _ = self.copy_out(buf_ptr, kbuf); if self.rng.fill_bytes(kbuf).is_none()'),
     ('rng.rs', 'self.output = None;', ''),
-    ('rng.rs', 'draw()?.to_le_bytes()', 'draw().unwrap_or(0).to_le_bytes()'),
+    ('rng.rs', 'drbg_seed::encode(draw())?', 'drbg_seed::encode(draw()).unwrap_or([0; 8])'),
+    ('rng.rs', 'seed.0.chunks_exact_mut(8)', 'seed.0.chunks_exact_mut(8).rev()'),
+    ('rng.rs', 'word.copy_from_slice(', 'let _ = draw(); word.copy_from_slice('),
     ('rng.rs', 'self.reset_output(hal::rng::try_hardware_entropy_u64)', 'Some(())'),
     ('rng.rs', 'self.output.as_mut()?.generate(buf);', 'buf.fill(0);'),
     ('rng.rs', 'self.remaining = next;', ''),
