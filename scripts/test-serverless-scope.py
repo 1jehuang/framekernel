@@ -20,12 +20,14 @@ class Scope(unittest.TestCase):
             for args in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture']):
                 subprocess.run(['git', *args], cwd=repo, check=True)
             efi, hw, pin = (base / n for n in ('efi', 'hardware', 'pin'))
+            rootfs = base / 'root.tar'
+            rootfs.write_bytes(b'worker and tool fixtures')
             efi.write_bytes(b'fixture')
             hw.write_bytes(b'configuration')
 
             def run(action, error='', stage='operator'):
                 result = subprocess.run([sys.executable, 'scripts/serverless-scope.py', action,
-                    '--stage', stage, '--efi', efi, '--hardware', hw, '--record', pin],
+                    '--stage', stage, '--efi', efi, '--rootfs', rootfs, '--hardware', hw, '--record', pin],
                     cwd=repo, text=True, capture_output=True)
                 self.assertEqual(result.returncode, int(bool(error)), result.stderr)
                 self.assertIn(error, result.stderr)
@@ -34,11 +36,17 @@ class Scope(unittest.TestCase):
             run('check')
             run('prepare', 'File exists')
             run('check', 'differ', 'untrusted')
-            for path in (efi, hw, pin):
+            for path in (efi, rootfs, hw, pin):
                 original = path.read_bytes()
                 path.write_bytes(original + b'x')
                 run('check', 'differ')
                 path.write_bytes(original)
+            original = rootfs.read_bytes()
+            rootfs.write_bytes(b'')
+            run('check', 'empty input')
+            rootfs.write_bytes(original)
+            subprocess.run(['git', 'commit', '--allow-empty', '-qm', 'next candidate'], cwd=repo, check=True)
+            run('check', 'differ')
             (repo / 'untracked').touch()
             run('check', 'clean candidate')
 

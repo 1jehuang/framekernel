@@ -28,13 +28,14 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def record(efi, hardware, stage):
+def record(efi, rootfs, hardware, stage):
     rev = git('rev-parse', 'HEAD').decode().strip()
     if git('status', '--porcelain', '--untracked-files=normal'):
         raise ValueError('use a clean candidate checkout with evidence outside the tree')
     check_contract(git('show', f'{rev}:{CONTRACT}'))
     return dict(candidate=rev, contract_revision=REV, contract_sha256=DIGEST,
-                efi_sha256=digest(efi), hardware_firmware_sha256=digest(hardware),
+                efi_sha256=digest(efi), rootfs_sha256=digest(rootfs),
+                hardware_firmware_sha256=digest(hardware),
                 intended_stage=stage, admission='closed')
 
 
@@ -42,6 +43,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['selftest', 'prepare', 'check'])
     parser.add_argument('--efi', type=Path)
+    parser.add_argument('--rootfs', type=Path, help='exact boot root image containing the worker and tools')
     parser.add_argument('--hardware', type=Path)
     parser.add_argument('--stage', choices=['operator', 'allowlist', 'untrusted'])
     parser.add_argument('--record', type=Path)
@@ -53,9 +55,9 @@ def main():
         except ValueError:
             return
         raise ValueError('threshold change survived')
-    if not all((args.efi, args.hardware, args.stage, args.record)):
-        parser.error('provide --efi, --hardware, --stage and --record')
-    data = record(args.efi, args.hardware, args.stage)
+    if not all((args.efi, args.rootfs, args.hardware, args.stage, args.record)):
+        parser.error('provide --efi, --rootfs, --hardware, --stage and --record')
+    data = record(args.efi, args.rootfs, args.hardware, args.stage)
     encoded = (json.dumps(data, sort_keys=True, indent=2) + '\n').encode()
     if args.action == 'prepare':
         with args.record.open('xb') as out:

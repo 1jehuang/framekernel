@@ -311,7 +311,7 @@ Host replay: `rustup run stable cargo test --offline -p kernel --lib -- --test-t
 
 ### Pre-measurement scope pin (2026-12-12)
 
-The engineering scope is the entire contract at `e9f6a4fb7cbd3b92136b9c13ebbf12ba9eabc8e8`, including all seven thresholds and sampling rules. Before measurement, from a clean candidate checkout run `python3 scripts/serverless-scope.py prepare --efi IMAGE --hardware CONFIG --stage operator --record /outside/repo/scope.json`. CONFIG must capture hardware, firmware, boot flags and topology. Preserve the record and inputs externally, then rerun with `check` instead of `prepare` before accepting samples. A change requires a new record and measurements. Keep prior failures.
+The engineering scope is the entire contract at `e9f6a4fb7cbd3b92136b9c13ebbf12ba9eabc8e8`, including all seven thresholds and sampling rules. Before measurement, from a clean candidate checkout run `python3 scripts/serverless-scope.py prepare --efi IMAGE --rootfs ROOT --hardware CONFIG --stage operator --record /outside/repo/scope.json`. ROOT is the exact boot filesystem image containing the worker, tools and fixtures. The pin verifies supplied bytes, not what firmware actually loaded. CONFIG must capture hardware, firmware, boot flags and topology. Preserve the record and inputs externally, then rerun with `check` instead of `prepare` before accepting samples. A change requires a new record and measurements. Keep prior failures.
 
 The pin compares bytes, not build provenance, hardware truth, timing or signatures. Attach the contract's four-row decision table separately, with named release owner and independent reviewer approvals. **Admission remains closed** until separate review and acceptance. The template and synthetic test are not a candidate run.
 

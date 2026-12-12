@@ -78,6 +78,7 @@ GATES=(
   "run-qemu-smt-coresched|std|scripts/run-qemu-smt-coresched.sh|coresched"
   "run-qemu-worker-lifecycle|std|scripts/run-qemu-worker-lifecycle.sh|acceptance-worker"
   "check-worker-lifecycle|light|python3 scripts/check-worker-lifecycle.py --selftest|acceptance-worker"
+  "serverless-scope-replay|light|python3 scripts/test-serverless-scope.py|acceptance-worker"
   "live-worker-host-tests|light|python3 scripts/test-live-worker-host.py|acceptance-worker"
   "worker-batch-lean|mem64|scripts/verify-worker-batch-lean.sh|acceptance-worker"
   "worker-recovery-tests|light|python3 scripts/test-worker-recovery.py|acceptance-worker"
