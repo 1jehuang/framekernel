@@ -49,15 +49,25 @@ class HostChallenge(unittest.TestCase):
                 'LIVE-CANCEL hook and child gone', '[memcg] memory.max reached: OOM kill (SIGKILL)',
                 'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']
         check_logs(receipt, '\r\n'.join(rows))
+        for invalid in ('2', '1', '05', '2147483648'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                check_logs(receipt.replace('4 5', '4 ' + invalid),
+                           '\n'.join(rows).replace('id=5 ', f'id={invalid} '))
         for bad in (rows[:-4] + rows[-3:], rows[:-3] + rows[-1:], rows[:-3] + rows[-2:],
                     rows[:-2] + rows[-1:], rows[:-2] + rows[-3:],
                     rows[:-3] + rows[-2:-1] + rows[-3:-2] + rows[-1:]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 check_logs(receipt, '\n'.join(bad))
 
+    def test_failed_random_source(self):
+        peer = Peer(b'RESTORED\n')
+        with patch('secrets.randbelow', return_value=0), self.assertRaisesRegex(ValueError, 'distinct'):
+            exchange(peer)
+        self.assertFalse(hasattr(peer, 'sent'))
+
     def test_live(self):
         peer = Peer(transcript(range(2, 6)) + tools(2) + batch() + FOLLOW)
-        with patch('secrets.randbelow', side_effect=range(4)):
+        with patch('secrets.randbelow', side_effect=[0, 0, 1, 2, 3]):
             exchange(peer)
         self.assertEqual(peer.sent, (2, 3, 4, 5))
 

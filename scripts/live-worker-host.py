@@ -23,7 +23,15 @@ TOOLS = Path(__file__).with_name('live-worker-tools.json').read_text(encoding='u
 def exchange(stream):
     if stream.readline(32) != b'RESTORED\n':
         raise ValueError('expected post-reap rebind readiness')
-    ids = [2 + secrets.randbelow(2**31 - 2) for _ in range(4)]
+    ids = []
+    for _ in range(16):
+        nonce = 2 + secrets.randbelow(2**31 - 2)
+        if nonce not in ids:
+            ids.append(nonce)
+            if len(ids) == 4:
+                break
+    else:
+        raise ValueError('could not draw distinct worker challenges')
     stream.write(struct.pack('!4I', *ids))
     stream.flush()
     for nonce in ids:
@@ -77,10 +85,14 @@ def check_logs(host, serial):
     match = re.fullmatch(r'host verified 16 batch reads and cancel follow-up\nhost verified restored tools: write edit read apply_patch agentgrep bash\nhost verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
     if not match:
         raise ValueError('missing host receipt')
+    ids = match[1].split()
+    if len(set(ids)) != 4 or any(not i.isascii() or not 2 <= int(i) < 2**31
+                                 or str(int(i)) != i for i in ids):
+        raise ValueError('invalid worker challenge IDs')
     rows = [r for r in serial.splitlines() if r.startswith(('REBIND-', 'LIVE-', 'RESTORED-LIMIT', '[memcg] memory.max reached:'))]
     first = re.fullmatch(r'LIVE-RPC controller=([1-9]\d*) id=1 ok', rows[0]) if rows else None
     if not first or rows[1:] != ['REBIND-REAP', 'REBIND-REFUSED-PIPES-INTACT', *(
-        f'LIVE-RPC controller={first[1]} id={i} ok' for i in match[1].split()),
+        f'LIVE-RPC controller={first[1]} id={i} ok' for i in ids),
             'LIVE-CANCEL hook and child gone', '[memcg] memory.max reached: OOM kill (SIGKILL)',
             'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']:
         raise ValueError('guest lifecycle does not match independent host receipt')
