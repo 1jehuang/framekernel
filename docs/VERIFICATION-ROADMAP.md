@@ -215,7 +215,7 @@ Depends on P0 to P2. These are the performance and robustness guarantees.
       through `sig_slot`, Kani `prove_sig_slot_total_and_exact` (total for
       every `u64`, exact `sig - 1` on `1..=64`, mutant killed). Lint
       allowlist ratcheted 340 -> 327 sites. Dispatcher-wide no-panic still
-      open (FORM-CODEV G18).
+      open (FORM-CODEV G23).
 - [x] Keep fuzz targets running alongside proofs. Fuzzing is evidence, not
       proof. cargo-fuzz targets `elf`, `tar`, `snapshot_image`, `rk_index`,
       `dispatch` (`scripts/fuzz.sh`; `scripts/fuzz-dispatch-long.sh` seeds
