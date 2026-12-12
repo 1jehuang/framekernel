@@ -24,6 +24,9 @@
 //! CPU the reclaimer waits on always has a step that needs no lock and
 //! moves it toward `held != r`, so the wait cannot deadlock on `SCHED`.
 //!
+//! `lemma_deposit_target` also rules out stale requests routing a live
+//! image to a different root or pid in the modeled handshake.
+//!
 //! Assumptions (stated, not proved here): a root is leased only by its one
 //! owning pid (`own`; CLONE_VM sharers free the root only at the last
 //! `mm_put`); `publish` happens under `SCHED` before the CR3 load and
@@ -225,6 +228,8 @@ pub open spec fn cpu_ok(x: Cpu, own: spec_fn(u64) -> u64) -> bool {
     &&& x.pc == Pc::Published ==> x.held != 0
     &&& (x.pc == Pc::Running || x.pc == Pc::Handed || x.pc == Pc::Leaving)
         ==> x.on == x.held && x.held != 0
+    &&& (x.pc == Pc::Leaving || x.pc == Pc::Off) ==> x.pid == 0
+    &&& x.pid != 0 ==> x.held != 0 && x.pid == x.held_pid
     &&& x.held != 0 ==> x.held_pid == own(x.held)
     &&& (x.pc == Pc::Published || x.pc == Pc::Running || x.pc == Pc::Handed) ==> x.pid != 0
 }
@@ -234,6 +239,16 @@ pub open spec fn inv(s: St, own: spec_fn(u64) -> u64) -> bool {
     &&& s.mine.len() == s.cpus.len()
     &&& s.rl <==> s.rp != Rp::Free
     &&& forall|c: int| 0 <= c < n ==> cpu_ok(#[trigger] s.cpus[c], own)
+    // A request can outlive `left`, but not the matching `finish`.
+    &&& forall|c: int| 0 <= c < n && #[trigger] s.cpus[c].want ==> {
+        &&& s.mine[c]
+        &&& s.cpus[c].held == 0 || s.cpus[c].held == s.r
+        &&& match s.rp {
+            Rp::Req(k) => c < k,
+            Rp::Wait(k) => k <= c,
+            _ => false,
+        }
+    }
     &&& s.rp != Rp::Free ==> s.r != 0 && s.p == own(s.r)
     &&& match s.rp {
         Rp::Free => true,
@@ -254,6 +269,20 @@ pub open spec fn init(s: St) -> bool {
     &&& !s.rl && s.rp == Rp::Free
     &&& forall|c: int| 0 <= c < s.cpus.len() ==> #[trigger] s.cpus[c] == (Cpu {
         pc: Pc::Idle, pid: 0, held: 0, held_pid: 0, want: false, on: 0 })
+}
+
+/// A deposit belongs to this reclaim operation, even across lease reuse.
+pub proof fn lemma_deposit_target(s: St, c: int, own: spec_fn(u64) -> u64)
+    requires
+        inv(s, own),
+        0 <= c < s.cpus.len(),
+        plan_spec(s.cpus[c].pid, s.cpus[c].want) == Plan::Deposit,
+    ensures
+        s.rl && s.mine[c],
+        s.cpus[c].held == s.r,
+        s.cpus[c].pid == s.p,
+{
+    assert(cpu_ok(s.cpus[c], own));
 }
 
 /// While the root is being freed, no CPU has it loaded.
