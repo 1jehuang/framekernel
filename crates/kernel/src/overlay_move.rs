@@ -191,12 +191,14 @@ fn rebase(f: &[u8], old_len: usize, new: &[u8]) -> Vec<u8> {
 }
 
 /// Destinations for a rename of `old` to `new` moving `froms` (`old` and
-/// its visible descendants). `None` unless the trap facts hold and every
+/// its visible descendants). `Some` exactly when the trap facts hold and every
 /// source is in `old`'s tree; then `tos[i]` is `froms[i]` rebased, no
 /// destination is a source, and distinct sources map to distinct
 /// destinations (the `rename_wf` facts of the `overlay_step` model).
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
+        (r is Some) <==> (traps_ok(old@, new@)
+            && forall|i: int| 0 <= i < froms.len() ==> in_tree(#[trigger] froms@[i]@, old@)),
         r is Some ==> {
             let tos = r.unwrap();
             &&& traps_ok(old@, new@)
@@ -230,6 +232,10 @@ pub fn plan(froms: &[Vec<u8>], old: &[u8], new: &[u8]) -> Option<Vec<Vec<u8>>> {
     while i < froms.len() {
         let f = &froms[i];
         if !(under(f, old) || (f.len() == old.len() && under_eq(f, old))) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(!in_tree(froms@[i as int]@, old@));
+            }
             return None; // plan: source outside old
         }
         #[cfg(verus_keep_ghost)]
