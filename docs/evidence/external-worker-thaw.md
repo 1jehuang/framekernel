@@ -183,3 +183,24 @@ b954bad66b5effd09dae9be4d8af5d61980afaf480a1e817ba9c43d1efd0f19b  root.tar
 47ba6ea01069e90e44276600213b3d424de2b369cb1540ea2e23238143703412  host.log
 95217ed3fe9a48d339e96ce30cf19c82e7be6150eb643a98d52417c672b33abc  serial.log
 ```
+
+### Timeout after cancellation (05f9ad75)
+
+Clean two-vCPU host transport replay. The original peer stayed alive through
+both target exits. The second hook returned code 124, timed_out true and
+`hook timed out after 1500ms` between 1500 ms inclusive and 5000 ms exclusive
+on the guest clock. Both shell and child were gone before peer release.
+Lean checks request-ID separation, not scheduler timing or orphan cleanup.
+
+```text
+adopted hook child status=9
+cancel dispatch to reap ms=20 peer=3049
+adopted hook child status=9
+LIVE-TIMEOUT hook and child gone, peer alive
+LIVE-CANCEL hook and child gone, peer completed
+72c36a66d7ab558532e7c9f3d5e7088a19dd5345cc46775d3047330fb3cc63d3  esp/EFI/BOOT/BOOTX64.EFI
+d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797  root/bin/jcode
+f89bf123ec958176d0d993016dfd155538bfd384e13a2e53facadaeb6b641133  root.tar
+8b8f430246752e9cfe3544b783d432203dadb2dbc6994ab22193a1a5e519d836  host.log
+161ae8f6f190f8e76a289fcac51c5a6377554d21b75a82b65c16ea05fe019090  serial.log
+```
