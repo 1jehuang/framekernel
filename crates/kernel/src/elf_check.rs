@@ -44,6 +44,12 @@ pub const PIE_LOAD_BASE: u64 = 0x0000_00E0_0000_0000;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// ELF halfword at a checked byte offset.
+pub open spec fn halfword(b: &[u8], o: int) -> u16
+    recommends 0 <= o && o + 2 <= b.len()
+{
+    (b@[o] as u16) | ((b@[o + 1] as u16) << 8)
+}
 /// `hal::uaccess::is_valid_user_range` as a spec.
 pub open spec fn user_range(p: u64, len: u64) -> bool {
     if len == 0 { USER_MIN <= p && p < USER_MAX } else { USER_MIN <= p && p + len <= USER_MAX }
@@ -71,7 +77,10 @@ pub const fn user_range_ok(p: u64, len: usize) -> bool {
 
 /// Little-endian `u16` at `o`, `None` past the end.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.is_some() == (o <= b.len() && b.len() - o >= 2)))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() == (o <= b.len() && b.len() - o >= 2),
+        r.is_some() ==> r.unwrap() == halfword(b, o as int)
+))]
 pub fn le16(b: &[u8], o: usize) -> Option<u16> {
     if o > b.len() || b.len() - o < 2 {
         return None;
@@ -134,7 +143,15 @@ pub struct LoadPhdr {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures match r {
         Ok(e) => h.len() >= 64 && e.phentsize >= 56 && e.phnum >= 1 && e.phnum <= 0xffff
-            && user_range(e.entry_rip, 1),
+            && user_range(e.entry_rip, 1)
+            && (halfword(h, 16) == 2 || halfword(h, 16) == 3)
+            && halfword(h, 18) == EM_X86_64
+            && e.phentsize == halfword(h, 54) as usize
+            && e.phnum == halfword(h, 56) as usize
+            && e.load_bias == match bias_override {
+                Some(b) => b,
+                None => if halfword(h, 16) == 3 { PIE_LOAD_BASE } else { 0 },
+            },
         Err(_) => true,
     }
 ))]
