@@ -11,7 +11,7 @@ HEADER = ('sample,source_host,replacement_host,tenant,restored_tenant,ack_commit
 
 
 def sample(i=0, **changes):
-    fields = dict(zip(HEADER.split(','), [i, 'metal-a', 'metal-b', 'alice', 'alice', 'c1', 'c1',
+    fields = dict(zip(HEADER.split(','), [i, 'metal-a', 'metal-b', 'alice', 'alice', f'c{i+1}', f'c{i+1}',
                                          1073741824, 'a' * 64, 'a' * 64, 0, 0, 1, 200_000_000_000,
                                          320_000_000_000, 'matched']))
     fields.update(changes)
@@ -41,6 +41,12 @@ class Recovery(unittest.TestCase):
         result = run(rows, 100)
         self.assertEqual(result.returncode, 1)
         self.assertIn('max_ready_to_read_ns=120000000001 ', result.stdout)
+
+    def test_relabelled_receipt_cannot_replace_a_missing_commit(self):
+        self.invalid([sample(), sample(1, ack_commit='c1', restored_commit='c1')], 2)
+        other = sample(1, tenant='bob', restored_tenant='bob', ack_commit='c1', restored_commit='c1')
+        result = run([sample(), other], 2)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_plan_and_format(self):
         self.invalid([], 0)

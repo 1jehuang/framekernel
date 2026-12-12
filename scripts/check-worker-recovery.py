@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check supplied host-loss recovery samples against the worker durability gate.
 
-Preassign IDs 0..planned-1, one per acknowledged fixture to recover. Keep failed
+Preassign IDs 0..planned-1, one per distinct tenant/commit pair to recover. Keep failed
 rows. Use canonical lowercase physical host IDs and exact tenant and commit IDs.
 Hash the full committed and recovered fixture independently (lowercase SHA-256
 hex). Count all missing acknowledgements and cross-tenant restores, including
@@ -31,6 +31,7 @@ def check(stream, planned):
     if next(rows, []) != HEADER:
         raise ValueError('unexpected header')
     seen = set()
+    commits = set()
     worst = 0
     for line, row in enumerate(rows, 2):
         if len(row) != len(HEADER) or row[-1] != 'matched':
@@ -50,6 +51,9 @@ def check(stream, planned):
             raise ValueError(f'line {line}: invalid tenant or cross-tenant restore')
         if not ack.strip() or ack != restored or missing:
             raise ValueError(f'line {line}: missing or mismatched acknowledged commit')
+        if (tenant, ack) in commits:
+            raise ValueError(f'line {line}: duplicate acknowledged commit for tenant')
+        commits.add((tenant, ack))
         if size != 1 << 30 or not re.fullmatch('[0-9a-f]{64}', digest) or digest != recovered:
             raise ValueError(f'line {line}: expected matching 1 GiB fixture hashes')
         if not loss <= ready < result:
