@@ -25,12 +25,13 @@ use vstd::prelude::*;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const IO_KEY: usize = 0;
 
-/// Add `key` to a pending list (no duplicates added, nothing dropped).
+/// Append a new key exactly once, preserving pending order. Repeated notes are no-ops.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures
         forall|x: usize| final(q)@.contains(x) <==> (old(q)@.contains(x) || x == key),
         old(q)@.contains(key) ==> final(q)@ == old(q)@,
+        !old(q)@.contains(key) ==> final(q)@ == old(q)@.push(key),
 ))]
 pub fn note_key(q: &mut Vec<usize>, key: usize) {
     let mut i: usize = 0;
