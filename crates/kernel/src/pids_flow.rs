@@ -94,7 +94,7 @@ pub open spec fn thread_exit_spec(removed: bool) -> nat {
     if removed { 1 } else { 0 }
 }
 
-pub open spec const REAP_SPEC: nat = 1;
+pub open spec const REAP_SPEC: nat = REAP as nat;
 
 /// Releases never exceed the charge (no `pids` underflow) and preserve `good`.
 pub proof fn lemma_step(s: St, e: Ev)
@@ -156,6 +156,22 @@ pub open spec fn charged_of(s: St) -> nat {
     }
 }
 
+/// A thaw can start with multiple charged threads. Replace the single
+/// initial task counted by `charges` with the entire starting balance.
+/// This also covers resuming a history at a zombie awaiting reap.
+pub proof fn lemma_suffix_conserves(s: St, h: Seq<Ev>)
+    requires good(s), valid(s, h),
+    ensures
+        good(run(s, h)),
+        releases(s, h) + charged_of(run(s, h)) + 1 == charged_of(s) + charges(h),
+    decreases h.len(),
+{
+    if h.len() > 0 {
+        lemma_suffix_conserves(s, h.drop_last());
+        lemma_step(run(s, h.drop_last()), h.last());
+    }
+}
+
 /// Conservation over any history from a fresh process (`len` 1, charged 1):
 /// the state stays `good` (never underflows) and outstanding charge equals
 /// charges minus releases. Once reaped (`Gone`), releases == charges:
@@ -168,13 +184,8 @@ pub proof fn lemma_history_conserves(h: Seq<Ev>)
             == charges(h),
         run(St::Live { charged: 1, len: 1 }, h) is Gone ==>
             releases(St::Live { charged: 1, len: 1 }, h) == charges(h),
-    decreases h.len(),
 {
-    let s0 = St::Live { charged: 1, len: 1 };
-    if h.len() > 0 {
-        lemma_history_conserves(h.drop_last());
-        lemma_step(run(s0, h.drop_last()), h.last());
-    }
+    lemma_suffix_conserves(St::Live { charged: 1, len: 1 }, h);
 }
 
 } // verus!
@@ -200,6 +211,7 @@ pub fn thread_exit(removed: bool) -> u64 {
 }
 
 /// Charges released when a zombie is reaped (or auto-reaped).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const REAP: u64 = 1;
 
 /// Charges a live process with `len` thread-table entries holds (thaw
