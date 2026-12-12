@@ -71,6 +71,25 @@ replace('        pub fn init(dev:', '''        fn probe_retries(dev: &PciDevice)
                 }
             }
         }
+        pub(super) fn probe_revoke_loss(self) {
+            let dev = self.dev;
+            let lost = self.admin.sq.addr();
+            let count = 6 + self.bulk.len();
+            assert!(crate::iommu::granted(&dev, lost));
+            let before = mm::frame_stats().0;
+            let ledger = crate::iommu::usage().1;
+            crate::iommu::LOSE_FLUSH.store(lost, Ordering::Relaxed);
+            drop(self);
+            // Leaf removal is not invalidation completion. Exactly the failed
+            // frame must remain pinned and accounted, despite no live PTE.
+            assert!(!crate::iommu::granted(&dev, lost));
+            assert!(mm::is_dma_pinned(lost));
+            assert_eq!(before - mm::frame_stats().0, (count - 1) as u64);
+            assert_eq!(ledger - crate::iommu::usage().1, count - 1);
+            Self::probe_retries(&dev);
+            assert!(mm::is_dma_pinned(lost));
+            crate::kprintln!("NVMe lost invalidation: one pin and ledger slot retained, six retries refused");
+        }
         pub(super) fn probe_drop(self, lose: bool) {
             Self::probe_retries(&self.dev);
             assert!(crate::iommu::translates(&self.dev));
@@ -145,7 +164,11 @@ replace('        pub fn init(dev:', '''        fn probe_retries(dev: &PciDevice)
             crate::kprintln!("NVMe partial init: six granted prefixes and live queue pair rolled back");
         }
         pub fn init(dev:''')
-replace('        let mut ctrl = driver::NvmeController::init(dev)?;', '''        if option_env!("RK_TEST_PARTIAL_RESET_LOSS") == Some("1") {
+replace('        let mut ctrl = driver::NvmeController::init(dev)?;', '''        if option_env!("RK_TEST_PARTIAL_RESET_LOSS") == Some("revoke") {
+            driver::NvmeController::init(dev)?.probe_revoke_loss();
+            crate::exit_qemu(0x10);
+        }
+        if option_env!("RK_TEST_PARTIAL_RESET_LOSS") == Some("1") {
             driver::NvmeController::probe_partial_reset_loss(dev);
             crate::exit_qemu(0x10);
         }
@@ -174,6 +197,12 @@ replace('        pub(super) fn probe_partial_init(dev:', '''        pub(super) f
         }
         pub(super) fn probe_partial_init(dev:''')
 p.write_text(s)
+p = Path('crates/hal/src/iommu.rs')
+s = p.read_text()
+replace('pub fn unmap_dma(', 'pub(crate) static LOSE_FLUSH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);\npub fn unmap_dma(')
+anchor = 'st.space.revoke_after(&a.dom, frame, |_| {'
+replace(anchor, anchor + ' if super::LOSE_FLUSH.load(core::sync::atomic::Ordering::Relaxed) == frame { return false; }')
+p.write_text(s)
 PY
 unset CARGO_TARGET_DIR RK_TEST_PARTIAL_RESET_LOSS
 case "${1:-intel}" in
@@ -196,6 +225,8 @@ done
 # In this disposable build only, under-clear the last byte of charged frames.
 RK_TEST_PARTIAL_RESET_LOSS=1 timeout 300 scripts/run-qemu.sh >target/partial-reset.log 2>&1 || { tail -50 target/partial-reset.log; exit 1; }
 grep -aF 'NVMe partial reset loss: six distinct live DMA grants retained across all six retries' target/partial-reset.log
+RK_TEST_PARTIAL_RESET_LOSS=revoke timeout 300 scripts/run-qemu.sh >target/revoke.log 2>&1 || { tail -50 target/revoke.log; exit 1; }
+grep -aF 'NVMe lost invalidation: one pin and ledger slot retained, six retries refused' target/revoke.log
 # A generic guest failure is not a witness: require the dirty DMA byte itself.
 python3 - <<'MUTANT'
 from pathlib import Path
@@ -207,6 +238,6 @@ MUTANT
 rc=0; timeout 300 scripts/run-qemu.sh >target/mutant.log 2>&1 || rc=$?
 [[ $rc == 35 ]] || exit 1
 grep -aF 'retired DMA byte 4095 not scrubbed' target/mutant.log
-for log in target/{serial,partial-reset,mutant}.log; do
+for log in target/{serial,partial-reset,revoke,mutant}.log; do
     grep -aE "IOMMU: $unit unit 0 at .* translating" "$log"
 done

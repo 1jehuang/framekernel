@@ -347,7 +347,7 @@ mod driver {
     }
 
     // One bit per segment-zero PCI requester. A set bit excludes every init
-    // path, both while an owner exists and permanently after reset loss.
+    // path, both while an owner exists and permanently after reset or revocation loss.
     use core::sync::atomic::{AtomicU64, Ordering};
     static CLAIMED: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 
@@ -400,23 +400,27 @@ mod driver {
     /// `nvme_frame_reclaim` gate admits the retirement state `r`; the frame
     /// is freed only if that gate admits the observed pin/revocation, else it
     /// stays pinned rather than reusable.
-    fn release_frame(dev: &PciDevice, r: crate::dev_retire::Retire, f: PhysFrame) {
+    fn release_frame(dev: &PciDevice, r: crate::dev_retire::Retire, f: PhysFrame) -> bool {
         let pinned = mm::is_dma_pinned(f.addr());
         let revoked = pinned
             && super::plan::nvme_frame_reclaim(r, false, false)
             && crate::iommu::unmap_dma(dev, &f);
-        if super::plan::nvme_frame_reclaim(r, pinned, revoked) {
+        let reclaim = super::plan::nvme_frame_reclaim(r, pinned, revoked);
+        if reclaim {
             mm::dealloc_frame(f);
         }
+        reclaim
     }
 
     /// Live-controller release of a frame no submitted command ever named
     /// (failed bounce mapping, MDTS-trimmed bounce frames): the device was
     /// never given its address, so only the IOMMU revocation gates the free.
-    fn release_unreferenced_frame(dev: &PciDevice, f: PhysFrame) {
+    fn release_unreferenced_frame(dev: &PciDevice, f: PhysFrame) -> bool {
         if !mm::is_dma_pinned(f.addr()) || crate::iommu::unmap_dma(dev, &f) {
             mm::dealloc_frame(f);
+            return true;
         }
+        false
     }
 
     impl Drop for NvmeController {
@@ -448,6 +452,9 @@ mod driver {
                 return;
             }
             let dev = self.dev;
+            // Attempt every revocation even after a failure. Releasing the
+            // claim with retained pins would let retries leak another batch.
+            let mut complete = true;
             let z = || PhysFrame::placeholder();
             for f in [
                 core::mem::replace(&mut self.admin.sq, z()),
@@ -457,13 +464,17 @@ mod driver {
                 core::mem::replace(&mut self.dma_buf, z()),
                 core::mem::replace(&mut self.prp_list, z()),
             ] {
-                release_frame(&dev, r, f);
+                complete &= release_frame(&dev, r, f);
             }
             if let Some(f) = self.retired_probe.take() {
-                release_frame(&dev, r, f);
+                complete &= release_frame(&dev, r, f);
             }
             for f in self.bulk.drain(..) {
-                release_frame(&dev, r, f);
+                complete &= release_frame(&dev, r, f);
+            }
+            if !complete {
+                core::mem::forget(self.claim.take());
+                crate::kprintln!("NVMe incomplete DMA revocation: quarantining controller");
             }
         }
     }
@@ -555,7 +566,10 @@ mod driver {
             while me.bulk.len() < BULK_PAGES {
                 let Some(f) = mm::alloc_frame() else { break };
                 if crate::iommu::map_dma(dev, &f, true).is_err() {
-                    release_unreferenced_frame(dev, f);
+                    if !release_unreferenced_frame(dev, f) {
+                        core::mem::forget(me.claim.take());
+                        return Err("NVMe failed bounce mapping not revoked");
+                    }
                     break;
                 }
                 me.bulk.push(f);
@@ -624,8 +638,13 @@ mod driver {
                 unsafe { core::ptr::read_volatile(crate::phys::ptr::<u8>(me.dma_buf.addr() + 77)) };
             if mdts != 0 && mdts < 20 {
                 let keep = me.bulk.len().min(1usize << mdts);
-                for f in me.bulk.drain(keep..).collect::<alloc::vec::Vec<_>>() {
-                    release_unreferenced_frame(dev, f);
+                for f in me.bulk.drain(keep..) {
+                    if !release_unreferenced_frame(dev, f) {
+                        core::mem::forget(me.claim.take());
+                    }
+                }
+                if me.claim.is_none() {
+                    return Err("NVMe trimmed bounce mapping not revoked");
                 }
             }
             Ok(me)
@@ -713,7 +732,10 @@ mod driver {
             self.guard.ready()?;
             let f = mm::alloc_frame().ok_or("OOM allocating stale-DMA probe frame")?;
             if crate::iommu::map_dma(&self.dev, &f, true).is_err() {
-                mm::dealloc_frame(f);
+                if !release_unreferenced_frame(&self.dev, f) {
+                    self.guard.outstanding = true;
+                    core::mem::forget(self.claim.take());
+                }
                 return Err("stale probe: map_dma failed");
             }
             let mut cmd = SqEntry::ZERO;
@@ -726,6 +748,8 @@ mod driver {
             let wrote =
                 unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(f.addr() + 4)) } != 0;
             if !crate::iommu::unmap_dma(&self.dev, &f) {
+                self.guard.outstanding = true;
+                core::mem::forget(self.claim.take());
                 return Err("stale probe: revocation did not complete (frame leaked)");
             }
             mm::zero_frame(&f);
