@@ -794,7 +794,7 @@ interrupt state and scheduler lifetimes remain unproved.**
   the swapgs window: observed 25654 NMIs, 46 with saved RIP ==
   `syscall_entry` (before swapgs), 183 window hits total, 0 GS-slot
   mismatches, 0 unresolved, hammer status=0; the script requires
-  `at_syscall_entry>0 bad=0 none=0`. No #MC/#DB-on-entry test exists.
+  `at_syscall_entry>0 bad=0 none=0`. #DB on entry: closed for the CPU paths, see "#DB on IST1 and cross-CPU destroy refusal" below. No #MC-on-entry handling or test exists (vector 18 has no IST).
   `hal::syscall::resume_user(regs, pml4, handler)` (SMP3 scheduler entry)
   enters Ring 3 at a full `UserRegs` image via iretq after CR3/FS/XSAVE
   load; Kani `prove_resume_plan_matches_sysret_validation` shows it admits
@@ -918,6 +918,13 @@ QEMU results do not satisfy the bare-metal gate.
 - [ ] DMA domains and buffer ownership are implemented and proved.
 - [ ] Proof logs identify revision, configurations, bounds and trusted assumptions.
 - [ ] QEMU hostile-input/regression tests and AWS `.metal` gates pass separately.
+
+Status of the two boxes worked on in the 2026-12-11 `codev/k-p0` pass (still
+unticked, see the section at the end of this file for what is missing):
+entry/return/context (#DB-on-entry closed; #MC without IST, `switch_context_raw`
+selftest asm, AMD `.metal` run open) and teardown composition (cross-CPU
+loaded-root refusal added; the kernel lease/idle protocol that keeps roots
+unloaded, SC atomics and NMI premises remain trusted).
 
 Until these close, report individual helper/bounded proof results by name. Do
 not report P0, an entire unsafe module or multi-tenant isolation as verified.
@@ -1522,3 +1529,72 @@ Closure checklist effect: no box is checked. These narrow the open
 part of the DMA criterion. Still open there: the SC-atomics and NMI premises,
 IOTLB coherence beyond `hw::unmap`'s reported result, and `.metal` reruns.
 
+### #DB on IST1 and cross-CPU destroy refusal (2026-12-11, branch `codev/k-p0`)
+
+**Privilege transitions: #DB on kernel entry (CVE-2018-8897 class).** A #DB
+that MOV SS / POP SS holds over SYSCALL, INT n or a faulting instruction is
+delivered at CPL 0 at the first instruction of that entry, before
+`syscall_entry` switches off the user RSP and before any `swapgs`. Vector 1 was
+an ordinary non-IST gate: on a CPU that holds the single-step (reported for AMD;
+the c8a `.metal` target is AMD; not reproduced here) a Ring 3 `pushf/or TF/popf; mov ss; syscall`
+made the CPU push a Ring 0 frame at the user-chosen RSP (a kernel write at an
+attacker address) and then took the FATAL kernel-mode exception path. Data
+breakpoints are never armed (`debugreg`), the kernel never runs with TF
+(`SYSCALL_FMASK`, interrupt gates), so TF and INT1 are the only #DB sources
+Ring 3 controls. Fix (`trap.rs`):
+
+- vector 1 is `isr_db` on IST1 (shared with #DF, which never returns);
+- Ring 0 #DB: paranoid KPTI entry, the trap is dropped (TF cleared in the
+  frame, RIP/RSP recorded), GS never touched;
+- Ring 3 #DB: frame and RAX are moved to the top of the RSP0 stack (empty while
+  Ring 3 runs, the place the CPU would have pushed it) under any CR3, then
+  `jmp isr_exc_db`, the existing user path (SIGTRAP);
+- a #DB at `isr_db`'s own first instruction (a held trap over INT1 that
+  overwrote the outer Ring 3 frame on IST1) kills the task from the RSP0 stack
+  with a paranoid kernel GS instead of looping or panicking;
+- `publish_db_rsp0` stores each CPU's proved RSP0 slot in IST1 slot word 3
+  next to every `record_slots` (BSP and AP).
+
+Evidence:
+
+| Check | Result |
+|---|---|
+| `scripts/verify-entry-asm.py` new `isr_db` contract: tail jump only to `isr_exc_db` with RSP = R0-40, the five frame words equal to the hardware frame, all GPRs and the GS pair unchanged, CR3 untouched under any entry CR3, only the IST1/RSP0 top pages touched; Ring 0 paths restore the entry CR3; the kill path runs on a kernel GS with an aligned call. New axiom `ax_db_rsp0` (TS+24 is this CPU's RSP0 TSS value) with source premises (`publish_db_rsp0` stores `slots.1`, called with both slot records, gate is `isr_db` on IST1) | 40 contracts, 681 paths, 0 failures (`--build`, release image of this branch) |
+| `verify-entry-asm.py --selftest` | 50 binary mutants + 8 premise mutants rejected, including 6 new `isr_db` mutants (frame word dropped, RAX not restored, frame moved into the IST1 slot block, wrong exit CR3, kill without kernel GS, Ring 0 RAX clobber) and 3 premise mutants (slot word 3 holds IST1, AP never publishes RSP0, gate without IST) |
+| QEMU KVM (Intel Panther Lake host, `run-qemu.sh`, KPTI on) | `P0.5 #DB Ring 0 drop: ok=true` (single-stepped `jmp` to an entry taken on IST1, dropped, resumed); `usertest-db-entry` (TF+SYSCALL, TF+MOV SS+SYSCALL, TF+MOV SS+INT3, MOV SS+INT1) status 0, three user SIGTRAPs delivered through the RSP0 relocation; suite rc=0 |
+
+Before the fix the same fixture also passed on this Intel host (observed: no Ring 0
+#DB, consistent with Intel suppressing the single-step after MOV SS), so the AMD path is covered by the contract and
+the Ring 0 selftest, not by a hardware reproduction. Trusted: the CPU's #DB
+delivery semantics, that #DF never returns (it shares IST1), that the RSP0 top
+is unused while Ring 3 runs. Open: #MC still has no IST (a machine check at
+`syscall_entry` would push on the user RSP), AMD `.metal` run.
+
+**Teardown: a root another CPU still has loaded is never destroyed.**
+`destroy_user_pml4`'s `RootAt::clear` ("no CPU starts a new walk of the
+root") only checked this CPU's CR3 and the serialized-fork child; other CPUs
+were covered by the kernel's lease/idle protocol (`lease::left`, the AP idle
+switch to the kernel root), not by the HAL. Now `write_cr3` (and the IPI
+kernel-root adoption) records each CPU's root in `tlb::LOADED` inside the same
+IF=0 section as the CR3 write, and `clear` refuses (the tree is leaked, counted)
+unless Verus `tlb_retire::root_unloaded` finds no CPU recording the root. A CPU
+that recorded another root but has not yet executed its CR3 write cannot
+acknowledge the following full shootdown (IF=0), so `retire_tree` still frees
+nothing a walker can reach.
+
+| Check | Result |
+|---|---|
+| Verus `root_unloaded` (`r == forall c. loaded[c] != root`, any CPU count), root `crates/hal/verus/tlb_retire.rs` | 14 verified; 2 new mutants killed (CPU 0 skipped, last CPU skipped) plus the 7 existing |
+| `verify-frame-release-sites.py`: `RootAt::clear` must refuse via `root_unloaded_everywhere`, `write_cr3` must record before the CR3 write | 2 new structural mutants killed |
+| QEMU: `destroy_loaded_selftest` (fresh root recorded by an unused CPU slot is refused, destroyed once unrecorded); end-of-suite audit `0 address-space destroys refused` beyond the selftest | `refused=true, destroyed after unload=true`, audit 0, rc=0; also `run-qemu-smp4-entry.sh` and `run-qemu-smp4-leases.sh` (APs running leased Ring 3 threads) rc=0 with audit 0 |
+| Host `justrust test -p hal --lib` | passes (new `root_unloaded_scans_every_cpu`) |
+
+Trusted: SeqCst atomics, CPU indices from `self_index` (an unregistered CPU
+reports slot 0), and that the kernel does not hand a dying root to a CPU after
+the check (a protocol violation this check cannot see).
+
+Closure checklist effect: no box is checked. The entry/return box still lacks
+#MC on IST, the `switch_context_raw` asm and an AMD `.metal` run; the teardown
+composition box still rests on the trusted premises above, the IOTLB and the
+kernel-side release-by-ownership argument (`PROOF-COVERAGE.md`, tenant
+destruction row).

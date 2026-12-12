@@ -92,6 +92,8 @@ mod x86_64 {
         crate::tlb::pinned_irq_off(|| {
             // Shootdown scope: mark this CPU before it can cache a user root.
             crate::tlb::note_cr3(pml4_phys & ADDR_MASK);
+            // Cross-CPU destroy check (`tlb_retire::root_unloaded`).
+            crate::tlb::note_loaded(pml4_phys & ADDR_MASK);
             // PCID reuse (`crate::pcid_reuse`): a PCID released since this CPU
             // last flushed it may still tag the previous owner's entries here;
             // drop them (and the KPTI partner's) before loading it, NOFLUSH or
@@ -748,6 +750,13 @@ mod x86_64 {
                 || self.root == 0
             {
                 return Err("cannot destroy active or serialized-fork address space");
+            }
+            // Another CPU still recording this root (a missed switch away
+            // after a lease or task ended there) would keep walking freed
+            // tables: refuse, the caller leaks the tree.
+            if !crate::tlb::root_unloaded_everywhere(self.root) {
+                DESTROY_REFUSED_LOADED.fetch_add(1, Ordering::AcqRel);
+                return Err("cannot destroy an address space another CPU has loaded");
             }
             Ok(self.root)
         }
@@ -3609,6 +3618,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 use fork_tree::*;
 static SERIAL_CHILD: AtomicU64 = AtomicU64::new(0);
+/// `destroy_user_pml4` calls refused because another CPU still recorded
+/// the root as loaded (`tlb_retire::root_unloaded`); the tree was leaked.
+static DESTROY_REFUSED_LOADED: AtomicU64 = AtomicU64::new(0);
+
+/// See [`DESTROY_REFUSED_LOADED`] (teardown audit; must stay 0).
+pub fn destroy_refused_loaded() -> u64 {
+    DESTROY_REFUSED_LOADED.load(Ordering::Acquire)
+}
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 fn fork_mapping_locked(root: u64) -> bool {
     SERIAL_CHILD.load(Ordering::Acquire) == root

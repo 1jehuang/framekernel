@@ -235,6 +235,14 @@ def check_premises(src, spans):
         cl = re.search(r"fn clear\(&mut self\)[^{]*\{(.*?)Ok\(self\.root\)", body, re.S)
         if not cl or "self.root == read_cr3()" not in cl.group(1) or "SERIAL_CHILD.load(Ordering::Acquire) == self.root" not in cl.group(1) or "return Err(" not in cl.group(1):
             errs.append("RootAt::clear does not refuse the active / serialized-fork root")
+        if not cl or not re.search(r"if !crate::tlb::root_unloaded_everywhere\(self\.root\) \{[^}]*return Err\(", cl.group(1)):
+            errs.append("RootAt::clear does not refuse a root another CPU has loaded (tlb_retire::root_unloaded)")
+    # Every CR3 load records its root for that check: the one Rust writer of
+    # a new root (`write_cr3`) and the IPI kernel-root adoption.
+    wc = re.search(r"pub\(super\) unsafe fn write_cr3\(pml4_phys: u64\) \{(.*?)\n    \}\n", src, re.S)
+    if not wc or wc.group(1).find("crate::tlb::note_loaded(pml4_phys & ADDR_MASK);") < 0 or \
+            wc.group(1).find("crate::tlb::note_loaded(pml4_phys & ADDR_MASK);") > wc.group(1).find('asm!("mov cr3'):
+        errs.append("write_cr3 does not record its root (tlb::note_loaded) before the CR3 write")
     if "destroy_user_pml4" in by:
         a, b = by["destroy_user_pml4"]
         body = src[a:b]
@@ -376,6 +384,12 @@ MUTANTS = [
     ("RootAt clear accepts the active root",
      "            if self.root == read_cr3()\n",
      "            if false\n"),
+    ("RootAt clear ignores roots loaded on other CPUs",
+     "            if !crate::tlb::root_unloaded_everywhere(self.root) {",
+     "            if false {"),
+    ("write_cr3 stops recording its root",
+     "            crate::tlb::note_loaded(pml4_phys & ADDR_MASK);\n",
+     ""),
     ("RootAt shootdown skips other CPUs",
      "            crate::tlb::flush_all_cpus_scoped(self.user_root)\n",
      "            true\n"),
