@@ -734,6 +734,7 @@ pub trait HasTarget {
     requires ms.len() > 0,
     ensures
         r < ms.len(),
+        r != 0 ==> under_spec(path@, ms@[r as int].tgt().bytes()),
         (exists|j: int| 0 <= j < ms.len() && under_spec(path@, #[trigger] ms@[j].tgt().bytes()))
             ==> under_spec(path@, ms@[r as int].tgt().bytes()),
         forall|j: int| 0 <= j < ms.len() && under_spec(path@, #[trigger] ms@[j].tgt().bytes())
@@ -767,7 +768,7 @@ pub fn covering<M: HasTarget>(path: &[u8], ms: &[M]) -> usize {
         }
         i += 1;
     }
-    best
+    best // Index zero is the no-cover fallback.
 }
 
 /// The backing path `resolve_with` returns for namespace `path` through a
