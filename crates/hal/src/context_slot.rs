@@ -4,7 +4,8 @@
 //! exists exactly when `base + len` does not wrap and its 16-byte-aligned top
 //! leaves room for the slot; the slot then lies inside the stack, is 16-byte
 //! aligned (so `ret` leaves RSP % 16 == 8 at SysV function entry) and sits
-//! exactly 16 bytes below the aligned top.
+//! exactly 16 bytes below the aligned top. The entire 16-byte window stays
+//! inside this stack, with less than one alignment unit of trailing padding.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -22,6 +23,9 @@ global size_of usize == 8;
             && (((base + len) as usize) & !15usize) >= base + 16),
         match r {
             Some(off) => off + 8 <= len
+                && off + 16 <= len && len < off + 32
+                && base + off + 16 <= usize::MAX
+                && (base + off + 8) % 16 == 8
                 && (base + off) % 16 == 0
                 && base + off + 16 == (((base + len) as usize) & !15usize),
             None => true,
