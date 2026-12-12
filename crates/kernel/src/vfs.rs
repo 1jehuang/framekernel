@@ -1089,6 +1089,33 @@ impl CowVfs {
     pub fn resolve_path(&self, cwd: &str, raw: &str, follow: bool) -> Result<String, VfsError> {
         self.canon(cwd, raw, follow)
     }
+    /// Validate a path-backed directory fd and walk its suffix in the same
+    /// namespace view. This prevents a rename between the two from making
+    /// a stale base look like a missing suffix. It does not pin the inode.
+    pub(crate) fn resolve_dirfd_path(
+        &self,
+        base: &str,
+        raw: &str,
+        follow: bool,
+    ) -> Result<String, VfsError> {
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let st = self.inner.lock();
+        let backing = Self::path_locked(&st, mounts.as_deref(), "/", base, false, true)
+            .map_err(|_| VfsError::NotDir)?;
+        if !is_proc_ns_dir(&backing) && !st.is_dir("/", &backing) {
+            return Err(VfsError::NotDir);
+        }
+        if raw.is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        let full = alloc::format!("{base}/{raw}");
+        if Self::lexical(st.links, &full) {
+            VfsState::normalize_path("/", &full)
+        } else {
+            Self::walk_locked(&st, mounts.as_deref(), "/", &full, follow)
+        }
+    }
+
     /// `lstat` mode: a final symlink is reported as `S_IFLNK | 0777`.
     pub fn lst_mode(&self, cwd: &str, raw: &str) -> Result<u32, VfsError> {
         let (mut g, p) = self.xg_at(cwd, raw, false, false)?;

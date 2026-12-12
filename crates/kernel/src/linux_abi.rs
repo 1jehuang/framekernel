@@ -1822,6 +1822,11 @@ impl ProcessContext {
             .vfs
             .resolve_path(&self.cwd, path, !nofollow)
             .map_err(|e| e.to_errno())?;
+        self.open_resolved(norm, flags, mode)
+    }
+
+    fn open_resolved(&mut self, norm: String, flags: u64, mode: u16) -> Result<usize, i64> {
+        let nofollow = flags & O_NOFOLLOW != 0;
         if nofollow
             && flags & O_PATH == 0
             && self.vfs.has_links()
@@ -3225,6 +3230,15 @@ impl ProcessContext {
                 .open_at_directory(&pin, raw, flags & O_NOFOLLOW == 0)
                 .map_err(|e| e.to_errno())?;
             return self.install_path_fd(opened, flags);
+        }
+        if flags & (O_PATH | O_TMPFILE_BIT) == 0
+            && let Some(FdEntry::File { path, .. }) = self.fd_entry(dirfd as i32 as usize)
+        {
+            let norm = self
+                .vfs
+                .resolve_dirfd_path(path, raw, flags & O_NOFOLLOW == 0)
+                .map_err(|e| e.to_errno())?;
+            return self.open_resolved(norm, flags, mode);
         }
         let base = self.rename_base(dirfd, raw)?;
         if raw.is_empty() {
@@ -10792,6 +10806,25 @@ mod tests {
         p.close_fd(fd).unwrap();
         assert_eq!(p.file_data("/", "/tmp/e").unwrap().len(), 0);
         assert_eq!(p.open_path("/tmp/missing", O_TRUNC), Err(-2));
+    }
+
+    #[test]
+    fn openat_parent_walk_distinguishes_stale_base_from_missing_child() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        p.vfs.mkdir("/", "/tmp/moving").unwrap();
+        p.vfs.write_file("/", "/tmp/keep", b"ok").unwrap();
+        let dir = p.open_path("/tmp/moving", O_DIRECTORY_FLAG).unwrap() as i64;
+        let raw = "../../../../tmp/keep";
+        assert!(p.open_at_raw(dir, raw, 0, 0).is_ok());
+        assert_eq!(p.open_at_raw(dir, "absent/../keep", 0, 0), Err(-2));
+        p.vfs
+            .rename("/", "/tmp/moving", "/tmp/moved", false)
+            .unwrap();
+        assert_eq!(p.open_at_raw(dir, raw, 0, 0), Err(-20));
+        p.vfs
+            .rename("/", "/tmp/moved", "/tmp/moving", false)
+            .unwrap();
+        assert!(p.open_at_raw(dir, raw, 0, 0).is_ok());
     }
 
     #[test]
