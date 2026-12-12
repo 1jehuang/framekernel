@@ -70,12 +70,13 @@ impl SealKey {
     }
 
     /// Per-boot root from hardware entropy (no provisioned host key).
-    pub(crate) fn from_entropy(mut next: impl FnMut() -> u64) -> Self {
-        let mut k = [0u8; 32];
-        for c in k.chunks_mut(8) {
-            c.copy_from_slice(&next().to_le_bytes());
+    /// Stop at the first missing word. Drop wipes any partial key.
+    pub(crate) fn try_from_entropy(mut next: impl FnMut() -> Option<u64>) -> Option<Self> {
+        let mut key = Self([0; 32]);
+        for chunk in key.0.chunks_mut(8) {
+            chunk.copy_from_slice(&next()?.to_le_bytes());
         }
-        Self(k)
+        Some(key)
     }
 
     /// Per-tenant sealing key: HMAC(root, "rk-snap-tenant" || tenant_le).
@@ -202,6 +203,33 @@ mod tests {
 
     fn tenant_key(root: &[u8; 32], t: u64) -> SealKey {
         k(*root).tenant(t)
+    }
+
+    #[test]
+    fn entropy_stops_at_each_missing_word() {
+        for missing in 0..4 {
+            let mut draws = 0;
+            let key = SealKey::try_from_entropy(|| {
+                draws += 1;
+                (draws != missing + 1).then_some(42)
+            });
+            assert!(key.is_none());
+            assert_eq!(draws, missing + 1);
+        }
+    }
+
+    #[test]
+    fn entropy_consumes_four_little_endian_words() {
+        let mut words = [0x0706050403020100, 1, 2, 3, 4].into_iter();
+        let key = SealKey::try_from_entropy(|| words.next()).unwrap();
+        assert_eq!(words.next(), Some(4));
+        assert_eq!(
+            key.bytes(),
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0,
+                0, 0, 0, 0
+            ]
+        );
     }
 
     #[test]
