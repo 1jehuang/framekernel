@@ -3,7 +3,7 @@
 //! Verus (root `crates/hal/verus/trap_plan.rs`): for every handler address
 //! the split gate offset recombines exactly; the IST index is at most 7 and
 //! equal to the request when in range; the gate attribute byte is a present,
-//! DPL 0, 64-bit interrupt gate (user `int n` gets #GP and IF is cleared on
+//! DPL 0, 64-bit interrupt gate with reserved bit 4 clear (user `int n` gets #GP and IF is cleared on
 //! entry); for every TSS base and 20-bit limit the descriptor round-trips the
 //! base and limit, is a present 64-bit available TSS at DPL 0, and has a zero
 //! upper reserved dword.
@@ -21,9 +21,9 @@ pub proof fn lemma_gate_type_attr()
     ensures
         GATE_TYPE_ATTR & 0x80 == 0x80,
         (GATE_TYPE_ATTR >> 5u8) & 3 == 0,
-        GATE_TYPE_ATTR & 0xF == 0xE,
+        GATE_TYPE_ATTR & 0x1F == 0xE,
 {
-    assert(0x8Eu8 & 0x80 == 0x80 && (0x8Eu8 >> 5u8) & 3 == 0 && 0x8Eu8 & 0xF == 0xE) by (bit_vector);
+    assert(0x8Eu8 & 0x80 == 0x80 && (0x8Eu8 >> 5u8) & 3 == 0 && 0x8Eu8 & 0x1F == 0xE) by (bit_vector);
 }
 }
 
