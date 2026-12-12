@@ -1,0 +1,70 @@
+/- Single-boot model of SESSION. Assume a single atomic modification order,
+   initialized at 1, no reset or other writers. A non-retry event tests the
+   current word at linearization and publishes and returns its successor on
+   success. A lost or spurious CAS publishes and returns nothing; competing
+   writes appear as separate events. Order is not caller completion order.
+   This assumes Rust/atomic refinement, not progress or tenant isolation. -/
+namespace SessionChain
+
+def cap : Nat := 2^48 - 1
+
+inductive Event where
+  | retry
+  | update
+
+def step (old : Nat) : Event → Nat × Option Nat
+  | .retry => (old, none)
+  | .update => if old < cap then (old + 1, some (old + 1)) else (old, none)
+
+/-- Chronological trace of the IDs actually returned. -/
+def run (old : Nat) : List Event → Nat × List Nat
+  | [] => (old, [])
+  | e :: es =>
+    let (next, id) := step old e
+    let (last, ids) := run next es
+    (last, id.toList ++ ids)
+
+theorem failed_cas_stutter (old : Nat) (es : List Event) :
+    run old (.retry :: es) = run old es := by simp [run, step]
+
+theorem exhausted (es : List Event) : run cap es = (cap, []) := by
+  induction es with
+  | nil => rfl
+  | cons e es ih => cases e <;> simp [run, step, ih]
+
+theorem history (es : List Event) (old : Nat) (h : old ≤ cap) :
+    let (last, ids) := run old es
+    last = old + ids.length ∧ last ≤ cap ∧
+    (old :: ids).Pairwise (· < ·) ∧ (∀ i ∈ ids, i ≤ last) := by
+  induction es generalizing old with
+  | nil => simp [run, h]
+  | cons e es ih =>
+    cases e with
+    | retry => rw [failed_cas_stutter]; exact ih old h
+    | update =>
+      by_cases lt : old < cap
+      · obtain ⟨count, bound, sorted, upper⟩ := ih (old + 1) lt
+        simp only [run, step, lt, ↓reduceIte, Option.toList_some, List.cons_append,
+          List.nil_append, List.length_cons]
+        refine ⟨by omega, bound, List.pairwise_cons.mpr ⟨?_, sorted⟩, ?_⟩
+        · intro i hi
+          rcases List.mem_cons.mp hi with rfl | hi
+          · omega
+          · exact Nat.lt_trans (Nat.lt_succ_self _) ((List.pairwise_cons.mp sorted).1 i hi)
+        · intro i hi
+          rcases List.mem_cons.mp hi with rfl | hi
+          · omega
+          · exact upper i hi
+      · have eq : old = cap := by omega
+        subst old
+        simp [exhausted]
+
+theorem from_boot (es : List Event) :
+    let (last, ids) := run 1 es
+    last = 1 + ids.length ∧ last ≤ 2^48 - 1 ∧
+    (1 :: ids).Pairwise (· < ·) ∧ (∀ i ∈ ids, i ≤ last) :=
+  history es 1 (by decide)
+
+example : run (cap - 1) [.retry, .update, .update] = (cap, [cap]) := by decide
+
+end SessionChain
