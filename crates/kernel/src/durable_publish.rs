@@ -25,10 +25,13 @@
 //! acknowledged head or one of the publishes started since then. Never a
 //! torn head or a head naming a missing/unsynced object. Once a publish is
 //! acknowledged with nothing in flight, every crash recovers exactly it
-//! (`lemma_ack_survives`).
+//! (`lemma_ack_survives`). Even unreferenced synced objects survive every
+//! later event and crash (`lemma_object_retained`).
 //!
-//! Not modelled: the `old == digest` branch that skips restaging an
-//! unchanged head, restore/`read` copying, GC (none exists), and whether
+//! Includes the unchanged-head retry after a crash, which skips staging
+//! and replacement but still syncs the head directory. Process-only failures
+//! leaving unsynced entries visible to a retry are not modelled, nor are
+//! restore/`read` copying, GC (none exists), or whether
 //! real filesystems and disk caches honour the POSIX assumptions.
 #![cfg(verus_keep_ghost)]
 #![allow(unused)]
@@ -191,8 +194,12 @@ pub open spec fn begin(s: S, d: nat) -> S {
 
 /// Execute the next step; the last one acknowledges (returns the digest).
 pub open spec fn advance(s: S) -> S {
-    let t = exec(s, publish_steps()[s.pc as int]);
-    if s.pc + 1 == publish_steps().len() {
+    // With one writer the head read before staging is still current after
+    // SyncObjDir. An identical digest goes directly to SyncHeadDir.
+    let unchanged = resolve(s.head, s) == Some((s.cur, true));
+    let pc = if s.pc == 4 && unchanged { 7nat } else { s.pc };
+    let t = exec(s, publish_steps()[pc as int]);
+    if pc + 1 == publish_steps().len() {
         S { pc: 0, busy: false, acked: Some(s.cur), inflight: Set::empty(), ..t }
     } else {
         S { pc: s.pc + 1, ..t }
@@ -305,6 +312,19 @@ pub open spec fn reach(evs: Seq<Ev>) -> S
     if evs.len() == 0 { init() } else { next(reach(evs.drop_last()), evs.last()) }
 }
 
+/// An unchanged-head retry acknowledges without replacing the inode, even
+/// if a crash installed this digest before the previous writer could ack.
+pub proof fn lemma_retry(s: S, pick: Set<nat>)
+    requires inv(s), s.busy, s.pc == 4, resolve(s.head, s) == Some((s.cur, true)),
+    ensures
+        !advance(s).busy, advance(s).acked == Some(s.cur), advance(s).inflight.is_empty(),
+        advance(s).head == s.head, crash_rec(advance(s), pick, 0) == Rec::Got(s.cur),
+{
+    lemma_next_inv(s, Ev::Step);
+    lemma_crash_good(advance(s), pick, 0);
+    assert(advance(s).inflight =~= Set::<nat>::empty());
+}
+
 /// Any history of publishes, steps and crashes keeps every crash recoverable.
 pub proof fn lemma_trace(evs: Seq<Ev>, pick: Set<nat>, ph: nat)
     requires valid(evs), ph <= reach(evs).hpend.len(),
@@ -329,6 +349,31 @@ pub proof fn lemma_ack_survives(evs: Seq<Ev>, pick: Set<nat>, ph: nat, a: nat)
 {
     lemma_trace(evs, pick, ph);
     assert(!reach(evs).inflight.contains(a));
+}
+
+/// With no GC, even an orphan left by an interrupted publication remains
+/// available for deduplication. Empty pick counts only guaranteed links.
+pub proof fn lemma_object_retained(s: S, e: Ev, d: nat, pick: Set<nat>)
+    requires
+        inv(s), enabled(s, e),
+        dobjs(s, Set::empty()).contains_key(d),
+    ensures
+        dobjs(next(s, e), pick).contains_key(d),
+        dobjs(next(s, e), pick)[d],
+{
+    lemma_next_inv(s, e);
+    assert(s.objs.contains_key(d) || (s.ocur_synced && s.cur == d));
+    let t = next(s, e);
+    match e {
+        Ev::Begin(_) => {},
+        Ev::Step => {
+            if s.pc == 3 {
+                assert(s.objs.union_prefer_right(s.opend) =~= s.objs);
+            }
+        },
+        Ev::Crash(_, _) => {},
+    }
+    assert(t.objs.contains_key(d) || (t.ocur_synced && t.cur == d));
 }
 
 } // verus!
