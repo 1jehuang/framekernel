@@ -13,6 +13,7 @@
 //! - for ANY digest function (colliding or not) and intern histories of ANY
 //!   length, every cached entry keeps the bytes it was first stored with
 //!   (shared blobs are immutable), every entry is keyed by its own digest,
+//!   only newly stored bytes consume the shared budget,
 //!   and every handle `intern` returns holds exactly the requested bytes.
 //!   A lookup by digest therefore returns exactly the stored bytes, and dedup
 //!   never aliases distinct contents, across tenants or otherwise.
@@ -76,6 +77,20 @@ pub open spec fn keyed(dig: spec_fn(Seq<u8>) -> int, c: Cache) -> bool {
 /// `b` extends `a` without changing any stored bytes.
 pub open spec fn stable(a: Cache, b: Cache) -> bool {
     forall|d: int| #[trigger] a.m.contains_key(d) ==> b.m.contains_key(d) && b.m[d] == a.m[d]
+}
+
+/// A tenant cannot drain the shared budget by replaying hits or rejected
+/// requests. Conversely, each new entry consumes its full byte length.
+pub proof fn lemma_exact_charge(dig: spec_fn(Seq<u8>) -> int, c: Cache, max: int, data: Seq<u8>)
+    ensures ({
+        let next = step(dig, c, max, data).0;
+        if !c.m.contains_key(dig(data)) && c.total + data.len() <= max {
+            next.total == c.total + data.len() && next.m == c.m.insert(dig(data), data)
+        } else {
+            next == c
+        }
+    }),
+{
 }
 
 /// One step: a returned handle is exactly the request, keys stay digests of
