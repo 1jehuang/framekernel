@@ -1696,6 +1696,38 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             );
         }
 
+        // P0.5 #DB on kernel entry (CVE-2018-8897 class): Ring 3 single-steps
+        // into SYSCALL, `mov ss` + SYSCALL, `mov ss` + INT3 and `mov ss` +
+        // INT1. The kernel must neither fault nor run on the user's stack.
+        {
+            let (db_ok, db_rsp) = hal::trap::db_ring0_selftest();
+            kprintln!(
+                "[rust-kernel] P0.5 #DB Ring 0 drop: ok={db_ok} (single-stepped jmp to an entry, taken on IST1 rsp={db_rsp:#x})"
+            );
+            assert!(db_ok, "P0.5: Ring 0 #DB not dropped on IST1");
+            static DB_ELF: &[u8] = include_bytes!("../../../target/usertest-db-entry.elf");
+            let loaded = elf::load_elf64(DB_ELF).expect("P0.5: db ELF");
+            linux_abi::set_current_process_kind(SELF_TEST, linux_abi::ProcessContext::new(
+                46,
+                vfs::CowVfs::new(64 * 1024),
+            ));
+            let (k0, e0) = hal::trap::db_entry_counts();
+            let status = hal::syscall::enter_user_mode(
+                loaded.entry_rip,
+                loaded.user_rsp,
+                linux_abi::handle_syscall,
+            );
+            elf::unload_elf(loaded);
+            let _ = linux_abi::take_current_process();
+            let (k1, e1) = hal::trap::db_entry_counts();
+            kprintln!(
+                "[rust-kernel] P0.5 #DB entry: status={status} kernel_db={} entry_db_dropped={}",
+                k1 - k0,
+                e1 - e0
+            );
+            assert_eq!(status, 0, "P0.5: #DB entry step {status} failed");
+        }
+
         // P0.5/SMP3: `resume_user` enters Ring 3 at a full register image in
         // an explicit PML4 (the AP scheduler's entry), with plan_sysret's
         // validation: a rejected image must return -EINVAL without entering.

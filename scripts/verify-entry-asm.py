@@ -297,7 +297,7 @@ class St:
 # on (K/KSTK/TS), the static EntryCpu slot (EC), and Rust-reference arguments
 # (FX: &FxState, IMG: &PreemptFrame) which live in caller frames or statics
 # above the callee's stack pointer, never in the area the stub carves below it.
-SEPARATE = {"K", "KSTK", "TS", "EC", "FX", "IMG", "TRAPSTK"}
+SEPARATE = {"K", "KSTK", "TS", "EC", "FX", "IMG", "TRAPSTK", "R0"}
 
 
 def root(st, b):
@@ -381,6 +381,12 @@ def size_of(op):
 #   ax_rdmsr        rdmsr IA32_GS_BASE only: EDX:EAX = active GS.base
 #   ax_exit         iretq/sysretq end the path; the contract (`post`) checks
 #                   the frame/registers they consume (SDM IRET, SYSRET)
+#   ax_db_rsp0      isr_db only: the qword at TS+24 (IST1 slot block word 3)
+#                   is this CPU's TSS.RSP0 value R0, a distinct TSS stack with
+#                   the same premises as TS (16-aligned, frame page and slot
+#                   block mapped in the KPTI shadow); while Ring 3 runs the
+#                   CPU would push its frame at R0-40, so that area is free.
+#                   Premise checked in the source by `ts_axiom_premises`.
 # ---------------------------------------------------------------------------
 KPTI_PLAN_RS = src("crates/hal/src/kpti_plan.rs")
 KPTI_SLOT_BYTES = int(re.search(r"const KPTI_SLOT_BYTES: u64 = (\d+);", TRAP_RS).group(1))
@@ -420,6 +426,18 @@ def ts_axiom_premises():
     for n in re.findall(r"(?:tss_slot|ap_stack_slots)\([^;]*?,\s*(\w+),?\s*\)", TRAP_RS, re.S):
         if n != "KPTI_SLOT_BYTES":
             bad.append(f"TSS slot computed with slot size {n}, not KPTI_SLOT_BYTES")
+    # ax_db_rsp0: IST1 slot word 3 holds exactly that CPU's RSP0 slot, written
+    # next to every proved slot record, and #DB is gated on IST1.
+    pub = re.search(r"fn publish_db_rsp0\(slots: \(u64, u64, u64\)\) \{(.*?)\n    \}", TRAP_RS, re.S)
+    if not pub or "(slots.0 as *mut u64).add(3).write_volatile(slots.1)" not in pub.group(1):
+        bad.append("publish_db_rsp0 does not store slots.1 (RSP0) into IST1 slot word 3")
+    if TRAP_RS.count("record_slots(0, slots);\n            publish_db_rsp0(slots);") != 1 or \
+            TRAP_RS.count("record_slots(index, slots);\n            publish_db_rsp0(slots);") != 1:
+        bad.append("publish_db_rsp0 is not called with every proved slot record (BSP and AP)")
+    if not re.search(r"IDT\.0\[1\] =\s*IdtEntry::interrupt_gate\(isr_db as \*const \(\) as usize, DOUBLE_FAULT_IST_INDEX\);", TRAP_RS):
+        bad.append("#DB gate is not isr_db on IST1")
+    if KPTI_SLOT_BYTES < 32:
+        bad.append("IST1 slot block has no word 3 for the RSP0 value")
     if KPTI_SLOT_BYTES < 16 or KPTI_SLOT_BYTES % 16:
         bad.append(f"KPTI_SLOT_BYTES={KPTI_SLOT_BYTES} cannot hold the CR3 pair 16-aligned")
     return bad
@@ -435,6 +453,11 @@ def ts_span(st, b, off):
         hi += up
         b = par
     return lo, hi
+
+
+def ax_db_rsp0(st):
+    st.align["R0"] = 16
+    return P("R0", 0)
 
 
 def ax_trap_entry(st, frame_off):
@@ -489,9 +512,9 @@ class Checker:
     def mapped_check(s, st, a, op):
         if st.cr3 == "K" or st.facts.get(("kpti_off",)) is True or a[0] == "gs":
             return
-        if a[0] == "G" or root(st, a[0]) not in ("TS", "EC"):
+        if a[0] == "G" or root(st, a[0]) not in ("TS", "EC", "R0"):
             raise Fail(f"`{op}` touches {a[0]!r} under the {st.cr3} CR3 (not mapped in the KPTI shadow)")
-        if root(st, a[0]) == "TS":
+        if root(st, a[0]) in ("TS", "R0"):
             lo, hi = ts_span(st, a[0], a[1])
             if lo < -ENTRY_FRAME_MAX or hi + 8 > KPTI_SLOT_BYTES:
                 raise Fail(f"`{op}` at TS{lo:+#x}..{hi:+#x} under the {st.cr3} CR3 is outside the "
@@ -516,6 +539,8 @@ class Checker:
         if a[0] == "G":
             return ("glob", a[1])
         k = (a[0], a[1])
+        if s.spec.get("rsp0_slot") and k == ("TS", 24) and size == 8 and k not in st.mem:
+            return ax_db_rsp0(st)
         if k in st.mem and st.mem[k][0] == size:
             return st.mem[k][1]
         if k in st.mem or any(not disjoint(st, (a[0], a[1], size), r) for r in st.killed):
@@ -699,6 +724,11 @@ class Checker:
                         # to rk_kpti_ring0_fatal (Ring 0 under a user root).
                         pc = nxt
                         continue
+                    if mn == "jmp" and tgt not in s.idx and s.spec.get("tail"):
+                        need(s.spec["tail"] in CALLNAME.get(tgt, ""),
+                             f"tail jump to {CALLNAME.get(tgt, hex(tgt))}, not {s.spec['tail']}")
+                        s.end(st, "tailjmp")
+                        break
                     if tgt not in s.idx:
                         raise Fail(f"jump to {tgt:#x} outside the stub")
                     if mn == "jmp":
@@ -832,7 +862,7 @@ class Checker:
         if k[0] == "cs":
             # `test byte [frame.cs], 3`: zero = Ring 0 interrupted/resumed
             st.ring3 = not v
-            if st.cr3 == "E":
+            if st.cr3 == "E" and not s.spec.get("cs_keeps_cr3"):
                 st.cr3 = "U" if st.ring3 else "K"
                 st.cr3_entry = st.cr3
         if k[0] == "cr3_untagged":
@@ -1182,6 +1212,38 @@ def trap_spec(name, errcode, smap, slots):
                 global_writes=set(), cr3_exit=cr3_exit)
 
 
+def db_spec(smap, slots):
+    """isr_db (#DB on IST1): Ring 3 frames are moved to the RSP0 stack and
+    continue in isr_exc_db (whose own trap contract then applies, with TS =
+    R0); Ring 0 #DBs are dropped (paranoid CR3, GS untouched) or, at the
+    stub's own first instruction, end in a noreturn kill on the RSP0 stack
+    with a kernel GS."""
+    spec = trap_spec("isr_db", False, smap, slots)
+    base_post, base_cr3 = spec["post"], spec["cr3_exit"]
+
+    def post(st, how):
+        if how != "tailjmp":
+            return base_post(st, how)
+        need(st.r["rsp"] == P("R0", -40), f"tail RSP={st.r['rsp']!r} is not the relocated frame R0-40")
+        for i in range(5):
+            v = st.mem.get(("R0", -40 + 8 * i), (0, None))
+            need(v == (8, ("ld", "TS", -40 + 8 * i, 8, 0)), f"relocated frame word {i} = {v!r}")
+        for r in GPR:
+            if r != "rsp":
+                need(st.r[r] == f"i_{r}", f"{r}={st.r[r]!r} not restored before the tail jump")
+        need((st.gs, st.kgs) == ("G0", "K0"), "GS pair changed before the tail jump")
+
+    def cr3_exit(st, how):
+        if how == "tailjmp":
+            return "E"  # untouched: isr_exc_db's own KPTI entry switches
+        return base_cr3(st, how)
+
+    spec.update(post=post, cr3_exit=cr3_exit, exits={"iretq", "noreturn-call", "tailjmp"},
+                kbases={"TS", "R0"}, paranoid=True, cs_keeps_cr3=True, rsp0_slot=True,
+                tail="isr_exc_db")
+    return spec
+
+
 # --------------------------------------------------------------- driver ---
 def compare_source(name, text, insns):
     srcins, _ = naked_src(text, name)
@@ -1266,6 +1328,13 @@ MUTANTS = [
     ("XSAVE: parent FP state not saved", "enter_user_trampoline", _drop(lambda t: t.startswith("xsave64"))),
     ("KPTI: trap CR3 from user slot", "isr_tlb_shootdown", _sub("mov    rax,QWORD PTR [rsp+0x30]", "mov    rax,QWORD PTR [rsp+0x38]")),
     ("KPTI: user-CR3 load beyond the TSS slot block (unmapped)", "isr_tlb_shootdown", _sub("mov    rax,QWORD PTR [rsp+0x30]", "mov    rax,QWORD PTR [rsp+0x50]")),
+    # #DB on IST1 (CVE-2018-8897 class)
+    ("#DB: relocated frame misses RFLAGS", "isr_db", _drop(lambda t: t.startswith("mov    QWORD PTR [rax-0x18],rcx"))),
+    ("#DB: Ring 3 RAX not restored", "isr_db", _drop(lambda t: t.startswith("pop    rax"), 0)),
+    ("#DB: frame moved to the IST1 slot block (not RSP0)", "isr_db", _sub("mov    rax,QWORD PTR [rsp+0x50]", "lea    rax,[rsp+0x38]")),
+    ("#DB: Ring 0 drop exits on the wrong CR3", "isr_db", _drop(lambda t: t.startswith("mov    cr3"), 1)),
+    ("#DB: nested kill without a kernel GS", "isr_db", _drop(lambda t: t == "swapgs")),
+    ("#DB: Ring 0 drop clobbers RAX", "isr_db", _drop(lambda t: t.startswith("pop    rax"), 1)),
     ("KPTI: user-CR3 store below the mapped frame page", "isr_tlb_shootdown",
      lambda ins: ins[:1] + [(ins[1][0], "mov    QWORD PTR [rsp-0x120],rax")] + ins[1:]),
 ]
@@ -1278,6 +1347,12 @@ PREMISE_MUTANTS = [
     ("AP NMI IST written from a raw stack address", "TRAP_RS",
      "(*tss).ist[(NMI_IST_INDEX - 1) as usize] = slots.2;", "(*tss).ist[(NMI_IST_INDEX - 1) as usize] = top(2);"),
     ("TSS slot sized by a non-KPTI constant", "TRAP_RS", "IST_PAGES * 4096, KPTI_SLOT_BYTES)", "IST_PAGES * 4096, 24)"),
+    ("#DB: IST1 slot word 3 holds the IST1 value, not RSP0", "TRAP_RS",
+     "add(3).write_volatile(slots.1)", "add(3).write_volatile(slots.0)"),
+    ("#DB: AP never publishes its RSP0", "TRAP_RS",
+     "record_slots(index, slots);\n            publish_db_rsp0(slots);", "record_slots(index, slots);"),
+    ("#DB: gate without IST", "TRAP_RS",
+     "interrupt_gate(isr_db as *const () as usize, DOUBLE_FAULT_IST_INDEX)", "interrupt_gate(isr_db as *const () as usize, 0)"),
 ]
 
 
@@ -1375,6 +1450,8 @@ def main():
     fails, total = 0, 0
 
     def jobs_for(stub):
+        if stub == "isr_db":
+            return db_spec(smap, slots), TRAP_RS
         if stub.startswith("isr_"):
             err = has_err(stub)
             return trap_spec(stub, err, smap, slots), TRAP_RS
@@ -1393,10 +1470,12 @@ def main():
             ("enter_user_trampoline", SYSCALL_RS, trampoline_spec("enter_user_trampoline")),
             ("resume_user_trampoline", SYSCALL_RS, trampoline_spec("resume_user_trampoline"))]
     for n in sorted(fns):
-        if n.startswith("isr_"):
+        if n == "isr_db":
+            jobs.append((n, TRAP_RS, db_spec(smap, slots)))
+        elif n.startswith("isr_"):
             err = has_err(n)
             jobs.append((n, TRAP_RS, trap_spec(n, err, smap, slots)))
-    need(set(fns) >= {"syscall_entry", "iret_resume", "exit_to_kernel", "isr_nmi"}, "stubs missing from PDB")
+    need(set(fns) >= {"syscall_entry", "iret_resume", "exit_to_kernel", "isr_nmi", "isr_db"}, "stubs missing from PDB")
     for name, text, spec in jobs:
         try:
             compare_source(name, text, fns[name])

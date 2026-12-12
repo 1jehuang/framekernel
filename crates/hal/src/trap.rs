@@ -700,6 +700,173 @@ pub(crate) mod x86_64 {
         );
     }
 
+    /// Ring 0 #DBs dropped by `isr_db` (a held single-step delivered at the
+    /// first instruction of an entry, CVE-2018-8897 class).
+    pub(super) static DB_RING0_DROPPED: AtomicU64 = AtomicU64::new(0);
+    /// RIP and RSP of the most recent dropped Ring 0 #DB (selftest evidence).
+    pub(super) static DB_RING0_LAST_RIP: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DB_RING0_LAST_RSP: AtomicU64 = AtomicU64::new(0);
+    /// #DBs that nested at `isr_db`'s own first instruction (the outer Ring 3
+    /// frame was overwritten on IST1): the task is killed.
+    pub(super) static DB_LOST_USER: AtomicU64 = AtomicU64::new(0);
+
+    /// IST1 slot block word 3 (`[kcr3][ucr3][restore][rsp0]`): this CPU's
+    /// TSS.RSP0 value, so `isr_db` can move a Ring 3 frame to the RSP0 stack
+    /// under any CR3 (the IST1 top page is mapped in the KPTI shadow).
+    fn publish_db_rsp0(slots: (u64, u64, u64)) {
+        // SAFETY: `slots.0` is this CPU's IST1 TSS value from the Verus
+        // `tss_slot`/`ap_stack_slots` plan: a 16-aligned address with a
+        // KPTI_SLOT_BYTES (32) block above it inside that stack, of which
+        // words 0-2 are the CR3 pair and the paranoid restore slot. Word 3 is
+        // written only here, before the TSS is loaded.
+        unsafe { (slots.0 as *mut u64).add(3).write_volatile(slots.1) };
+    }
+
+    /// #DB on IST1 (shared with #DF, which never returns). A #DB that MOV SS
+    /// / POP SS held over SYSCALL, INT n or a faulting instruction is
+    /// delivered at CPL 0 at the first instruction of that entry, before
+    /// `syscall_entry` switches off the user RSP and before any `swapgs`
+    /// (CVE-2018-8897). Data breakpoints are never armed (`debugreg`) and the
+    /// kernel never runs with TF (IA32_FMASK, interrupt gates), so every
+    /// Ring 0 #DB is such a held trap: it is dropped (TF cleared in the
+    /// frame) without touching GS. A Ring 3 #DB is moved, frame and RAX, to
+    /// the top of the RSP0 stack (empty while Ring 3 runs, the same place the
+    /// CPU would have pushed it) and continues in the ordinary
+    /// `isr_exc_db` path. A #DB at this stub's own first instruction means
+    /// the held trap overwrote an outer Ring 3 frame on IST1: that task is
+    /// killed from the RSP0 stack. Checked by `scripts/verify-entry-asm.py`.
+    #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
+    unsafe extern "sysv64" fn isr_db() {
+        naked_asm!(
+            "test byte ptr [rsp + 8], 3",
+            "jz 20f",
+            // Ring 3, any CR3: touch only this IST1 top page and the RSP0
+            // top page (both mapped in the KPTI shadow tables).
+            "push rax",
+            "push rcx",
+            "mov rax, qword ptr [rsp + 80]",
+            "mov rcx, qword ptr [rsp + 16]",
+            "mov qword ptr [rax - 40], rcx",
+            "mov rcx, qword ptr [rsp + 24]",
+            "mov qword ptr [rax - 32], rcx",
+            "mov rcx, qword ptr [rsp + 32]",
+            "mov qword ptr [rax - 24], rcx",
+            "mov rcx, qword ptr [rsp + 40]",
+            "mov qword ptr [rax - 16], rcx",
+            "mov rcx, qword ptr [rsp + 48]",
+            "mov qword ptr [rax - 8], rcx",
+            "mov rcx, qword ptr [rsp + 8]",
+            "mov qword ptr [rax - 48], rcx",
+            "mov rcx, qword ptr [rsp]",
+            "lea rsp, [rax - 48]",
+            "pop rax",
+            "jmp {exc_db}",
+            "20:",
+            kpti_paranoid_enter!(noerr),
+            "push rax",
+            "lea rax, [rip + {me}]",
+            "cmp qword ptr [rsp + 8], rax",
+            "je 30f",
+            "mov rax, qword ptr [rsp + 8]",
+            "mov qword ptr [rip + {last_rip}], rax",
+            "mov qword ptr [rip + {last_rsp}], rsp",
+            "lock inc qword ptr [rip + {dropped}]",
+            "mov rax, qword ptr [rsp + 24]",
+            "btr rax, 8",
+            "mov qword ptr [rsp + 24], rax",
+            "pop rax",
+            kpti_paranoid_iretq!(),
+            "30:",
+            "pop rax",
+            "mov rax, qword ptr [rsp + 64]",
+            "lea rsp, [rax - 16]",
+            "cmp byte ptr [rip + {smap}], 0",
+            "je 90f",
+            "clac",
+            "90:",
+            // Paranoid GS (as #DF): the outer entry never reached its swapgs.
+            "mov ecx, 0xC0000101",
+            "rdmsr",
+            "shl rdx, 32",
+            "or rax, rdx",
+            "lea rcx, [rip + {slots}]",
+            "sub rax, rcx",
+            "cmp rax, {bytes}",
+            "jb 1f",
+            "swapgs",
+            "1:",
+            "cld",
+            "call {lost}",
+            "ud2",
+            exc_db = sym isr_exc_db,
+            me = sym isr_db,
+            last_rip = sym DB_RING0_LAST_RIP,
+            last_rsp = sym DB_RING0_LAST_RSP,
+            dropped = sym DB_RING0_DROPPED,
+            smap = sym crate::uaccess::SMAP_ACTIVE,
+            slots = sym crate::syscall::x86_64::ENTRY_CPU,
+            bytes = const crate::syscall::x86_64::ENTRY_CPU_BYTES,
+            lost = sym db_lost_user_frame,
+        );
+    }
+
+    /// `isr_db` nested at its own entry: the interrupted Ring 3 context is
+    /// gone. Kill the current task (as an uncatchable SIGKILL) from the RSP0
+    /// stack with the kernel GS live, like a fatal Ring 3 #GP.
+    extern "sysv64" fn db_lost_user_frame() -> ! {
+        DB_LOST_USER.fetch_add(1, Ordering::AcqRel);
+        kprintln!("[rust-kernel] #DB nested at its IST entry: Ring 3 frame lost, SIGKILL");
+        crate::syscall::x86_64::kill_current_from_trap(9);
+        let code = USER_FAULT_EXIT_CODE.load(Ordering::Acquire);
+        crate::syscall::x86_64::terminate_user_from_trap(if code != 0 { code } else { 137 })
+    }
+
+    /// Ring 0 selftest of `isr_db`'s drop path: single-step a `jmp` to
+    /// `isr_spurious` (an entry's first instruction) with IF clear, the way a
+    /// held trap lands there. Returns `(dropped on IST1 at that RIP, RSP)`.
+    pub fn db_ring0_selftest() -> (bool, u64) {
+        let n0 = DB_RING0_DROPPED.load(Ordering::Acquire);
+        // SAFETY: Ring 0. A five-word iret frame back to label 2 (current
+        // SS/RSP/RFLAGS/CS) is pushed on this stack, TF is set with IF clear,
+        // and `jmp isr_spurious` traps at isr_spurious's first instruction:
+        // `isr_db` drops the #DB (clearing TF) and resumes there, and
+        // isr_spurious's `iretq` consumes the frame, restoring RSP and the
+        // original RFLAGS. No memory other than that frame is written.
+        unsafe {
+            asm!(
+                "pushfq",
+                "pop {f}",
+                "cli",
+                "mov {s}, rsp",
+                "mov {t:x}, ss",
+                "push {t}",
+                "push {s}",
+                "push {f}",
+                "mov {t:x}, cs",
+                "push {t}",
+                "lea {t}, [rip + 2f]",
+                "push {t}",
+                "pushfq",
+                "or qword ptr [rsp], 0x100",
+                "popfq",
+                "jmp {spurious}",
+                "2:",
+                f = out(reg) _,
+                s = out(reg) _,
+                t = out(reg) _,
+                spurious = sym isr_spurious,
+            );
+        }
+        let rip = DB_RING0_LAST_RIP.load(Ordering::Acquire);
+        let rsp = DB_RING0_LAST_RSP.load(Ordering::Acquire);
+        let ist1 = STACK_SLOTS[0][0].load(Ordering::Acquire);
+        let ok = DB_RING0_DROPPED.load(Ordering::Acquire) == n0 + 1
+            && rip == isr_spurious as *const () as u64
+            && rsp + 48 == ist1;
+        (ok, rsp)
+    }
+
     /// Whether `rsp` lies inside the NMI IST stack whose top is `top`
     /// (above its guard page).
     pub(crate) const fn on_nmi_stack(rsp: u64, top: u64) -> bool {
@@ -785,6 +952,7 @@ pub(crate) mod x86_64 {
             (*tss).rsp[0] = slots.1;
             (*tss).ist[(NMI_IST_INDEX - 1) as usize] = slots.2;
             record_slots(index, slots);
+            publish_db_rsp0(slots);
             AP_NMI_TOP[index].store(top(2), Ordering::Release);
             let gdt = &raw mut AP_GDT[index];
             let (lo, hi) =
@@ -1692,6 +1860,7 @@ pub(crate) mod x86_64 {
             TSS.rsp[0] = slots.1;
             TSS.ist[(NMI_IST_INDEX - 1) as usize] = slots.2;
             record_slots(0, slots);
+            publish_db_rsp0(slots);
 
             let tss_addr = &raw const TSS as u64;
             let tss_limit = (core::mem::size_of::<Tss64>() - 1) as u64;
@@ -1728,6 +1897,10 @@ pub(crate) mod x86_64 {
             for (vector, entry) in extra_exception_entries() {
                 IDT.0[vector as usize] = IdtEntry::interrupt_gate(entry, 0);
             }
+            // #DB on IST1 (CVE-2018-8897 class); `isr_exc_db` stays the
+            // Ring 3 continuation that `isr_db` jumps to.
+            IDT.0[1] =
+                IdtEntry::interrupt_gate(isr_db as *const () as usize, DOUBLE_FAULT_IST_INDEX);
             IDT.0[2] = IdtEntry::interrupt_gate(isr_nmi as *const () as usize, NMI_IST_INDEX);
             IDT.0[3] = IdtEntry::interrupt_gate(isr_breakpoint as *const () as usize, 0);
             IDT.0[8] = IdtEntry::interrupt_gate(
@@ -2062,6 +2235,30 @@ pub fn nmi_gs_counts() -> (u64, u64, u64, u64) {
     }
     #[allow(unreachable_code)]
     (0, 0, 0, 0)
+}
+
+/// `(Ring 0 #DBs taken, of those dropped at an entry stub's first
+/// instruction)`: the CVE-2018-8897 class evidence.
+pub fn db_entry_counts() -> (u64, u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        use core::sync::atomic::Ordering::Acquire;
+        return (
+            x86_64::DB_RING0_DROPPED.load(Acquire) + x86_64::DB_LOST_USER.load(Acquire),
+            x86_64::DB_RING0_DROPPED.load(Acquire),
+        );
+    }
+    #[allow(unreachable_code)]
+    (0, 0)
+}
+
+/// `isr_db` Ring 0 drop selftest: `(ok, RSP in the stub)` (see
+/// `x86_64::db_ring0_selftest`).
+pub fn db_ring0_selftest() -> (bool, u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::db_ring0_selftest();
+    #[allow(unreachable_code)]
+    (false, 0)
 }
 
 /// `(APs with a private TSS/IST, NMI gate selftest ok on the caller)`.
