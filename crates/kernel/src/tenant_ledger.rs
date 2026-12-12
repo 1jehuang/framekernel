@@ -300,9 +300,20 @@ impl Drop for MountCharge {
     }
 }
 
+// Parallel host tests share the emulated CPU. Isolate the mount lifetime
+// regression without changing that CPU's domain for the other threads.
+#[cfg(all(test, not(kani)))]
+std::thread_local! {
+    static TEST_MOUNT_OWNER: core::cell::Cell<Option<u8>> = const { core::cell::Cell::new(None) };
+}
+
 /// Tenant of the running CPU. Kani harnesses of mount tables run as the
 /// kernel (untracked) so they need no per-CPU HAL state.
 fn owner() -> u8 {
+    #[cfg(all(test, not(kani)))]
+    if let Some(t) = TEST_MOUNT_OWNER.get() {
+        return t;
+    }
     #[cfg(kani)]
     return 0;
     #[cfg(not(kani))]
@@ -361,9 +372,13 @@ mod tests {
     /// drop after `destroy` (teardown raced the drop) never underflows.
     #[test]
     fn every_exit_path_releases_mount_charge() {
+        #[cfg(not(kani))]
+        TEST_MOUNT_OWNER.set(Some((TENANTS - 1) as u8));
         let t = owner();
         let base = TENANTS_LEDGER.stats(t, Kind::Mounts).0;
         let c = MountCharge::new(3);
+        #[cfg(not(kani))]
+        assert_eq!(TENANTS_LEDGER.stats(t, Kind::Mounts).0, base + 3);
         drop(c); // cancel
         assert_eq!(TENANTS_LEDGER.stats(t, Kind::Mounts).0, base);
         let r = std::panic::catch_unwind(|| {
@@ -375,7 +390,11 @@ mod tests {
         let mut c = MountCharge::new(4);
         let k = c.clone();
         c.sync(1);
+        #[cfg(not(kani))]
+        assert_eq!(TENANTS_LEDGER.stats(t, Kind::Mounts).0, base + 5);
         drop((c, k));
+        #[cfg(not(kani))]
+        TEST_MOUNT_OWNER.set(None);
         assert_eq!(TENANTS_LEDGER.stats(t, Kind::Mounts).0, base);
         // Teardown first, then the late drop: no wrap.
         let l = TenantLedger::new();
