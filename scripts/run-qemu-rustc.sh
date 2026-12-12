@@ -29,6 +29,8 @@ fi
 [[ -n "${RK_COST:-}" ]] && features+=(--features cost)
 # RK_LEASES=1: THREAD-SMP thread leases (scripts/run-qemu-smp4-leases.sh).
 [[ -n "${RK_LEASES:-}" ]] && features+=(--features thread-leases)
+# Match run-qemu.sh so FEATURES=hal/form-leaf tests the linked kernel here too.
+[[ -n "${FEATURES:-}" ]] && features+=(--features "$FEATURES")
 # RK_ACCEL: QEMU accelerator args (scripts/cost-run.sh uses TCG -icount for
 # deterministic instruction counts).
 read -r -a accel <<< "${RK_ACCEL:--enable-kvm -cpu host}"
