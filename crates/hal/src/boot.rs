@@ -177,8 +177,9 @@ pub fn efi_map_count(
         match r {
             Some(off) => off as int == i as int * desc_size as int
                 && off as int + desc_min as int <= map_size as int
-                && map_size <= buf_len,
-            None => true,
+                && map_size <= buf_len && desc_size > 0 && desc_size >= desc_min,
+            None => map_size > buf_len || desc_size < desc_min || desc_size == 0
+                || i as int * desc_size as int + desc_min as int > map_size as int,
         },
 ))]
 pub fn efi_desc_offset(
@@ -192,6 +193,11 @@ pub fn efi_desc_offset(
         return None;
     }
     if i > map_size / desc_size {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(i as int * desc_size as int > map_size as int) by (nonlinear_arith)
+                requires i > map_size / desc_size, desc_size > 0;
+        }
         return None;
     }
     #[cfg(verus_keep_ghost)]
@@ -204,6 +210,30 @@ pub fn efi_desc_offset(
         return None;
     }
     Some(off)
+}
+
+// Compose the two production calls in the loader's read_desc closure.
+// The descriptor prefix is nonempty (size_of::<EfiMemoryDescriptor>()).
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
+#[verus_spec(requires minimum > 0,)]
+fn verify_descriptor_domain(
+    bytes: usize,
+    capacity: usize,
+    stride: usize,
+    minimum: usize,
+    version: u32,
+    i: usize,
+) {
+    if let Some(count) = efi_map_count(bytes, capacity, stride, minimum, version) {
+        let offset = efi_desc_offset(bytes, capacity, stride, minimum, i);
+        proof! {
+            assert(i < count <==> i as int * stride + minimum <= bytes) by (nonlinear_arith)
+                requires count == bytes / stride, bytes % stride == 0,
+                    stride >= minimum, minimum > 0;
+            assert(offset.is_some() <==> i < count);
+        }
+    }
 }
 
 /// Inclusive page indices. Page units permit the top physical page without
@@ -345,7 +375,8 @@ pub const fn efi_conventional_nonruntime(ty: u32, attributes: u64) -> bool {
         match r {
             Some((s, l)) => conventional && s == start && l as int == pages as int * 4096
                 && l > 0 && s % 4096 == 0 && s as int + l as int <= u64::MAX as int,
-            None => true,
+            None => !conventional || pages == 0 || start % 4096 != 0
+                || start as int + pages as int * 4096 > u64::MAX as int,
         },
 ))]
 pub fn efi_usable(conventional: bool, start: u64, pages: u64) -> Option<(u64, u64)> {
@@ -372,7 +403,7 @@ pub const MAX_CONFIG_TABLES: usize = 1024;
 /// Entries to scan: `min(n, MAX_CONFIG_TABLES)`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r <= n && r <= MAX_CONFIG_TABLES && (n <= MAX_CONFIG_TABLES ==> r == n),
+    ensures r == (if n <= MAX_CONFIG_TABLES { n } else { MAX_CONFIG_TABLES }),
 ))]
 pub fn config_table_count(n: usize) -> usize {
     if n > MAX_CONFIG_TABLES {
@@ -723,7 +754,17 @@ mod mem_quota_tests {
         ] {
             assert_eq!(efi_map_count(bytes, capacity, stride, 40, 1), None);
         }
-        // In bounds.
+        // Complete prefixes are accepted up to and including the last byte.
+        for stride in [40, 48, 64] {
+            let count = efi_map_count(3 * stride, 192, stride, 40, 1).unwrap();
+            for i in 0..=count {
+                assert_eq!(
+                    efi_desc_offset(3 * stride, 192, stride, 40, i),
+                    (i < count).then_some(i * stride)
+                );
+            }
+        }
+        assert_eq!(config_table_count(usize::MAX), MAX_CONFIG_TABLES);
         assert_eq!(efi_desc_offset(96, 4096, 48, 40, 1), Some(48));
         // Index past the map, map larger than the buffer, short descriptors.
         assert_eq!(efi_desc_offset(96, 4096, 48, 40, 2), None);
