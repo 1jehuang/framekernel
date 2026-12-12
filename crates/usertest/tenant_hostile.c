@@ -274,7 +274,7 @@ static void case_rename_race(void) {
        resolves `..` to ENOTDIR instead of following the inode (Linux: the
        own-root file stays reachable). That denies more than Linux, so it is
        counted, not failed; any success or other errno on A's file fails. */
-    int leaks = 0, own = 0, stale = 0;
+    int foreign_open = 0, foreign_errno = 0, own_error = 0, own = 0, stale = 0;
     for (int i = 0; i < 400; i++) {
         const char *up[] = {"../../../../../th_a_after", "../../th_a_after", "../th_a_after"};
         for (unsigned j = 0; j < 3; j++) {
@@ -283,7 +283,9 @@ static void case_rename_race(void) {
             if (f < 0 && errno == ENOTDIR) {
                 stale++;
             } else if (f >= 0 || errno != ENOENT) {
-                if (leaks++ < 3)
+                if (f >= 0) foreign_open++;
+                else foreign_errno++;
+                if (foreign_open + foreign_errno <= 3)
                     printf("[tenant_hostile] H6 openat(dfd, %s) i=%d -> fd=%d errno=%d\n", up[j], i,
                            f, errno);
             }
@@ -294,18 +296,20 @@ static void case_rename_race(void) {
             own++;
             close(f);
         } else if (errno != ENOTDIR) {
-            leaks++;
+            if (own_error++ < 3)
+                printf("[tenant_hostile] H6 own openat i=%d errno=%d\n", i, errno);
         }
         if ((i & 7) == 0) sched_yield();
     }
     EXPECT(waitpid(mover, NULL, 0) == mover, "H6 reap mover");
-    if (leaks) {
-        printf("[tenant_hostile] FAIL H6 rename race: %d opens left B's root or wrong errno\n", leaks);
+    if (foreign_open || foreign_errno || own_error) {
+        printf("[tenant_hostile] FAIL H6 rename race: foreign_open=%d foreign_errno=%d own_error=%d\n",
+               foreign_open, foreign_errno, own_error);
         fails++;
     }
     EXPECT(own > 0, "H6 .. clamps at B's root (own file reachable)");
-    printf("[tenant_hostile] H6 rename race: 1200 escapes denied, own root %d/400, stale-dirfd ENOTDIR %d (known)\n",
-           own, stale);
+    printf("[tenant_hostile] H6 rename race: %d/1200 foreign opens denied, own root %d/400, stale-dirfd ENOTDIR %d (known)\n",
+           1200 - foreign_open, own, stale);
     /* After the race, from the start path: own file must be reachable. */
     int g = open("/rr/x/y/../../../../th_b_only", O_RDONLY);
     EXPECT(g >= 0, "H6 own root file after race");
