@@ -812,6 +812,39 @@ fn with_interrupt_route<T>(
 
 static INIT_ADMISSION: InitAdmission = InitAdmission::new();
 
+// No addresses have been published to the NIC before this batch succeeds.
+// On failure return only the initialized prefix through the revocation gate.
+fn stage_queues<T, E, const N: usize>(
+    empty: impl Fn() -> T,
+    mut alloc: impl FnMut() -> Result<T, E>,
+    mut revoke: impl FnMut(T),
+) -> Result<([T; N], [T; N], [T; 8]), E> {
+    let mut tx = core::array::from_fn(|_| empty());
+    let mut rx = core::array::from_fn(|_| empty());
+    let mut rings = core::array::from_fn(|_| empty());
+    let mut filled = 0;
+    let mut failure = None;
+    for slot in tx.iter_mut().chain(&mut rx).chain(&mut rings) {
+        match alloc() {
+            Ok(frame) => {
+                *slot = frame;
+                filled += 1;
+            }
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = failure {
+        for frame in tx.into_iter().chain(rx).chain(rings).take(filled) {
+            revoke(frame);
+        }
+        return Err(err);
+    }
+    Ok((tx, rx, rings))
+}
+
 // Register each admin payload before its first submission. The RSS GET
 // destination must never alias SET input, even if GET times out.
 struct AdminPages<T> {
@@ -986,7 +1019,12 @@ impl Ena {
 
     fn alloc(dev: &PciDevice) -> Result<PhysFrame, &'static str> {
         let f = crate::mm::alloc_frame().ok_or("OOM allocating ENA DMA frame")?;
-        crate::iommu::map_dma(dev, &f, true)?;
+        if let Err(err) = crate::iommu::map_dma(dev, &f, true) {
+            // A failed map may still have installed a translation. The frame
+            // was never submitted, but still needs confirmed revocation.
+            Self::release_frame(dev, f);
+            return Err(err);
+        }
         Ok(f)
     }
 
@@ -1136,28 +1174,29 @@ impl Ena {
                 return Err("ENA MSI-X function unmask refused");
             }
         }
-        let mut tx_bufs = core::array::from_fn(|_| PhysFrame::placeholder());
-        let mut rx_bufs = core::array::from_fn(|_| PhysFrame::placeholder());
-        for f in tx_bufs.iter_mut().chain(rx_bufs.iter_mut()) {
-            *f = Self::alloc(&info.pci)?;
-        }
+        let (tx_bufs, rx_bufs, [mmio_resp, aq, acq, aenq, tx_sq, tx_cq, rx_sq, rx_cq]) =
+            stage_queues(
+                PhysFrame::placeholder,
+                || Self::alloc(&info.pci),
+                |frame| Self::release_frame(&info.pci, frame),
+            )?;
         let depth = ENA_RING_DEPTH as u16;
         let mut nic = Self {
             bar0: info.mmio,
             mac: [0; 6],
             admin_pages: AdminPages::empty(),
-            mmio_resp: Self::alloc(&info.pci)?,
+            mmio_resp,
             mmio_seq: 0,
-            aq: Self::alloc(&info.pci)?,
-            acq: Self::alloc(&info.pci)?,
-            aenq: Self::alloc(&info.pci)?,
+            aq,
+            acq,
+            aenq,
             aq_tail: RingCursor::new(ADMIN_QUEUE_DEPTH),
             acq_head: RingCursor::new(ADMIN_QUEUE_DEPTH),
             next_cmd_id: 1,
-            tx_sq: Self::alloc(&info.pci)?,
-            tx_cq: Self::alloc(&info.pci)?,
-            rx_sq: Self::alloc(&info.pci)?,
-            rx_cq: Self::alloc(&info.pci)?,
+            tx_sq,
+            tx_cq,
+            rx_sq,
+            rx_cq,
             tx_bufs,
             rx_bufs,
             tx_tail: RingCursor::new(depth),
@@ -1741,6 +1780,34 @@ pub fn stale_probe_verdict(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stage_queues_rolls_back_every_partial_prefix() {
+        let count = 2 * BUF_FRAMES + 8;
+        for fail in 0..=count {
+            let mut next = 0;
+            let mut released = Vec::new();
+            let result = stage_queues::<_, _, BUF_FRAMES>(
+                || usize::MAX,
+                || {
+                    if next == fail {
+                        return Err(next);
+                    }
+                    next += 1;
+                    Ok(next - 1)
+                },
+                |frame| released.push(frame),
+            );
+            if fail == count {
+                let (tx, rx, rings) = result.unwrap();
+                assert!(released.is_empty());
+                assert!(tx.into_iter().chain(rx).chain(rings).eq(0..count));
+            } else {
+                assert_eq!(result.unwrap_err(), fail);
+                assert!(released.into_iter().eq(0..fail));
+            }
+        }
+    }
+
     #[test]
     fn admin_pages_retire_only_after_ack_for_every_partial_setup() {
         for mask in 0u8..8 {
