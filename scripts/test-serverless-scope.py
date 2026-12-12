@@ -17,6 +17,7 @@ class Scope(unittest.TestCase):
             for name in ('scripts/serverless-scope.py', 'docs/SERVERLESS-RELEASE-CONTRACT.md'):
                 (repo / name).parent.mkdir(parents=True)
                 shutil.copyfile(root / name, repo / name)
+            (repo / '.gitignore').write_text('/ignored-pin\n')
             for args in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture']):
                 subprocess.run(['git', *args], cwd=repo, check=True)
             efi, hw, pin = (base / n for n in ('efi', 'hardware', 'pin'))
@@ -25,12 +26,25 @@ class Scope(unittest.TestCase):
             efi.write_bytes(b'fixture')
             hw.write_bytes(b'configuration')
 
-            def run(action, error='', stage='operator'):
+            def run(action, error='', stage='operator', *, record=pin, image=rootfs, hardware=hw):
                 result = subprocess.run([sys.executable, 'scripts/serverless-scope.py', action,
-                    '--stage', stage, '--efi', efi, '--rootfs', rootfs, '--hardware', hw, '--record', pin],
+                    '--stage', stage, '--efi', efi, '--rootfs', image, '--hardware', hardware, '--record', record],
                     cwd=repo, text=True, capture_output=True)
                 self.assertEqual(result.returncode, int(bool(error)), result.stderr)
                 self.assertIn(error, result.stderr)
+
+            ignored = repo / 'ignored-pin'
+            run('prepare', 'outside', record=ignored)
+            self.assertFalse(ignored.exists())
+            alias = base / 'efi-link'
+            alias.hardlink_to(efi)
+            run('prepare', 'distinct', image=alias)
+            run('prepare', 'distinct', hardware=alias)
+            root_alias = base / 'root-link'
+            root_alias.hardlink_to(rootfs)
+            run('prepare', 'distinct', hardware=root_alias)
+            run('prepare', 'regular', hardware=base)
+            self.assertFalse(pin.exists())
 
             run('prepare')
             run('check')
