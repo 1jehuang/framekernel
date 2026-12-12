@@ -5,7 +5,8 @@
 //! no over-read), a returned table had the 48-byte prefix, IVHD/IVMD/range
 //! counts stay within their capacities, every recorded unit has a non-zero
 //! 16 KiB-aligned register base and only non-empty DeviceID ranges, and every
-//! unity block has `base <= limit` and a non-empty DeviceID range.
+//! unity block has `base <= limit` and a non-empty DeviceID range. An IVMD
+//! marked for all devices must span the entire DeviceID space.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -121,6 +122,7 @@ pub open spec fn ivhd_ok(h: Ivhd) -> bool {
 
 pub open spec fn ivmd_ok(m: Ivmd) -> bool {
     m.base <= m.limit && m.devs.start <= m.devs.end
+        && (m.all ==> m.devs.start == 0 && m.devs.end == u16::MAX)
 }
 
 pub open spec fn info_ok(i: IvrsInfo) -> bool {
