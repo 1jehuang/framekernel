@@ -85,11 +85,21 @@ pub fn own_entry(p: &str, me: i64) -> Option<&str> {
 }
 
 fn own_component(who: &str, me: i64) -> bool {
-    // No task has pid zero, and procfs does not publish zero-padded aliases.
-    if who.starts_with('0') {
+    authorize_component(who.as_bytes(), parse_who(who), me)
+}
+
+/// Even if parsing maps a zero-padded alias to the reader's pid, the raw
+/// name must veto access. The proof does not assume parser correctness.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == (raw@.len() > 0 && raw@[0] != 48 && may_open_spec(parsed, me)),
+))]
+fn authorize_component(raw: &[u8], parsed: Who, me: i64) -> bool {
+    if raw.is_empty() || raw[0] == b'0' {
         return false;
     }
-    may_open(parse_who(who), me)
+    may_open(parsed, me)
 }
 
 #[cfg(kani)]
