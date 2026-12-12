@@ -15,6 +15,8 @@
 //! Verus proves, for all inputs:
 //! - every slot an intern or lookup by tenant `t` probes (`probe`) is
 //!   `Public` or `Tenant(t)`, both `visible` to `t`;
+//! - a private insert changes neither a different caller's probe slots
+//!   nor its charge pool, including for public-only callers;
 //! - `visible(Tenant(u), t)` only when `u == t`;
 //! - noninterference (`lemma_noninterference`): two caches that agree on
 //!   the slots visible to `t` agree on everything `t` probes, so every
@@ -59,6 +61,7 @@ pub enum Slot {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
+        r == home_spec(owner),
         match owner { None => r == Slot::Public, Some(t) => r == Slot::Tenant(t) },
 ))]
 pub fn home(owner: Option<u64>) -> Slot {
@@ -86,6 +89,7 @@ pub fn visible(s: Slot, t: u64) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         r.0 == Slot::Public,
+        r.1 == home_spec(who),
         match who { None => r.1 == Slot::Public, Some(t) => r.1 == Slot::Tenant(t) },
         forall|t: u64| who == Some(t) ==> visible_spec(r.0, t) && visible_spec(r.1, t),
 ))]
@@ -111,6 +115,18 @@ pub fn pool(s: Slot) -> Slot {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+
+/// Write-side isolation: even if a private insert changes both the blob
+/// and its byte accounting, neither location is probed or charged by a
+/// different caller. None is a public-only caller, not tenant zero.
+pub proof fn lemma_private_write_disjoint(writer: u64, reader: Option<u64>)
+    requires reader != Some(writer),
+    ensures
+        home_spec(Some(writer)) != Slot::Public,
+        home_spec(Some(writer)) != home_spec(reader),
+        pool_spec(home_spec(Some(writer))) != pool_spec(home_spec(reader)),
+{
+}
 
 /// Noninterference: caches `a`, `b` (per slot: the blob under one digest
 /// and that slot's pool usage and budget) that agree on every slot visible
