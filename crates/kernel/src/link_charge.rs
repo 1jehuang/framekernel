@@ -237,6 +237,23 @@ pub fn sync_step(delta: usize, path: usize, other: usize, new_payload: bool) -> 
 #[cfg(verus_keep_ghost)]
 verus! {
 
+/// Unlink the charged alias, then rewrite through a different surviving
+/// link. Folding the heir into the writer before checking quota must give
+/// exactly the same admission and usage as replacing the whole group.
+fn check_heir_rewrite(used: usize, removed: usize, heir: usize, writer: usize,
+                      new: usize, limit: usize)
+    requires removed as int + heir as int + writer as int <= used as int,
+{
+    let (after_drop, inherited) = drop_step(used, removed, Some(heir));
+    assert(inherited.is_some());
+    if let Some(charge) = inherited {
+        let (after_sync, folded) = sync_step(after_drop, writer, charge, false);
+        let rewrite = replace_delta(after_sync, folded, new, limit);
+        let ghost exact: int = used as int - removed as int - heir as int - writer as int + new as int;
+        assert(rewrite == if exact <= limit as int { Some(exact as usize) } else { None });
+    }
+}
+
 /// A pressure sweep refunds a dead orphan before retrying a write on a
 /// different inode. Compose the two production arithmetic functions: even
 /// at usize::MAX the retry admits exactly when the remaining charges fit.
