@@ -23,4 +23,8 @@ if [[ ${LIVE_TRANSPORT:-internal} == host ]]; then
 fi
 RK_REQUIRE_IOMMU=$require_iommu rustup run stable cargo build --release --features "$features" -p boot-uefi --target x86_64-unknown-uefi
 export PEER_EFI="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/boot-uefi.efi" PEER_WORKER_BIN="$worker"
+if [[ ${LIVE_TRANSPORT:-internal} == host ]]; then
+  python3 scripts/linked-inventory.py "$PEER_EFI" "$(dirname "$PEER_EFI")/boot_uefi.pdb" \
+    --output "$run/linked-inventory.json"
+fi
 scripts/run-qemu-live-worker.sh
