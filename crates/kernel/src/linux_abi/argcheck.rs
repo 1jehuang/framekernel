@@ -138,8 +138,18 @@ pub const fn file_pos(pos: u64) -> Result<(), i64> {
 /// `statx(2)` (`vfs_statx` + `do_statx`): flags beyond AT_SYMLINK_NOFOLLOW |
 /// AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE, SYNC_TYPE equal to
 /// FORCE|DONT, or a mask with STATX__RESERVED (bit 31) set are EINVAL.
-/// Kani-proved below (not yet under Verus).
+/// Only the low 32 bits of each syscall argument participate.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_ok() == ((flags as u32) & !0x7900u32 == 0
+        && (flags as u32) & 0x6000u32 != 0x6000u32
+        && (mask as u32) < 0x8000_0000u32),
+    r.is_err() ==> r == Err::<(), i64>(-22i64)))]
 pub const fn statx_args(flags: u64, mask: u64) -> Result<(), i64> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(((mask as u32) & 0x8000_0000u32 == 0) == ((mask as u32) < 0x8000_0000u32)) by (bit_vector);
+    }
     let f = flags as u32;
     if f & !0x7900 != 0 || f & 0x6000 == 0x6000 || mask as u32 & 0x8000_0000 != 0 {
         Err(-EINVAL)
