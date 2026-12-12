@@ -68,6 +68,16 @@ replace('super::acquire_initial_frames(mm::alloc_frame, mm::dealloc_frame)', '''
                 }''')
 w = 'core::ptr::write_volatile((self.bar0 + 0x14) as *mut u32, cc & !1);'
 replace(w, 'if !LOSE_RESET.load(core::sync::atomic::Ordering::Relaxed) { ' + w + ' }')
+# Lose the disable write on a live controller and present a bogus RDY=0,
+# CFS=1 sample instead of progress. Require the full quarantine path.
+replace('core::ptr::read_volatile((self.bar0 + 0x1C) as *const u32)', '''{
+                        let raw = core::ptr::read_volatile((self.bar0 + 0x1C) as *const u32);
+                        if option_env!("RK_TEST_PARTIAL_RESET_LOSS") == Some("fatal") {
+                            assert_eq!(raw & 3, 1);
+                            crate::kprintln!("NVMe fatal disable: live controller reports synthetic CFS with RDY clear");
+                            2u32
+                        } else { raw }
+                    }''')
 replace('        pub fn init(dev:', '''        fn probe_retries(dev: &PciDevice) {
             Self::probe_retries_preserving(dev, &[]);
         }
@@ -206,7 +216,7 @@ replace('        let mut ctrl = driver::NvmeController::init(dev)?;', '''       
             driver::NvmeController::init(dev)?.probe_revoke_loss(mode);
             crate::exit_qemu(0x10);
         }
-        if option_env!("RK_TEST_PARTIAL_RESET_LOSS") == Some("1") {
+        if matches!(option_env!("RK_TEST_PARTIAL_RESET_LOSS"), Some("1" | "fatal")) {
             driver::NvmeController::probe_partial_reset_loss(dev);
             crate::exit_qemu(0x10);
         }
@@ -264,6 +274,9 @@ done
 # In this disposable build only, under-clear the last byte of charged frames.
 RK_TEST_PARTIAL_RESET_LOSS=1 timeout 300 scripts/run-qemu.sh >target/partial-reset.log 2>&1 || { tail -50 target/partial-reset.log; exit 1; }
 grep -aF 'NVMe partial reset loss: six distinct live DMA grants retained across all six retries' target/partial-reset.log
+RK_TEST_PARTIAL_RESET_LOSS=fatal timeout 300 scripts/run-qemu.sh >target/fatal.log 2>&1 || { tail -50 target/fatal.log; exit 1; }
+[[ $(grep -acF 'NVMe fatal disable: live controller reports synthetic CFS with RDY clear' target/fatal.log) == 1 ]]
+grep -aF 'NVMe partial reset loss: six distinct live DMA grants retained across all six retries' target/fatal.log
 for kind in revoke bounce probe; do
     RK_TEST_PARTIAL_RESET_LOSS="$kind" timeout 300 scripts/run-qemu.sh >"target/$kind.log" 2>&1 || { tail -50 "target/$kind.log"; exit 1; }
     grep -aF "NVMe lost invalidation: one pin and ledger slot retained, six retries refused mode=$kind" "target/$kind.log"
@@ -279,6 +292,6 @@ MUTANT
 rc=0; timeout 300 scripts/run-qemu.sh >target/mutant.log 2>&1 || rc=$?
 [[ $rc == 35 ]] || exit 1
 grep -aF 'retired DMA byte 4095 not scrubbed' target/mutant.log
-for log in target/{serial,partial-reset,revoke,bounce,probe,mutant}.log; do
+for log in target/{serial,partial-reset,fatal,revoke,bounce,probe,mutant}.log; do
     grep -aE "IOMMU: $unit unit 0 at .* translating" "$log"
 done

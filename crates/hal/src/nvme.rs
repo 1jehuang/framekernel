@@ -137,13 +137,17 @@ fn enable_stops_on_fatal_even_if_ready_or_followed_by_success() {
 
 #[cfg(any(test, target_os = "uefi", target_os = "none"))]
 fn wait_disabled(limit: u32, mut status: impl FnMut() -> u32) -> bool {
-    for _ in 0..limit {
-        if status() & 1 == 0 {
-            return true;
-        }
-        core::hint::spin_loop();
+    plan::wait_disabled(&mut status, limit)
+}
+
+#[cfg(test)]
+#[test]
+fn disable_fatal_is_terminal_even_if_ready_clears() {
+    for fatal in [2, 3, u32::MAX, 0x102] {
+        let mut samples = [1, fatal, 0].into_iter();
+        assert!(!wait_disabled(3, || samples.next().unwrap()));
+        assert_eq!(samples.next(), Some(0));
     }
-    false
 }
 
 #[cfg(test)]
@@ -153,7 +157,7 @@ fn reset_deadline_requires_an_observed_disabled_status() {
         for first_disabled in 0..6 {
             let mut reads = 0;
             let stopped = wait_disabled(limit, || {
-                let status = if reads == first_disabled { 0 } else { u32::MAX };
+                let status = if reads == first_disabled { 0 } else { 1 };
                 reads += 1;
                 status
             });

@@ -45,18 +45,49 @@ pub(crate) trait EnableStatus {
     },
 ))]
 pub(crate) fn wait_enabled<S: EnableStatus>(s: &mut S, limit: u32) -> bool {
+    wait_transition(s, limit, 0)
+}
+
+/// Disable requires both RDY and CFS clear. A fatal status is not evidence
+/// of DMA quiescence, even if a subsequent sample would look healthy.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    old(s).calls() <= final(s).calls() <= old(s).calls() + limit,
+    forall|i:int| old(s).calls() <= i < final(s).calls()-1 ==>
+        (#[trigger] (old(s).stream())(i) & 3u32) == 1,
+    if final(s).calls() > old(s).calls() && ((old(s).stream())(final(s).calls()-1) & 3u32) != 1 {
+        r == (((old(s).stream())(final(s).calls()-1) & 3u32) == 0)
+    } else {
+        final(s).calls() == old(s).calls() + limit && !r
+    },
+))]
+pub(crate) fn wait_disabled<S: EnableStatus>(s: &mut S, limit: u32) -> bool {
+    wait_transition(s, limit, 1)
+}
+
+/// Pending is the old RDY value. Either fatal combination is terminal.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => requires pending <= 1, ensures
+    old(s).calls() <= final(s).calls() <= old(s).calls() + limit,
+    forall|i:int| old(s).calls() <= i < final(s).calls()-1 ==>
+        (#[trigger] (old(s).stream())(i) & 3u32) == pending,
+    if final(s).calls() > old(s).calls() && ((old(s).stream())(final(s).calls()-1) & 3u32) != pending {
+        r == (((old(s).stream())(final(s).calls()-1) & 3u32) == (1u32 - pending))
+    } else {
+        final(s).calls() == old(s).calls() + limit && !r
+    },
+))]
+fn wait_transition<S: EnableStatus>(s: &mut S, limit: u32, pending: u32) -> bool {
     let mut n = 0u32;
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant
-        n <= limit, s.calls() == old(s).calls() + n,
+        pending <= 1, n <= limit, s.calls() == old(s).calls() + n,
         s.stream() == old(s).stream(),
         forall|i:int| old(s).calls() <= i < s.calls() ==>
-            (#[trigger] (old(s).stream())(i) & 3u32) == 0,
+            (#[trigger] (old(s).stream())(i) & 3u32) == pending,
         decreases limit - n,
     ))]
     while n < limit {
         let bits = s.sample() & 3;
-        if bits != 0 {
-            return bits == 1;
+        if bits != pending {
+            return bits == 1 - pending;
         }
         n += 1;
         #[cfg(not(verus_keep_ghost))]
