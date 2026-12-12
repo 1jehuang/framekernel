@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <stdint.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #endif
 #include <errno.h>
 #include <fcntl.h>
@@ -45,6 +46,38 @@ static void rpc(FILE *tx, FILE *rx, int i, FILE *host) {
   CHECK(strcmp(line, expected) == 0);
   dprintf(1, "LIVE-RPC controller=%d id=%d ok\n", getpid(), i);
 }
+#ifdef HOST_WORKER_PROBE
+// Run inside the restored controller, not its original supervisor. Wait for
+// worker exit first so a quota fault cannot make RPC success timing-dependent.
+static void restored_limit(void) {
+  int max = open("/sys/fs/cgroup/memory.max", O_WRONLY);
+  CHECK(max >= 0 && write(max, "max\n", 4) == 4 && !close(max));
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    const size_t size = 520UL << 20;
+    volatile unsigned char *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    for (size_t i = 0; i < size; i += 4096)
+      p[i] = 1;
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+        WTERMSIG(status) == SIGKILL);
+  const size_t reuse = 16UL << 20;
+  volatile unsigned char *p = mmap(NULL, reuse, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(p != MAP_FAILED);
+  for (size_t i = 0; i < reuse; i += 4096)
+    p[i] = 1 + (i / 4096) % 251;
+  for (size_t i = 0; i < reuse; i += 4096)
+    CHECK(p[i] == 1 + (i / 4096) % 251);
+  CHECK(!munmap((void *)p, reuse));
+  dprintf(1, "RESTORED-LIMIT killed and reused 16 MiB\n");
+}
+#endif
 int main(void) {
   int in[2], out[2], status;
   CHECK(pipe(in) == 0 && pipe(out) == 0);
@@ -78,6 +111,9 @@ int main(void) {
   if (!id) {
     CHECK(!fclose(tx) && !fclose(rx));
     CHECK(waitpid(-1, &status, 0) > 0 && status == 0);
+#ifdef HOST_WORKER_PROBE
+    restored_limit();
+#endif
     _exit(0);
   }
   CHECK(!kill(worker, SIGKILL) && waitpid(worker, &status, 0) == worker &&

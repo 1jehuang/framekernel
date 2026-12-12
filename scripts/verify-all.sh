@@ -77,6 +77,7 @@ GATES=(
   "run-qemu-smt-coresched|std|scripts/run-qemu-smt-coresched.sh|coresched"
   "run-qemu-worker-lifecycle|std|scripts/run-qemu-worker-lifecycle.sh|acceptance-worker"
   "check-worker-lifecycle|light|python3 scripts/check-worker-lifecycle.py --selftest|acceptance-worker"
+  "live-worker-host-tests|light|python3 scripts/test-live-worker-host.py|acceptance-worker"
   "worker-recovery-tests|light|python3 scripts/test-worker-recovery.py|acceptance-worker"
   "efi-descriptor-sites|light|python3 scripts/verify-efi-descriptor-sites.py --selftest|boot"
   "mem-quota-sites|light|python3 scripts/verify-mem-quota-sites.py --selftest|boot memory"

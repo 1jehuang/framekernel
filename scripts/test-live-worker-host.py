@@ -7,7 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-exchange = runpy.run_path(str(Path(__file__).with_name('live-worker-host.py')))['exchange']
+host = runpy.run_path(str(Path(__file__).with_name('live-worker-host.py')))
+exchange = host['exchange']
+check_logs = host['check_logs']
 
 
 class Peer(io.BytesIO):
@@ -23,6 +25,20 @@ def transcript(ids, output='    1\tframekernel-read-peer\n'):
 
 
 class HostChallenge(unittest.TestCase):
+    def test_restored_quota_after_replies(self):
+        receipt = 'host verified restored worker RPC ids: 2 3 4 5\n'
+        rows = ['LIVE-RPC controller=120 id=1 ok', 'REBIND-REAP',
+                'REBIND-REFUSED-PIPES-INTACT',
+                *(f'LIVE-RPC controller=120 id={i} ok' for i in range(2, 6)),
+                '[memcg] memory.max reached: OOM kill (SIGKILL)',
+                'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']
+        check_logs(receipt, '\r\n'.join(rows))
+        for bad in (rows[:-3] + rows[-1:], rows[:-3] + rows[-2:],
+                    rows[:-2] + rows[-1:], rows[:-2] + rows[-3:],
+                    rows[:-3] + rows[-2:-1] + rows[-3:-2] + rows[-1:]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_logs(receipt, '\n'.join(bad))
+
     def test_live(self):
         peer = Peer(transcript(range(2, 6)))
         with patch('secrets.randbelow', side_effect=range(4)):

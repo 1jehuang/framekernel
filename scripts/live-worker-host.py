@@ -37,10 +37,12 @@ def check_logs(host, serial):
     match = re.fullmatch(r'host verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
     if not match:
         raise ValueError('missing host receipt')
-    rows = [r for r in serial.splitlines() if r.startswith(('REBIND-', 'LIVE-'))]
+    rows = [r for r in serial.splitlines() if r.startswith(('REBIND-', 'LIVE-', 'RESTORED-LIMIT', '[memcg] memory.max reached:'))]
     first = re.fullmatch(r'LIVE-RPC controller=([1-9]\d*) id=1 ok', rows[0]) if rows else None
     if not first or rows[1:] != ['REBIND-REAP', 'REBIND-REFUSED-PIPES-INTACT', *(
-        f'LIVE-RPC controller={first[1]} id={i} ok' for i in match[1].split()), 'REBIND-PASS']:
+        f'LIVE-RPC controller={first[1]} id={i} ok' for i in match[1].split()),
+            '[memcg] memory.max reached: OOM kill (SIGKILL)',
+            'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']:
         raise ValueError('guest lifecycle does not match independent host receipt')
 
 
