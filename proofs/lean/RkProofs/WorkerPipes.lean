@@ -70,4 +70,72 @@ theorem update_cut {s n xs} (h : Issued s n xs) (cap : n ≤ limit) :
     exact ⟨by simp; omega, Or.inr ⟨fun hx => Nat.lt_irrefl n ((bounds h).2 n hx).2, .step h room⟩⟩
   · simp; omega
 
+-- The history cut above is the value observed by the floor load, not a
+-- wall-clock freeze boundary. Model successful RMWs by their returned serial:
+-- in the single, non-resetting Issued history, RMW x writes x+1. Assume
+-- per-location write/read and read/write coherence for this load. Neither
+-- creates any happens-before edge. The Rust memory model, actual lock or
+-- scheduler handoffs, FD identity and serial propagation remain premises.
+structure Observation (Event : Type) (f : Nat) (issued : List Nat) where
+  hb : Event → Event → Prop
+  trans : ∀ {a b c}, hb a b → hb b c → hb a c
+  issue : Nat → Event
+  load : Event
+  writeRead : ∀ x ∈ issued, hb (issue x) load → x + 1 ≤ f
+  readWrite : ∀ x ∈ issued, hb load (issue x) → f < x + 1
+
+-- A completed pipe publication handed off to the freezing CPU is old.
+-- Conversely a creator ordered after snapshot publication is fresh.
+-- Require one of these chains per endpoint for the exact equivalence.
+inductive Ordered {E f xs} (v : Observation E f xs) (x : Nat) : Prop where
+  | old (published : E) : v.hb (v.issue x) published → v.hb published v.load → Ordered v x
+  | fresh (published : E) : v.hb v.load published → v.hb published (v.issue x) → Ordered v x
+
+-- One old endpoint suffices even if the other races the load.
+theorem reject_published {E f xs i o same x pub} (v : Observation E f xs)
+    (hx : x ∈ xs) (endpoint : x = i ∨ x = o)
+    (a : v.hb (v.issue x) pub) (b : v.hb pub v.load) : ¬ eligible f i o same := by
+  intro accepted
+  have := v.writeRead x hx (v.trans a b)
+  unfold eligible at accepted
+  omega
+
+theorem publication_cut {E f n before after i o same}
+    (pre : Issued 1 f before) (post : Issued f n after) (cap : n ≤ limit)
+    (v : Observation E f (after ++ before))
+    (hi : i ∈ after ++ before) (ho : o ∈ after ++ before)
+    (pi : Ordered v i) (po : Ordered v o) :
+    eligible f i o same ↔ same = false ∧ v.hb v.load (v.issue i) ∧ v.hb v.load (v.issue o) := by
+  have classify (x) (hx : x ∈ after ++ before) (p : Ordered v x) :
+      x ∈ after ↔ v.hb v.load (v.issue x) := by
+    constructor
+    · intro ha
+      cases p with
+      | old _ a b =>
+        have := v.writeRead x hx (v.trans a b)
+        have := (bounds post).2 x ha
+        omega
+      | fresh _ a b => exact v.trans a b
+    · intro h
+      rcases List.mem_append.mp hx with ha | hb
+      · exact ha
+      · have := v.readWrite x hx h
+        have := (bounds pre).2 x hb
+        omega
+  rw [exact_cut pre post cap hi ho, classify i hi pi, classify o ho po]
+
+-- Negative control: a concurrent load may observe the initial counter even
+-- with two successful issuances. Coherence alone cannot imply freshness.
+private def unordered : Observation Nat 1 [2, 1] where
+  hb := fun _ _ => False
+  trans := fun h => h.elim
+  issue := id
+  load := 0
+  writeRead := fun _ _ h => h.elim
+  readWrite := fun _ _ h => h.elim
+
+theorem unordered_admission : Issued 1 3 [2, 1] ∧ eligible 1 1 2 false ∧
+    ¬ unordered.hb unordered.load (unordered.issue 1) := by
+  exact ⟨.step (.step .empty (by decide)) (by decide), by unfold eligible; decide, fun h => h⟩
+
 end WorkerPipes

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Pin both sides of the manual u64 -> Nat translation. This does not prove
-# atomic ordering, FD lookup or propagation of serials through the caller.
+# Pin the manual u64 -> Nat translation. Publication proofs assume external
+# happens-before edges, coherent counter observations and faithful FD lookup.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 - <<'PY'
@@ -36,3 +36,18 @@ bash scripts/verify-verus.sh --roots crates/kernel/verus/pipe_generation.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 lean -DwarningAsError=true RkProofs/WorkerPipes.lean
+# Weakening either coherence bound by one should break the cut proof.
+python3 - <<'PY'
+from pathlib import Path
+import subprocess
+
+source = Path('RkProofs/WorkerPipes.lean').read_text()
+for old, new in [('x + 1 ≤ f', 'x ≤ f'), ('f < x + 1', 'f ≤ x + 1')]:
+    if source.count(old) != 1:
+        raise SystemExit(f'Review coherence mutant: {old}')
+    result = subprocess.run(['lean', '--stdin'], input=source.replace(old, new),
+                            text=True, capture_output=True)
+    if result.returncode != 1 or 'omega could not prove' not in result.stdout:
+        raise SystemExit(f'Expected arithmetic proof failure for {new}:\n{result.stdout}{result.stderr}')
+    print(f'Rejected weakened coherence: {new}')
+PY
