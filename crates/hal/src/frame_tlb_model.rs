@@ -508,6 +508,68 @@ pub(crate) fn refine_joint_release(
     true
 }
 
+/// A deferred retry needs the original holder's CPU release permission to
+/// remain valid until unpin. This is an explicit lifetime premise, not a
+/// claim about lock scheduling. `h` is the hardware outcome before unpin;
+/// `unmap_post` assumes a completed invalidation really removed the mapping.
+pub(crate) fn refine_deferred_retry(
+    revoked: bool, addr: u64, pins: &mut [crate::dma_pins::DmaPin], hw: usize,
+    buckets: &mut [u16], Ghost(s): Ghost<St>, Ghost(t): Ghost<nat>,
+    Ghost(g): Ghost<crate::dma_isolation::Dma>, Ghost(h): Ghost<crate::dma_isolation::Dma>,
+    Ghost(d): Ghost<u16>,
+) -> (retry: bool)
+    requires
+        reuse_inv(s, old(pins)@),
+        crate::dma_isolation::iso(g),
+        crate::dma_isolation::unmap_post(g, h, d, addr, revoked),
+        crate::dma_pins::wf(old(pins)@, hw as int),
+        crate::dma_pins::bwf(old(pins)@, old(buckets)@, old(buckets)@.len() as usize),
+        forall|i: int| 0 <= i < old(pins)@.len()
+            && crate::dma_pins::live_for(old(pins)@, i, addr) && old(pins)@[i].free_deferred
+            ==> enabled(s, Step::Free(t)) && held(s.pc[t]) == addr,
+    ensures
+        !revoked ==> !retry && final(pins)@ == old(pins)@ && final(buckets)@ == old(buckets)@,
+        retry ==> revoked && enabled(s, Step::Free(t)) && held(s.pc[t]) == addr
+            && uncached(s, addr) && !crate::dma_pins::pinned(final(pins)@, addr)
+            && (forall|e: u16| !h.reach.contains((e, addr)))
+            && reuse_inv(next(s, Step::Free(t)), final(pins)@),
+        reuse_inv(s, final(pins)@),
+{
+    if !crate::dma_isolation::unpin_after_unmap(revoked) {
+        return false;
+    }
+    let outcome = crate::dma_pins::unpin_b(pins, hw, buckets, addr);
+    proof {
+        assert forall|a: u64| #[trigger] s.free.contains(a) implies !crate::dma_pins::pinned(pins@, a) by {
+            if a == addr && outcome == crate::dma_pins::Unpin::Held {
+                assert(crate::dma_pins::pinned(old(pins)@, addr));
+            }
+        }
+    }
+    match outcome {
+        crate::dma_pins::Unpin::Released { deferred: true } => {
+            proof {
+                lemma_gate_free_preserves(s, t);
+                let after = next(s, Step::Free(t));
+                assert(after.free.contains(addr));
+                assert forall|a: u64| #[trigger] after.free.contains(a)
+                    implies !crate::dma_pins::pinned(pins@, a) by {
+                    if a != addr { assert(s.free.contains(a)); }
+                }
+                assert forall|e: u16| !h.reach.contains((e, addr)) by {
+                    if h.reach.contains((e, addr)) {
+                        assert(g.reach.contains((e, addr)));
+                        assert(crate::dma_isolation::owns(g, e, addr));
+                        assert(e == d);
+                    }
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
 /// Gate premises discharged for the single-leaf paths (`map_4k_borrowed`,
 /// `map_4k_shared`, `map_4k_shm`, `unmap_4k_entry`, which run the verified
 /// `tlb_retire::retire_replaced`/`retire_cleared`): the model's `Unmap`

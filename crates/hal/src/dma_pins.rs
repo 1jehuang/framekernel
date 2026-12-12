@@ -447,6 +447,9 @@ pub fn pin_b(pins: &mut [DmaPin], hw: &mut usize, buckets: &mut [u16], addr: u64
         bwf(final(pins)@, final(buckets)@, final(buckets)@.len() as usize),
         final(buckets)@.len() == old(buckets)@.len(),
         !pinned(final(pins)@, addr) <==> (r != Unpin::Held),
+        r == Unpin::Held ==> pinned(old(pins)@, addr),
+        r == (Unpin::Released { deferred: true }) ==> exists|i: int| 0 <= i < old(pins)@.len()
+            && live_for(old(pins)@, i, addr) && old(pins)@[i].count == 1 && old(pins)@[i].free_deferred,
         r == Unpin::NotPinned ==> !pinned(old(pins)@, addr) && final(pins)@ == old(pins)@,
         forall|a: u64| a != addr ==> (pinned(final(pins)@, a) <==> pinned(old(pins)@, a)),
 ))]
