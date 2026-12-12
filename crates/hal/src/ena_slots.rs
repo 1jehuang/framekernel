@@ -22,6 +22,26 @@ pub(crate) fn probe_tx_drained(slot_owned: bool, inflight: usize) -> bool {
     !slot_owned && inflight == 0
 }
 
+/// Transfer the exact revoked frame once, never on a fault alone. The caller
+/// establishes successful IOMMU revocation before using this TX drain path.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        (!slot_owned && inflight == 0) ==> r == *old(frame) && final(frame).is_none(),
+        (slot_owned || inflight != 0) ==> r.is_none() && *final(frame) == *old(frame),
+))]
+pub(crate) fn take_drained_probe<T>(
+    frame: &mut Option<T>,
+    slot_owned: bool,
+    inflight: usize,
+) -> Option<T> {
+    if probe_tx_drained(slot_owned, inflight) {
+        frame.take()
+    } else {
+        None
+    }
+}
+
 /// Retirement gate for `Ena::drop`: the driver closes submission (`&mut self`)
 /// and DMA frames may be revoked and returned only if the device acknowledged
 /// reset (H1, `dev_retire`). Otherwise every frame and pin is retained.

@@ -847,28 +847,46 @@ fn stage_queues<T, E, const N: usize>(
 
 // Register each admin payload before its first submission. The RSS GET
 // destination must never alias SET input, even if GET times out.
-struct AdminPages<T> {
+struct AuxPages<T> {
     host: Option<T>,
     rss_get: Option<T>,
     rss_set: Option<T>,
+    probe: Option<T>,
 }
 
-impl<T> AdminPages<T> {
+impl<T> AuxPages<T> {
     fn empty() -> Self {
         Self {
             host: None,
             rss_get: None,
             rss_set: None,
+            probe: None,
         }
+    }
+
+    // A failed revocation or undrained descriptor occupies the sole probe
+    // slot until reset. Never allocate a second frame over an unresolved one.
+    fn begin_probe(&mut self, alloc: impl FnOnce() -> Option<T>) -> Result<&T, &'static str> {
+        if self.probe.is_some() {
+            return Err("ENA stale probe: previous frame retained until reset");
+        }
+        Ok(self
+            .probe
+            .insert(alloc().ok_or("OOM allocating ENA stale probe frame")?))
     }
 
     fn retire(&mut self, acked: bool, mut revoke: impl FnMut(T)) -> bool {
         if !slots::retire_reclaims(acked) {
             return false;
         }
-        for page in [self.host.take(), self.rss_get.take(), self.rss_set.take()]
-            .into_iter()
-            .flatten()
+        for page in [
+            self.host.take(),
+            self.rss_get.take(),
+            self.rss_set.take(),
+            self.probe.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             revoke(page);
         }
@@ -886,7 +904,7 @@ impl<T> AdminPages<T> {
 pub struct Ena {
     bar0: u64,
     mac: [u8; 6],
-    admin_pages: AdminPages<PhysFrame>,
+    aux_pages: AuxPages<PhysFrame>,
     mmio_resp: PhysFrame,
     mmio_seq: u16,
     aq: PhysFrame,
@@ -957,7 +975,7 @@ impl Drop for Ena {
         let acked = self.reset_device();
         let dev = self.dev;
         if !self
-            .admin_pages
+            .aux_pages
             .retire(acked, |f| Self::release_frame(&dev, f))
         {
             crate::kprintln!("ENA reset timeout: retaining NIC DMA frames");
@@ -1184,7 +1202,7 @@ impl Ena {
         let mut nic = Self {
             bar0: info.mmio,
             mac: [0; 6],
-            admin_pages: AdminPages::empty(),
+            aux_pages: AuxPages::empty(),
             mmio_resp,
             mmio_seq: 0,
             aq,
@@ -1258,7 +1276,7 @@ impl Ena {
         // Linux order (captured on c8a, docs/ena-c8a-bringup.md): SET HOST_ATTR first.
         // The device gates the supported_features it reports in DEVICE_ATTRIBUTES
         // (LLQ among them) on the host_info it has seen.
-        let host = nic.admin_pages.host.insert(Self::alloc(&info.pci)?);
+        let host = nic.aux_pages.host.insert(Self::alloc(&info.pci)?);
         let p = &info.pci;
         let bdf = (p.bus as u16) << 8 | (p.dev as u16) << 3 | p.func as u16;
         Self::write_bytes(
@@ -1316,14 +1334,10 @@ impl Ena {
         let _ = nic.admin(|id, ph| admin_get_feature_v(id, ph, FEATURE_HW_TIMESTAMP, 1));
         let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_20));
         let _ = nic.admin(|id, ph| admin_get_feature_v(id, ph, FEATURE_RSS_IND_TABLE, 1));
-        let rss_get = nic
-            .admin_pages
-            .rss_get
-            .insert(Self::alloc(&info.pci)?)
-            .addr();
+        let rss_get = nic.aux_pages.rss_get.insert(Self::alloc(&info.pci)?).addr();
         let _ = nic.admin(|id, ph| admin_get_rss_hash_fn(id, ph, rss_get));
         let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_RSS_HASH_FUNCTION));
-        let rss_key = nic.admin_pages.rss_set.insert(Self::alloc(&info.pci)?);
+        let rss_key = nic.aux_pages.rss_set.insert(Self::alloc(&info.pci)?);
         Self::write_bytes(rss_key, 0, &encode_rss_hash_ctrl());
         let rss_set = rss_key.addr();
         let _ = nic.admin(|id, ph| admin_set_rss_hash_fn(id, ph, rss_set));
@@ -1645,36 +1659,37 @@ impl Ena {
     /// driver) and require the IOMMU to block the device's read with a fault.
     /// The probe frame is freed only after a completed revocation.
     pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
-        let f = crate::mm::alloc_frame().ok_or("OOM allocating ENA stale probe frame")?;
-        if crate::iommu::map_dma(&self.dev, &f, false).is_err() {
-            crate::mm::dealloc_frame(f);
+        let f = self.aux_pages.begin_probe(crate::mm::alloc_frame)?;
+        let addr = f.addr();
+        if crate::iommu::map_dma(&self.dev, f, false).is_err() {
+            // A failed map can leave a live translation. Keep the handle for
+            // reset-gated cleanup even when the mapping was not published.
             return Err("ENA stale probe: map_dma failed");
         }
-        let was = self.gate(f.addr(), STALE_PROBE_LEN as u64);
-        if !crate::iommu::unmap_dma(&self.dev, &f) {
-            return Err("ENA stale probe: revocation incomplete (frame leaked)");
+        let was = self.gate(addr, STALE_PROBE_LEN as u64);
+        let f = self.aux_pages.probe.as_ref().ok_or("ENA probe missing")?;
+        if !crate::iommu::unmap_dma(&self.dev, f) {
+            return Err("ENA stale probe: revocation incomplete (frame retained)");
         }
-        let refused = !self.gate(f.addr(), STALE_PROBE_LEN as u64);
-        if !self.tx_ready() {
-            crate::mm::dealloc_frame(f);
+        let refused = !self.gate(addr, STALE_PROBE_LEN as u64);
+        if !self.tx_ready() || own_test(&self.tx_owned, self.tx_tail.slot()) {
+            if let Some(f) = self.aux_pages.probe.take() {
+                crate::mm::dealloc_frame(f);
+            }
             return Err("ENA stale probe: TX ring busy");
         }
         let _ = crate::iommu::poll_faults();
         let slot = self.tx_tail.slot();
-        if own_test(&self.tx_owned, slot) {
-            crate::mm::dealloc_frame(f);
-            return Err("ENA stale probe: TX slot still owned by device");
-        }
         if self.llq_base != 0 {
             let frame = [0u8; STALE_PROBE_LEN];
             // Inline header comes from `frame`; the rest is fetched from the
             // revoked frame (header offset is inside it).
-            let e = encode_llq_tx_entry(&frame, f.addr(), slot as u16, self.tx_tail.phase());
+            let e = encode_llq_tx_entry(&frame, addr, slot as u16, self.tx_tail.phase());
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             llq_write_entry(self.llq_base + (slot * LLQ_ENTRY_SIZE) as u64, &e);
         } else {
             let d = encode_tx_desc(
-                f.addr(),
+                addr,
                 STALE_PROBE_LEN as u16,
                 slot as u16,
                 self.tx_tail.phase(),
@@ -1701,9 +1716,12 @@ impl Ena {
         }
         // A fault is not a TX completion. If the descriptor remains live,
         // a later grant for this address could make it reachable again.
-        if !slots::probe_tx_drained(own_test(&self.tx_owned, slot), self.tx_inflight) {
-            return Err("ENA stale probe: TX not drained; revoked frame retained");
-        }
+        let f = slots::take_drained_probe(
+            &mut self.aux_pages.probe,
+            own_test(&self.tx_owned, slot),
+            self.tx_inflight,
+        )
+        .ok_or("ENA stale probe: TX not drained; revoked frame retained")?;
         crate::mm::dealloc_frame(f);
         stale_probe_verdict(was, refused, faults)
     }
@@ -1809,12 +1827,32 @@ mod tests {
     }
 
     #[test]
-    fn admin_pages_retire_only_after_ack_for_every_partial_setup() {
-        for mask in 0u8..8 {
-            let mut pages = AdminPages::empty();
+    fn unresolved_probe_cannot_be_replaced_or_released_twice() {
+        let mut pages = AuxPages::empty();
+        assert!(pages.begin_probe(|| None).is_err());
+        assert_eq!(pages.begin_probe(|| Some(42)), Ok(&42));
+        for (owned, count) in [(true, 1), (true, 0), (false, 1)] {
+            assert_eq!(
+                slots::take_drained_probe(&mut pages.probe, owned, count),
+                None
+            );
+            assert!(pages.begin_probe(|| panic!("allocated twice")).is_err());
+        }
+        assert_eq!(
+            slots::take_drained_probe(&mut pages.probe, false, 0),
+            Some(42)
+        );
+        assert!(pages.retire(true, |_| panic!("double release")));
+    }
+
+    #[test]
+    fn aux_pages_retire_only_after_ack_for_every_partial_setup() {
+        for mask in 0u8..16 {
+            let mut pages = AuxPages::empty();
             pages.host = (mask & 1 != 0).then_some(1);
             pages.rss_get = (mask & 2 != 0).then_some(2);
             pages.rss_set = (mask & 4 != 0).then_some(4);
+            pages.probe = (mask & 8 != 0).then_some(8);
             assert!(!pages.retire(false, |_| panic!("unconfirmed reset")));
             let mut seen = 0u8;
             assert!(pages.retire(true, |bit| {

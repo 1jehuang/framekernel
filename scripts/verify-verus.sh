@@ -85,6 +85,8 @@ MUTANTS=(
   "crates/kernel/verus/elf_check.rs|crates/kernel/src/elf_check.rs|if (p_filesz as u64) > p_memsz {|if false {|ELF accepts a segment larger than its memory extent"
   "crates/kernel/verus/elf_check.rs|crates/kernel/src/elf_check.rs|Some(e) if e <= image_len => {}|Some(_e) => {}|ELF accepts a segment extending past the image"
   "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|    root != 0 && kernel != 0 && root != kernel|    root != 0 && kernel != 0|kernel-root flush excludes CPUs without tenant history"
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|    if probe_tx_drained(slot_owned, inflight) {|    if true {|ENA takes retained frame before descriptor drain"
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|        frame.take()|        None|ENA loses a drained probe frame"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|    !slot_owned && inflight == 0|    inflight == 0|ENA releases outstanding probe slot on inconsistent zero count"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|    !slot_owned && inflight == 0|    !slot_owned|ENA accepts undrained TX ring for probe reclamation"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|    may_invalidate(r)|    false|ENA retains all frames after successful reset"
