@@ -26,6 +26,23 @@ Shared futex waiters and wake credits now belong to the scheduler root lifetime.
 
 Two more prerequisites have host regressions. At `e63b47c`, draining a root removes its live snapshot handles without removing the peer's handles, even with colliding numeric IDs. This is distinct from principal authentication for portable images. At `7213de9` and `37e5663`, clearing a departing scheduler's deferred signal state does not hide a pending signal in the peer scheduler after PID reuse. These tests use two scheduler instances, not two concurrently executing Ring 3 roots. The pre-OOM challenge above is still required.
 
+### Protected two-vCPU replay
+
+Clean revision `99de50ac` used launch domain 3 and peer domain 2 with
+VT-d translation and interrupt remapping. The three kernel requests completed
+at 4,097, 8,192 and 12,288 victim frames before OOM. The separate userspace
+peer ran after reap. This is not simultaneous userspace service. The Lean
+proof checks strict sample ordering given accepted readings, not their origin.
+
+```sh
+python3 scripts/check-memcg-pressure.py --require-launch-domains --require-weights --require-post-reap docs/evidence/memcg-peer-99de50ac/events.txt
+scripts/verify-peer-pressure.sh
+```
+
+The archive includes five preboot hashes and selected serial lines. Full serial
+SHA-256 before filtering: `146a36b9f406d680370bf50350510df9b362527fff45c82947e52e36bc3d4add`. The older
+receipt below uses kernel domain 1 and does not meet the new launch gate.
+
 ### Archived two-vCPU pressure receipt
 
 `docs/evidence/memcg-peer-333e83f/` contains the five preboot input hashes and

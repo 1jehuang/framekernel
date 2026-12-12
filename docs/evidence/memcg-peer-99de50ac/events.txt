@@ -1,0 +1,27 @@
+[rust-kernel] tenant memory quota: Firmware(16384)
+[rust-kernel] memcg launch quota: 16384 frames
+[rust-kernel] IOMMU: VT-d unit at 0xfed90000 interrupt remapping on (256 IRTEs, all blocked; compat format blocked)
+[rust-kernel] IOMMU: VT-d unit 0 at 0xfed90000 translating (4-level, include_all=false, 1 fault regs)
+[rust-kernel] acceptance entering /bin/memcg_launch heap=68K
+[memcg-pressure] request=1 cpu=1 peer=2 victim=3 used=4096 end=4097 cycles=13676 bound=3994227744
+[memcg-pressure] request=2 cpu=1 peer=2 victim=3 used=8192 end=8192 cycles=3274 bound=3994227744
+[memcg-pressure] request=3 cpu=1 peer=2 victim=3 used=12288 end=12288 cycles=3122 bound=3994227744
+[memcg-weight] peer retained 800 at all three pressure samples
+[memcg] memory.max reached: OOM kill (SIGKILL)
+MEMCG-LAUNCH-KILLED quota held after memory.max=max: child status 0x9
+MEMCG-WEIGHT victim retained 40 after reap
+MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact
+[workload] /bin/memcg_launch  status=0 cycles=165692162 ms=41 frames_in_use=9738 shared_ro=189 shared_freed=73 heap=69K label=
+[bench-sample] /bin/memcg_launch i=0 cyc=165692162
+[acct] /bin/memcg_launch total=165692162 user=88988298 (53%) exec_setup+teardown=2179388 (1%) syscalls=6479940 n=45 (3%) faults=68044536 n=24268 (41%) idle~=0
+[acct]   pf memcg_oom n=1 cyc=34528 (0%) avg=34528
+[rust-kernel] acceptance entering /bin/memcg_peer heap=80K
+MEMCG-PEER-CURRENT before=1241088 peak=5443584 after=1249280
+MEMCG-PEER-WEIGHT new session default 100, configured 700 retained
+MEMCG-PEER-READBACK 1024 pages charged, validated and released
+[workload] /bin/memcg_peer  status=0 cycles=12583162 ms=3 frames_in_use=9952 shared_ro=403 shared_freed=73 heap=81K label=
+[bench-sample] /bin/memcg_peer i=1 cyc=12583162
+[acct] /bin/memcg_peer total=12583162 user=3749968 (29%) exec_setup+teardown=2802330 (22%) syscalls=3534182 n=53 (28%) faults=2496682 n=1024 (19%) idle~=0
+[memcg-peer] PASS victim_tenant=5 domain=3 peer_tenant=6 domain=2 held_frames=1 unchanged_peer_kills=0
+[bench-summary] /bin/memcg_launch n=1 first=165692162 med=165692162 min=165692162 max=165692162 user=88988298 sys=6479940 fault=68044536 other=2179388 idle~=0 cyc switches=2 preempts=0 console=captured
+[bench-summary] /bin/memcg_peer n=1 first=12583162 med=12583162 min=12583162 max=12583162 user=3749968 sys=3534182 fault=2496682 other=2802330 idle~=0 cyc switches=0 preempts=0 console=captured
