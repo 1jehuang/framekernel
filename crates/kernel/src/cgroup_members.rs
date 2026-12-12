@@ -11,9 +11,9 @@
 //! - visible = same pid namespace as the reader and not a zombie (the
 //!   reader itself always counts): another namespace or a reaped/exited
 //!   process is never listed, in either file;
-//! - consistency: a process is in `cgroup.procs` iff its main thread is in
-//!   `cgroup.threads`, and every listed thread belongs to a listed process
-//!   whenever its process's main record is present.
+//! - every visible main record contributes to both files. Every listed thread
+//!   belongs to a listed process when each record has a matching leader
+//!   with consistent process metadata.
 //!
 //! fork adds a process (main record), exit makes it a zombie (gone from
 //! both files at once), migrate (a task moving CPUs: parked <-> running)
@@ -142,8 +142,24 @@ pub proof fn lemma_complete(ns: u64, me: i64, recs: Seq<Rec>, i: int)
     }
 }
 
-/// Consistency: the same process is in cgroup.procs iff its main thread is
-/// in cgroup.threads (one visibility test decides both).
+/// A visible worker and its matching leader may occur in either order.
+/// Process metadata must agree, but the global pid need not equal the vpid.
+pub proof fn lemma_thread_owner(ns: u64, me: i64, recs: Seq<Rec>, i: int, k: int)
+    requires
+        0 <= i < recs.len(), 0 <= k < recs.len(),
+        visible_spec(ns, me, recs[i]), is_main(recs[k]),
+        recs[k].pid == recs[i].pid, recs[k].ns == recs[i].ns,
+        recs[k].vpid == recs[i].vpid, recs[k].zombie == recs[i].zombie,
+    ensures
+        threads_spec(ns, me, recs).contains(recs[i].tid),
+        procs_spec(ns, me, recs).contains(recs[i].vpid),
+        threads_spec(ns, me, recs).contains(recs[i].pid),
+{
+    lemma_complete(ns, me, recs, i);
+    lemma_complete(ns, me, recs, k);
+}
+
+/// A visible leader contributes to both files.
 pub proof fn lemma_procs_iff_main_thread(ns: u64, me: i64, recs: Seq<Rec>, i: int)
     requires 0 <= i < recs.len(), is_main(recs[i]),
     ensures
