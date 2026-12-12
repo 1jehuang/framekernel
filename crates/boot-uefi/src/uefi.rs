@@ -176,7 +176,7 @@ pub enum HostKey {
 /// checks live in the pure `hal::boot::parse_mem_quota`.
 unsafe fn load_mem_quota(st: &EfiSystemTable) -> hal::boot::MemQuotaSource {
     if st.runtime_services.is_null() {
-        return hal::boot::MemQuotaSource::None;
+        return hal::boot::MemQuotaSource::Rejected("RkMemMax runtime services unavailable");
     }
     // SAFETY: runtime services table is valid while boot services are active.
     let rt = unsafe { &*st.runtime_services };
@@ -194,10 +194,13 @@ unsafe fn load_mem_quota(st: &EfiSystemTable) -> hal::boot::MemQuotaSource {
         )
     };
     const EFI_BUFFER_TOO_SMALL: EfiStatus = (1 << 63) | 5;
+    const EFI_NOT_FOUND: EfiStatus = (1 << 63) | 14;
     if status == EFI_BUFFER_TOO_SMALL {
         hal::boot::MemQuotaSource::Rejected("RkMemMax is not 8 bytes")
-    } else if status != EFI_SUCCESS {
+    } else if status == EFI_NOT_FOUND {
         hal::boot::MemQuotaSource::None
+    } else if status != EFI_SUCCESS {
+        hal::boot::MemQuotaSource::Rejected("RkMemMax read failed")
     } else {
         hal::boot::parse_mem_quota(attrs, &buf[..size.min(buf.len())])
     }
@@ -295,6 +298,10 @@ pub unsafe fn exit_boot_services_and_collect_info(
     };
     // SAFETY: boot services are still active.
     info.mem_quota = unsafe { load_mem_quota(st) };
+    // Only an absent optional variable permits an unconfigured launch.
+    if let hal::boot::MemQuotaSource::Rejected(why) = info.mem_quota {
+        return Err(why);
+    }
 
     // Locate ACPI RSDP (prefer ACPI 2.0, fallback to 1.0) through the
     // Verus-proved `hal::boot::{config_table_count, rsdp_scan_step,

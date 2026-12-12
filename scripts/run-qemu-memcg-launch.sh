@@ -3,7 +3,9 @@
 # firmware variable RkMemMax (8-byte LE bytes, NV+BS only), is applied before
 # any Ring 3 code runs, and the tenant cannot lift it via memory.max.
 #   boot 1  RkMemMax=64 MiB (BS)   quota applied; child touching 256 MiB is SIGKILLed
-#   boot 2  RkMemMax=64 MiB (BS+RT) refused; no quota, child completes
+#   boot 2  RkMemMax=64 MiB (BS+RT) refused before handoff
+#   boot 3  short quota refused before handoff
+#   boot 4  absent optional variable: child completes
 set -euo pipefail
 STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,9 +32,10 @@ cc -O2 -static crates/usertest/memcg_launch.c -o "$STAGE/bin/memcg_launch"
 Q=$(python3 -c 'print((64<<20).to_bytes(8,"little").hex())')
 mkvars() { # name attr
   python3 scripts/ovmf-set-var.py "$VARS_TMPL" "$RUN/$1.fd" RkMemMax \
-    5a1d0c3e-7b2f-4e8a-9c61-2f4b8d0e7a13 "$2" "$Q"
+    5a1d0c3e-7b2f-4e8a-9c61-2f4b8d0e7a13 "$2" "${3:-$Q}"
 }
-mkvars quota 3; mkvars quotaRT 7
+mkvars quota 3; mkvars quotaRT 7; mkvars short 3 01020304
+cp "$VARS_TMPL" "$RUN/absent.fd"
 
 boot() { # n vars
   local n=$1 vars=$2 img="$RUN/nvme$1.img"
@@ -52,8 +55,8 @@ boot() { # n vars
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
   local rc=$?
   set -e
-  grep -aE 'memory quota|memcg|MEMCG-LAUNCH|PANIC' "$RUN/boot$n.log" | sed "s/^/[boot$n] /"
-  [[ $rc -eq 33 ]] || { echo "boot $n: QEMU rc=$rc" >&2; tail -30 "$RUN/boot$n.log" >&2; exit 1; }
+  grep -aE 'UEFI handoff failed|memory quota|memcg|MEMCG-LAUNCH|PANIC' "$RUN/boot$n.log" | sed "s/^/[boot$n] /"
+  [[ $rc -eq ${3:-33} ]] || { echo "boot $n: QEMU rc=$rc" >&2; tail -30 "$RUN/boot$n.log" >&2; exit 1; }
 }
 need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; exit 1; }; }
 
@@ -62,6 +65,13 @@ need 1 'tenant memory quota: Firmware(16384)'; need 1 'memcg launch quota: 16384
 need 1 'MEMCG-LAUNCH-KILLED'; need 1 'charge_limit=16384'
 need 1 'MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact'
 touch "$STAGE/xboot/expect_unlimited"
-boot 2 quotaRT
-need 2 'tenant memory quota: Rejected'; need 2 'MEMCG-LAUNCH-UNLIMITED'
+boot 2 quotaRT 35
+need 2 'UEFI handoff failed: RkMemMax has RUNTIME_ACCESS'
+boot 3 short 35
+need 3 'UEFI handoff failed: RkMemMax is not 8 bytes'
+if grep -aqE 'tenant memory quota:|MEMCG-LAUNCH' "$RUN/boot"{2,3}.log; then
+  echo 'rejected quota reached kernel launch' >&2; exit 1
+fi
+boot 4 absent
+need 4 'tenant memory quota: None'; need 4 'MEMCG-LAUNCH-UNLIMITED'
 echo "memcg-launch: PASS"

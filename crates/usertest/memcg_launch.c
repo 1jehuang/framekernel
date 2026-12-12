@@ -2,7 +2,7 @@
 // quota (firmware RkMemMax, applied at launch) cannot be lifted from inside.
 // The tenant may write its own memory.max (even "max"); a child that then
 // touches 256 MiB must still be OOM-killed (SIGKILL) under a 64 MiB quota.
-// With /xboot/expect_unlimited present (quota refused) the child must finish.
+// With /xboot/expect_unlimited present (quota absent) the child must finish.
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
