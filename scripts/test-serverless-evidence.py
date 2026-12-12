@@ -28,7 +28,13 @@ class EvidenceGate(unittest.TestCase):
             blob = git('hash-object', '-w', '--stdin', text='not evidence')
             checklist = Path(tmp, 'docs/SERVERLESS-VERIFICATION-TODO.md')
             checklist.parent.mkdir()
+            metadata = 'job `20261211T064419-jeremy-2076312-19372`, Verus `0.2026.11.29.f823b28`'
             for line, error in [(f'{head[:7]} and `{head}`', None), ('0' * 40, 'missing'),
+                                (metadata, 'no evidence'),
+                                (f'`{head}`: {metadata}', None),
+                                (f'{metadata} and 2076312', '2076312: missing'),
+                                (f'{metadata} and `f823b28`', 'f823b28: missing'),
+                                (f'{metadata} and `{other}`', 'cannot establish ancestry'),
                                 (f'{head[:7]} and `{blob}`', 'not a commit'),
                                 (f'{head[:7]} and `{other}`', 'cannot establish ancestry'),
                                 (head + ' `sha256:' + 'a' * 64 + '`', None),

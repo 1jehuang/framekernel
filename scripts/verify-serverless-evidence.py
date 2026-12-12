@@ -14,6 +14,11 @@ import sys
 CHECKLIST = Path('docs/SERVERLESS-VERIFICATION-TODO.md')
 # Explicit artifact digests are not commit references or verified artifacts.
 ARTIFACT = re.compile(r'`sha256:[0-9a-fA-F]{64}`')
+# Mask only complete labeled metadata, never standalone numeric or hex IDs.
+METADATA = re.compile(
+    r'\bjob\s+`\d{8}T\d{6}-[\w.-]+-\d+-\d+`'
+    r'|\bVerus\s+`0\.\d{4}\.\d{2}\.\d{2}\.[0-9a-fA-F]{7}`'
+)
 REFERENCE = re.compile(r'\b[0-9a-fA-F]{7,64}\b')
 
 
@@ -31,7 +36,7 @@ def verify(repo, revision=None):
         remainder = ARTIFACT.sub(' ', line)
         if '`sha256:' in remainder:
             errors.append(f'{CHECKLIST}:{n}: malformed SHA-256 artifact declaration')
-        for token in REFERENCE.findall(remainder):
+        for token in REFERENCE.findall(METADATA.sub(' ', remainder)):
             refs.setdefault(token.lower(), n)
     if not refs:
         errors.append(f'{CHECKLIST}: no evidence commit references found')
