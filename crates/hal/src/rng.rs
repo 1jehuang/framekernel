@@ -1,5 +1,14 @@
 //! Hardware entropy source (`RDRAND` / `RDTSC` fallback) for CSPRNG seeding and fork re-seeding.
 
+/// Zero this slice even if it is never read again. Copies elsewhere are unaffected.
+pub fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: Each exclusive reference points to a live, aligned, writable u8.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Invariant-TSC frequency in Hz and how it was obtained, so cycle counts can be
 /// reported as calibrated elapsed time. Prefers CPUID leaf 0x15
 /// (TSC/crystal ratio); falls back to timing ~10 ms of PIT channel 2.
@@ -248,6 +257,15 @@ mod proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wipe_bytes_preserves_guards() {
+        let mut bytes = [0xaa, 1, 2, 3, 0xbb];
+        wipe_bytes(&mut bytes[2..2]);
+        assert_eq!(bytes, [0xaa, 1, 2, 3, 0xbb]);
+        wipe_bytes(&mut bytes[1..4]);
+        assert_eq!(bytes, [0xaa, 0, 0, 0, 0xbb]);
+    }
 
     #[test]
     fn entropy_request_trace() {
