@@ -65,19 +65,22 @@ def exchange(stream):
                 type='result', id=rid, output=pending[rid], title=None, metadata=None, images=[], error=None):
             raise ValueError('unexpected or misrouted batch result')
         del pending[rid]
-    hooks = {2147483681: 'cancel-followup-ok\n', 2147483682: 'independent-peer-ok\n'}
+    timeout_id = 2147483683
+    hooks = {timeout_id: '', 2147483681: 'cancel-followup-ok\n', 2147483682: 'independent-peer-ok\n'}
     while hooks:
+        timed_out = timeout_id in hooks
         row = stream.readline(1024)
         if len(row) >= 1024 or not row.endswith(b'\n'):
-            raise ValueError('missing cancel follow-up or peer result')
+            raise ValueError('missing hook result')
         reply = json.loads(row, object_pairs_hook=unique_fields)
         rid = reply.get('id') if isinstance(reply, dict) else None
         if (type(rid) is not int or rid not in hooks or
+                (timed_out and rid != timeout_id) or
                 reply != dict(type='hook_result', id=rid, outcome=dict(
-                    exit_code=0, stdout=hooks[rid], stderr='', timed_out=False))
+                    exit_code=124 if timed_out else 0, stdout=hooks[rid], stderr='', timed_out=timed_out))
                 or type(reply['outcome']['exit_code']) is not int
-                or reply['outcome']['timed_out'] is not False):
-            raise ValueError('invalid cancel follow-up or peer result')
+                or reply['outcome']['timed_out'] is not timed_out):
+            raise ValueError('invalid or out-of-order hook result')
         del hooks[rid]
     if stream.read(1):
         raise ValueError('unexpected extra worker response')
@@ -98,6 +101,7 @@ def check_logs(host, serial):
     first = re.fullmatch(r'LIVE-RPC controller=([1-9]\d*) id=1 ok', rows[0]) if rows else None
     if not first or rows[1:] != ['REBIND-REAP', 'REBIND-SCM-STALE-REFUSED', 'REBIND-REFUSED-PIPES-INTACT', *(
         f'LIVE-RPC controller={first[1]} id={i} ok' for i in ids),
+            'LIVE-TIMEOUT hook and child gone, peer alive',
             'LIVE-CANCEL hook and child gone, peer completed', '[memcg] memory.max reached: OOM kill (SIGKILL)',
             'RESTORED-LIMIT killed and reused 16 MiB', 'REBIND-PASS']:
         raise ValueError('guest lifecycle does not match independent host receipt')
