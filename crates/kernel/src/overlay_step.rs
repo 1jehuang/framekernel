@@ -311,6 +311,37 @@ pub proof fn lemma_history(c: Conc, a: Abs, ops: Seq<Op>)
     }
 }
 
+/// Lookup equivalence alone would allow stale entries in the next delta.
+pub proof fn lemma_snapshot_clean_delta(c: Conc)
+    ensures forall|k: int| #[trigger] slot(conc_step(c, Op::Snapshot).s, k) == Slot::Absent,
+{
+}
+
+/// Later operations may append snapshots but cannot replace or discard
+/// any previously sealed layer, even across rollback and rebranching.
+pub proof fn lemma_snapshot_prefix(c: Conc, ops: Seq<Op>)
+    ensures
+        c.snaps.len() <= conc_run(c, ops).snaps.len(),
+        forall|i: int| 0 <= i < c.snaps.len() ==>
+            #[trigger] conc_run(c, ops).snaps[i] == c.snaps[i],
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        lemma_snapshot_prefix(c, ops.drop_last());
+        let prev = conc_run(c, ops.drop_last());
+        let next = conc_step(prev, ops.last());
+        match ops.last() {
+            Op::Snapshot => {
+                assert forall|i: int| 0 <= i < c.snaps.len() implies
+                    #[trigger] next.snaps[i] == c.snaps[i] by {
+                    assert(next.snaps[i] == prev.snaps[i]);
+                }
+            },
+            _ => { assert(next.snaps == prev.snaps); },
+        }
+    }
+}
+
 /// Fork/thaw: a namespace started from any snapshot layer refines that
 /// snapshot's abstract namespace, so `lemma_history` applies to it too.
 pub proof fn lemma_fork(c: Conc, a: Abs, i: int)
