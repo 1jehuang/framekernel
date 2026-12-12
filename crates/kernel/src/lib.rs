@@ -1700,6 +1700,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         // into SYSCALL, `mov ss` + SYSCALL, `mov ss` + INT3 and `mov ss` +
         // INT1. The kernel must neither fault nor run on the user's stack.
         {
+            let (refused, destroyed) = hal::tlb::destroy_loaded_selftest();
+            kprintln!(
+                "[rust-kernel] P0.3 destroy of a root loaded on another CPU: refused={refused}, destroyed after unload={destroyed}"
+            );
+            assert!(refused && destroyed, "P0.3: cross-CPU destroy refusal selftest");
             let (db_ok, db_rsp) = hal::trap::db_ring0_selftest();
             kprintln!(
                 "[rust-kernel] P0.5 #DB Ring 0 drop: ok={db_ok} (single-stepped jmp to an entry, taken on IST1 rsp={db_rsp:#x})"
@@ -3332,6 +3337,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     }
     kprintln!("[rust-kernel] P1 tenant destruction: {tenant_left} tenants with residue (frames/mounts/DMA)");
     assert_eq!(tenant_left, 0, "per-tenant resource survived tenant destroy");
+    // P0.3 teardown: no destroy_user_pml4 was refused for a root another
+    // CPU still had loaded (the boot selftest's deliberate one excepted).
+    let refused = hal::paging::destroy_refused_loaded() - hal::tlb::destroy_selftest_refusals();
+    kprintln!(
+        "[rust-kernel] P0.3 teardown: {refused} address-space destroys refused (root loaded on another CPU)"
+    );
+    assert_eq!(refused, 0, "destroy_user_pml4 refused a root another CPU had loaded");
     let (nmis, user_nmis) = hal::trap::nmi_counts();
     kprintln!("[rust-kernel] P0.5 NMI totals: {nmis} taken, {user_nmis} in Ring 3");
     let (win, at_entry, bad, none) = hal::trap::nmi_gs_counts();

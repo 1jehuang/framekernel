@@ -113,6 +113,57 @@ pub fn note_cr3(root: u64) {
     }
 }
 
+/// Root each CPU recorded before its latest CR3 load (kernel root included):
+/// `destroy_user_pml4` refuses a root any CPU still records
+/// (`tlb_retire::root_unloaded`).
+static LOADED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Record `root` as this CPU's loaded root. Call with IF=0, in the same
+/// IF=0 section as (and before) the CR3 write that loads it.
+pub(crate) fn note_loaded(root: u64) {
+    let me = self_index();
+    if me < MAX_CPUS {
+        LOADED[me].store(root, Ordering::SeqCst);
+    }
+}
+
+/// Whether no CPU records `root` as loaded (see [`note_loaded`]).
+pub(crate) fn root_unloaded_everywhere(root: u64) -> bool {
+    let mut snap = [0u64; MAX_CPUS];
+    for (s, l) in snap.iter_mut().zip(LOADED.iter()) {
+        *s = l.load(Ordering::SeqCst);
+    }
+    crate::tlb_retire::root_unloaded(root, &snap)
+}
+
+static SELFTEST_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// Refusals caused deliberately by [`destroy_loaded_selftest`].
+pub fn destroy_selftest_refusals() -> u64 {
+    SELFTEST_REFUSALS.load(Ordering::Acquire)
+}
+
+/// Boot selftest of the cross-CPU destroy refusal: a fresh user root that
+/// the (never online) last CPU slot records as loaded must not be destroyed;
+/// once that slot forgets it, it is. Returns (refused, then destroyed).
+pub fn destroy_loaded_selftest() -> (bool, bool) {
+    let last = MAX_CPUS - 1;
+    if (NCPUS.load(Ordering::Acquire) as usize) > last {
+        return (false, false);
+    }
+    let Some(root) = crate::paging::create_user_pml4() else {
+        return (false, false);
+    };
+    LOADED[last].store(root, Ordering::SeqCst);
+    let refused = crate::paging::destroy_user_pml4(root).is_err();
+    if refused {
+        SELFTEST_REFUSALS.fetch_add(1, Ordering::AcqRel);
+    }
+    LOADED[last].store(0, Ordering::SeqCst);
+    let destroyed = crate::paging::destroy_user_pml4(root).is_ok();
+    (refused, destroyed)
+}
+
 // ---------------------------------------------------------------------------
 // Per-root target scope (CoW fork downgrade / CoW break of one address space).
 // ---------------------------------------------------------------------------
@@ -199,6 +250,7 @@ mod hw {
         // SAFETY: reading CR3 has no side effects.
         unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
         if super::needs_bootstrap_handoff(cr3, bootstrap, k) {
+            super::note_loaded(k);
             // SAFETY: `k` is the kernel root registered by `paging::init`. It
             // is a superset of the firmware identity map (same slot-0 tables
             // apart from unmapped stack guards, which no running code uses),

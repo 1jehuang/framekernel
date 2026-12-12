@@ -454,6 +454,8 @@ MUTANTS=(
   "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    let r = entry \& !SHARED;|    let r = entry;|fork's private leaf copy keeps FLAG_SHARED (child frame treated as a cache alias)"
   "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|if e \& COW_W != 0 { !0 } else { !W }|if e \& COW_W != 0 { !0 } else { !0 }|fork's eager copy of a read-only CoW leaf makes it writable"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    Ok(may_release(true, acked))|    Ok(may_release(true, true))|destroy_user_pml4 frees the tree without a shootdown"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|        if loaded[c] == root {|        if loaded[c] == root \&\& c > 0 {|destroy_user_pml4 ignores CPU 0 still having the root loaded"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    while c < loaded.len() {|    while c + 1 < loaded.len() {|destroy_user_pml4 never checks the last CPU's loaded root"
   "crates/hal/verus/cowref_step.rs|crates/hal/src/cowref_step.rs|    if cur >= MAX_EXTRA {|    if cur > MAX_EXTRA {|CoW share count wraps past the ceiling (premature free)"
   "crates/hal/verus/cowref_step.rs|crates/hal/src/cowref_step.rs|    if cur == 0 {|    if cur <= 1 {|CoW put reports Last while another mapping remains (use-after-free)"
   "crates/hal/verus/cowref_step.rs|crates/hal/src/cowref_step.rs|    if idx >= len as u64 {|    if idx > len as u64 {|CoW count table indexed one past its end"

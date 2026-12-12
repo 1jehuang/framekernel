@@ -224,9 +224,44 @@ pub(crate) fn retire_tree<L: LeafRetire>(l: &mut L) -> Result<bool, &'static str
     Ok(may_release(true, acked))
 }
 
+/// Cross-CPU half of `destroy_user_pml4`'s `clear` ("no CPU starts a new walk
+/// of the root"): `loaded[c]` is the root CPU `c` last recorded before its
+/// CR3 write (`tlb::note_loaded`, under IF=0 together with the write). The
+/// tree may be retired only if no CPU records `root`. A CPU that recorded
+/// another root may still have `root` in CR3 until its write retires, but it
+/// cannot acknowledge the following shootdown before that (IF=0), so
+/// `retire_tree` still frees nothing a walker can reach.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (forall|c: int| 0 <= c < loaded@.len() ==> loaded@[c] != root),
+))]
+pub(crate) fn root_unloaded(root: u64, loaded: &[u64]) -> bool {
+    let mut c = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            c <= loaded@.len(),
+            forall|k: int| 0 <= k < c ==> loaded@[k] != root,
+        decreases loaded@.len() - c,
+    ))]
+    while c < loaded.len() {
+        if loaded[c] == root {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_unloaded_scans_every_cpu() {
+        assert!(root_unloaded(0x5000, &[]));
+        assert!(root_unloaded(0x5000, &[0x1000, 0, 0x2000]));
+        assert!(!root_unloaded(0x5000, &[0x1000, 0, 0x5000]));
+        assert!(!root_unloaded(0x5000, &[0x5000]));
+    }
 
     /// Regression (domain-3 frame leak): munmap of a PROT_NONE leaf must
     /// release its frame after an acknowledged flush, never leak it.
