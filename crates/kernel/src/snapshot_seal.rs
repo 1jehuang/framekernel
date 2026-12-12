@@ -64,8 +64,7 @@ impl SealKey {
     /// the raw host key is wiped in place.
     pub(crate) fn from_host(host: &mut [u8; 32]) -> Self {
         let k = Self(hmac_sha256(host, &[b"rk-snap-launch-v1"]));
-        host.fill(0);
-        core::hint::black_box(&host);
+        hal::rng::wipe_bytes(host);
         k
     }
 
@@ -103,8 +102,7 @@ impl SealKey {
 
 impl Drop for SealKey {
     fn drop(&mut self) {
-        self.0.fill(0);
-        core::hint::black_box(&self.0);
+        hal::rng::wipe_bytes(&mut self.0);
     }
 }
 

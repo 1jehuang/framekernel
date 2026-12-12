@@ -77,6 +77,12 @@ def check(files):
     if not re.search(r'if matches!\(args\.a2, RK_SNAP_EXPORT \| RK_SNAP_IMPORT\)\s*'
                      r'&& p\.snapshot_principal\.is_none\(\)\s*\{\s*return Some\(SyscallAction::Return\(-1\)\);', predispatch):
         errs.append('snapshot ioctl: unassigned caller not denied before portable dispatch')
+    _, wipe = fn_body(src['crates/hal/src/rng.rs'], 'wipe_bytes')
+    if re.sub(r"\s+", "", wipe or "") != (
+        "{forbyteinbytes{unsafe{core::ptr::write_volatile(byte,0)};}"
+        "core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);}"
+    ):
+        errs.append("HAL: expected a volatile zero per byte followed by a compiler fence")
     _, loader = fn_body(src[UEFI], "load_host_key")
     if not loader or not re.search(
         r"for b in buf\.iter_mut\(\) \{\s*unsafe \{ core::ptr::write_volatile\(b, 0\) \};\s*\}\s*out\s*\}\Z",
@@ -138,7 +144,7 @@ def check(files):
         if "SealKey" in m.group(2) and m.group(1).strip() != "Drop":
             errs.append(f"snapshot_seal: unexpected `impl {m.group(1)} for SealKey`")
     _, drop_b = fn_body(ss0, "drop")
-    if re.sub(r"\s+", "", drop_b or "") != "{self.0.fill(0);core::hint::black_box(&self.0);}":
+    if re.sub(r"\s+", "", drop_b or "") != "{hal::rng::wipe_bytes(&mutself.0);}":
         errs.append("snapshot_seal: SealKey::drop must wipe")
     for bound in ("Clone", "core::fmt::Debug", "core::fmt::Display", "core::ops::Deref", "AsRef<[u8]>", "Into<[u8; 32]>"):
         if not re.search(r"\w+: " + re.escape(bound) + ";", ss0):
@@ -189,7 +195,7 @@ def check(files):
     if tb is None or re.sub(r"\s+", "", tb).replace("],))", "]))") != '{Self(hmac_sha256(&self.0,&[b"",&tenant.to_le_bytes()]))}':
         errs.append("snapshot_seal: SealKey::tenant must only feed self.0 to HMAC")
     _, fh = fn_body(ss, "from_host")
-    if fh is None or re.sub(r"\s+", "", fh) != '{letk=Self(hmac_sha256(host,&[b""]));host.fill(0);core::hint::black_box(&host);k}':
+    if fh is None or re.sub(r"\s+", "", fh) != '{letk=Self(hmac_sha256(host,&[b""]));hal::rng::wipe_bytes(host);k}':
         errs.append("snapshot_seal: SealKey::from_host must HMAC then wipe the raw host key")
     if False:
         errs.append("snapshot_seal: SealKey::tenant must only feed self.0 to HMAC")
@@ -210,9 +216,12 @@ MUTANTS = [
      'matches!(args.a2, RK_SNAP_EXPORT)', 'unassigned import reaches usercopy'),
     (IMAGE_IO, "(root.tenant(principal.get()), principal.get())", "(root.tenant(1), principal.get())", "fixed principal KDF"),
     (IMAGE_IO, ".and_then(|p| p.snapshot_principal)", ".and_then(|_| core::num::NonZeroU64::new(1))", "fixed caller identity"),
+    ("crates/hal/src/rng.rs", "core::ptr::write_volatile(byte, 0)", "core::ptr::write(byte, 0)", "ordinary store instead of volatile"),
+    ("crates/hal/src/rng.rs", "core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);", "", "compiler fence omitted"),
+    ("crates/hal/src/rng.rs", "for byte in bytes {", "for byte in bytes.iter_mut().skip(1) {", "first secret byte retained"),
     (UEFI, "unsafe { core::ptr::write_volatile(b, 0) };", "let _ = b;", "firmware buffer wipe omitted"),
-    (SEAL_RS, "        host.fill(0);\n", "", "raw host key wipe omitted"),
-    (SEAL_RS, "        self.0.fill(0);\n", "", "SealKey drop wipe omitted"),
+    (SEAL_RS, "        hal::rng::wipe_bytes(host);\n", "", "raw host key wipe omitted"),
+    (SEAL_RS, "        hal::rng::wipe_bytes(&mut self.0);\n", "", "SealKey drop wipe omitted"),
     (SEAL_RS, "mac(key, parts).finalize()", "{ let m = mac(key, parts); let _copy = key; m }.finalize()",
      "key copied immediately after the legitimate MAC call"),
     (IMAGE_IO, "fn seal_key(principal:", "pub fn seal_key(principal:", "seal_key exported"),
