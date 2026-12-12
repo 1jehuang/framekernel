@@ -1,6 +1,13 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 /// Zero denotes an unissued generation (including restored pipes). The issuer
 /// advances with checked_add before returning the old value, so MAX is never
 /// issued and a floor of MAX means that no more fresh pipes can be minted.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (!same_pipe && floor > 0 && floor <= input && floor <= output
+        && input < u64::MAX && output < u64::MAX),
+))]
 #[inline]
 pub(super) fn eligible(floor: u64, input: u64, output: u64, same_pipe: bool) -> bool {
     !same_pipe
