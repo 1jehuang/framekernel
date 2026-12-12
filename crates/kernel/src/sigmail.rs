@@ -533,6 +533,8 @@ tokenized_state_machine! { sigmail_sm {
 
     #[inductive(take_unp)]
     fn take_unp_inductive(pre: Self, post: Self, pid: int, id: nat) {
+        // Delivery must match the original recipient, not just consume a queued id.
+        assert(id < pre.unp_sent.len() && pre.unp_sent[id as int] == pid);
         assert forall|p: int| #[trigger] sig_ok(post.sig, post.sent, post.taken, p) by {
             assert(sig_ok(pre.sig, pre.sent, pre.taken, p));
         }
