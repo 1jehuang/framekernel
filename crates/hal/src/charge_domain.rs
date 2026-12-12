@@ -17,6 +17,8 @@
 //! count moves: one tenant's charge can never consume another tenant's
 //! `memory.max` nor push any other domain's usage. `lemma_sum_domains`:
 //! the sum of all domain counts equals the number of charged frames.
+//! Both operations prove the exact root usage delta, including zero for
+//! rejected charges, duplicate charges and repeated frees.
 //! A free uncharges the domain recorded in the map (the one that was
 //! charged), never the domain of whoever happens to run the free.
 
@@ -43,6 +45,8 @@ pub const DOMAINS: usize = 64;
         inv(old(owner)@, old(counts)@),
     ensures
         inv(final(owner)@, final(counts)@),
+        sum(final(counts)@, DOMAINS as int) == sum(old(counts)@, DOMAINS as int)
+            + if r && old(owner)@[i as int] == 0 { 1nat } else { 0nat },
         r == (old(owner)@[i as int] != 0 || old(counts)@[d as int] < limits@[d as int]),
         r ==> final(owner)@[i as int] != 0,
         !r || old(owner)@[i as int] != 0 ==>
@@ -74,6 +78,7 @@ pub(crate) fn charge_owned(
     counts[d as usize] = c + 1;
     #[cfg(verus_keep_ghost)]
     proof! {
+        lemma_sum_update(old(counts)@, d as int, final(counts)@[d as int], DOMAINS as int);
         assert forall|e: int| 1 <= e < DOMAINS implies
             #[trigger] final(counts)@[e] == cnt(final(owner)@, e as u8) by {
             lemma_cnt_update(old(owner)@, i as int, e as u8);
@@ -93,6 +98,8 @@ pub(crate) fn charge_owned(
         inv(old(owner)@, old(counts)@),
     ensures
         inv(final(owner)@, final(counts)@),
+        sum(final(counts)@, DOMAINS as int) + (if r != 0 { 1nat } else { 0nat })
+            == sum(old(counts)@, DOMAINS as int),
         r == old(owner)@[i as int],
         final(owner)@ == old(owner)@.update(i as int, 0u8),
         r == 0 ==> final(counts)@ == old(counts)@,
@@ -121,6 +128,7 @@ pub(crate) fn uncharge_owned(owner: &mut [u8], counts: &mut [u64], i: usize) -> 
     counts[d as usize] = counts[d as usize] - 1;
     #[cfg(verus_keep_ghost)]
     proof! {
+        lemma_sum_update(old(counts)@, d as int, final(counts)@[d as int], DOMAINS as int);
         assert forall|e: int| 1 <= e < DOMAINS implies
             #[trigger] final(counts)@[e] == cnt(final(owner)@, e as u8) by {
             lemma_cnt_update(old(owner)@, i as int, e as u8);
@@ -172,6 +180,18 @@ pub open spec fn sum(counts: Seq<u64>, n: int) -> nat
         0
     } else {
         sum(counts, n - 1) + counts[n - 1] as nat
+    }
+}
+
+/// Cross-add to handle both charges and refunds without truncated subtraction.
+proof fn lemma_sum_update(c: Seq<u64>, d: int, value: u64, n: int)
+    requires 1 <= d < c.len(), 1 <= n <= c.len(),
+    ensures sum(c.update(d, value), n) + c[d] == sum(c, n)
+        + if d < n { value } else { c[d] },
+    decreases n,
+{
+    if n > 1 {
+        lemma_sum_update(c, d, value, n - 1);
     }
 }
 
