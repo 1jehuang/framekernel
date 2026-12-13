@@ -88,7 +88,10 @@ compiler-specific byte checks. For the dynamic profile, `StackMov` decodes
 all 12 preceding stores. `CallerStack.verdict` derives the modeled RAX
 condition from the pre-store registers for each array, assuming stable
 reads, the indicated pointer and wrapper bounds. `bounds` proves the two
-arrays disjoint and aligned given 160 bytes of aligned stack space. Neither
+arrays disjoint and aligned given 160 bytes of aligned stack space. For
+Form's direct-map projection, the same execution preserves all twelve
+words, the return word and DF. This does not identify the real virtual
+stack with that projection or rule out writes between calls. Neither
 stack translation nor the origin of the source registers is proved.
 
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,

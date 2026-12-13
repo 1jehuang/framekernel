@@ -174,6 +174,11 @@ if out=$(sed 's/t.r 7 + 40/t.r 7 + 32/' RkProofs/ArrayNative.lean | lake env lea
 fi
 grep -Fq 'Application type mismatch' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form array decision rejected owner TID substituted for reply TID'
+if out=$(sed 's/t.r RSP + 8 ≤ addr/t.r RSP ≤ addr + 8/' RkProofs/ArrayNative.lean | lake env lean --stdin 2>&1); then
+    echo 'wrapper save slot counted as caller memory' >&2; exit 1
+fi
+grep -Fq 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form stack rejected overlap with wrapper saves'
 lake build RkProofs.StackMov RkProofs.ArrayNative >/dev/null
 lean -DwarningAsError=true RkProofs/StackMov.lean
 caller=$({ cat RkProofs/CallerStack.lean; for t in verdict bounds shared; do echo "#print axioms CallerStack.$t"; done; } | lake env lean -DwarningAsError=true --stdin)

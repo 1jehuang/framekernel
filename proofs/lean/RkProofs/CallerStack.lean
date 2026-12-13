@@ -55,11 +55,15 @@ theorem verdict (r m word : Nat → Nat) (sp : Nat) (t : XSt) (assignment : Bool
     (pointer : t.r 7 = sp + base assignment)
     (stable : ∀ off, base assignment ≤ off → off < base assignment + 48 →
       word (sp + off) = ops.foldl (write r) m off)
+    (callSp : t.r RSP + 8 = sp) (aligned : sp % 8 = 0) (room : sp + 160 ≤ W)
     (stack : X86.KBASE + 48 ≤ t.r RSP)
     (args : ∀ i, i < 6 → r (source assignment i) < W)
     (regs : ∀ q, q < 16 → t.r q < W)
     (mw : ∀ a, Win (wEnv 0 t) a → t.m.mem (0 + 8*a - X86.KBASE) < W) :
     ∃ u, LeaseMigration.returnsAtRet (prepare word t loads) u ∧
+      (∀ second i, i < 6 →
+        let p := sp + base second + 8*i - X86.KBASE
+        u.m.mem p = t.m.mem p) ∧
       (u.r 0 = 1 ↔ r (source assignment 1) ≠ 0 ∧
         r (source assignment 0) = r (source assignment 1) ∧ r 6 = r 11 ∧ r 2 = r 10) := by
   have eq : stores = ops := Option.some.inj (StackMov.decoded.symm.trans decoded)
@@ -72,10 +76,13 @@ theorem verdict (r m word : Nat → Nat) (sp : Nat) (t : XSt) (assignment : Bool
     intro i hi
     rw [read i hi]
     exact args i hi
-  obtain ⟨u,run,_,_,_,ok⟩ := ArrayNative.decision word t loads SysVDisp8.decoded
+  obtain ⟨u,run,_,_,_,_,preserve,_,ok⟩ := ArrayNative.decision word t loads SysVDisp8.decoded
     (some (r 6, r 2)) (by rw [show word (t.r 7 + 16) = r 6 from read 2 (by decide),
       show word (t.r 7 + 32) = r 2 from read 4 (by decide)]) stack sized regs mw
-  refine ⟨u,run,?_⟩
+  refine ⟨u,run,?_,?_⟩
+  · intro second i hi
+    have h := bounds sp aligned room i hi second
+    exact preserve (sp + base second + 8*i) (by omega) (by omega) h.1
   rw [ok, show word (t.r 7 + 8) = _ from read 1 (by decide),
     show word (t.r 7) = _ from read 0 (by decide),
     show word (t.r 7 + 24) = r 11 from read 3 (by decide),

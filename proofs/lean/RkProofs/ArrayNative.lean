@@ -24,6 +24,9 @@ theorem decision (word : Nat → Nat) (t : XSt) (ops : List (Nat × Nat))
     (mw : ∀ a, Win (wEnv 0 t) a → t.m.mem (0 + 8*a - X86.KBASE) < W) :
     ∃ u, LeaseMigration.returnsAtRet (prepare word t ops) u ∧
       (∀ q ∈ saved, u.r q = t.r q) ∧ u.r RSP = t.r RSP ∧
+      u.m.mem (t.r RSP - X86.KBASE) = t.m.mem (t.r RSP - X86.KBASE) ∧ u.df = t.df ∧
+      (∀ addr, t.r RSP + 8 ≤ addr → addr < W → addr % 8 = 0 →
+        u.m.mem (addr - X86.KBASE) = t.m.mem (addr - X86.KBASE)) ∧
       u.r 0 = result (invocation word t) ∧
       (u.r 0 = 1 ↔ word (t.r 7 + 8) ≠ 0 ∧ word (t.r 7) = word (t.r 7 + 8) ∧
         slot = some (word (t.r 7 + 24), word (t.r 7 + 40))) := by
@@ -49,11 +52,21 @@ theorem decision (word : Nat → Nat) (t : XSt) (ops : List (Nat × Nat))
     apply mw
     simp only [Win, wEnv, stack] at ha ⊢
     exact ha
-  obtain ⟨pc,u,n,run,ret,save,rsp,rax,ok,_⟩ := nativeDecision (invocation word t)
+  obtain ⟨pc,u,n,run,ret,save,rsp,rax,ok,retWord,df,win,_⟩ := nativeDecision (invocation word t)
     (prepare word t loads) slot present (stack.symm ▸ sp) homes bounds (by intros; rw [memory]; rfl) window
-  refine ⟨u, ⟨pc,n,run,ret⟩, ?_, rsp.trans stack, rax, ok⟩
-  intro q h
-  rw [save q h]
-  simp [saved] at h
-  rcases h with rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  refine ⟨u, ⟨pc,n,run,ret⟩, ?_, rsp.trans stack, ?_, df, ?_, rax, ok⟩
+  · intro q h
+    rw [save q h]
+    simp [saved] at h
+    rcases h with rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  · rw [stack] at retWord
+    exact retWord
+  · intro addr above limit aligned
+    have offset : 0 + 8 * (addr / 8) = addr := by omega
+    have inside : Win (wEnv 0 (prepare word t loads)) (addr / 8) := by
+      simp only [Win, wEnv, stack, frame, offset]
+      omega
+    have kept := win _ inside
+    rw [offset] at kept
+    exact kept
 end ArrayNative
