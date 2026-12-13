@@ -134,12 +134,17 @@ scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,lease_step,cpu_a
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 remove=RkProofs/LeaseRemove.lean
-{ cat "$remove"; printf '\n#print axioms LeaseRemove.preserves_other\n#print axioms LeaseRemove.removes_unique\n'; } | lean -DwarningAsError=true --stdin
-if out=$(sed 's/pre ++ last :: rest.reverse/pre ++ last :: last :: rest.reverse/' "$remove" | lean --stdin 2>&1); then
-    echo 'duplicating last lease survived swap removal' >&2; exit 1
-fi
-grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
-echo 'Lease removal: rejected duplication of the moved tail'
+{ cat "$remove"; printf '\n#print axioms LeaseRemove.%s\n' preserves_other removes_unique restorable; } | lean -DwarningAsError=true --stdin
+for change in 's/pre ++ last :: rest.reverse/pre ++ last :: last :: rest.reverse/' \
+              's/(xs ++ \[i\])/xs/' \
+              's/Reach (change c i .captured) xs/Reach (change c i .free) xs/' \
+              's/Reach (change c i .free) (swapRemove/Reach (change c i .running) (swapRemove/'; do
+    if out=$(sed "$change" "$remove" | lean --stdin 2>&1); then
+        echo "lease history mutant survived: $change" >&2; exit 1
+    fi
+    grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Lease history: rejected $change"
+done
 timing=RkProofs/ExclusiveTime.lean
 lean -DwarningAsError=true "$timing"
 for change in 's/elapsed - charged/elapsed/' 's/s cpu + 18446744073709551616 - saved/s cpu - saved/' 's/else s i/else 0/'; do
