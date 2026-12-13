@@ -57,7 +57,11 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
-  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|Some(requester) => requester == observed,|Some(requester) => true,|peer requester fault credited to NVMe probe"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|id == sid && addr == page|addr == page|VT-d credits peer requester"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|addr == page && wr == write|wr == write|VT-d credits wrong page"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|&& wr == write,|,|VT-d credits wrong direction"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|id == sid && code == 2,|code == 2,|AMD credits peer requester"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|id == sid && code == 2,|id == sid,|AMD credits unrelated event"
   "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|    info == 8 && lo <= slot|    info as u32 == 8 && lo <= slot|ELF silently truncates symbol index"
   "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|end <= table as u128|end <= table as u128 + 1|ELF patch overlaps first table byte"
   "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|len as u128 <= slot as u128|len as u128 <= slot as u128 + 1|ELF patch overlaps final table byte"

@@ -208,8 +208,8 @@ def unique(spans, signature):
 METHODS = {
     'init_with': 'dbb444fb3f7dba0e7a8afeabb7281492de08623a6f1ccef16d7d24649cb72fea',
     'recover_probe_frame': '808af0e083628b86b390840f084b53497db63083085d332fb31baa1273fd6215',
-    'stale_dma_probe': 'f38b2991aa95ee16a8b19015b9a44dd968b8a9deb6054de65a69f1a239dbf667',
-    'unmapped_dma_probe': '19b8b314b78996d5a3330698ed3cc34d97bdfc15123e1e1d937b21d3b6de9cf4',
+    'stale_dma_probe': '5b4caa14e76e5a7ee458bca7c11d4505525ae76d71135f9c5b77fc9cd6258e57',
+    'unmapped_dma_probe': '19e8ef9597dd48a1dbcb725c04a6905fa2691eb638f807f479b77125a85bbd0a',
 }
 
 
@@ -246,7 +246,8 @@ def check(source):
 
 
 def mutations():
-    yield 'poll_faults_for(&self.dev)', 'poll_faults()'
+    for frame in ('f', 'stray'):
+        yield f'poll_faults_for(&self.dev, {frame}.addr(), true)', 'poll_faults()'
     yield '(0..4096).any', '(0..4095).any'
     yield 'page.add(i).read_volatile()', 'page.add(i).read()'
     yield 'let touched = unsafe { super::probe_changed', 'let touched = false && unsafe { super::probe_changed'

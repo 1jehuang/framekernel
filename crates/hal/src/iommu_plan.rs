@@ -34,15 +34,28 @@ pub const DTE_MODE_SHIFT: u64 = 9;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const DTE_BLOCKED: u64 = 0b11;
 
-/// A peer's pending event cannot serve as evidence for a device probe.
-/// Unfiltered diagnostic polling retains its original all-events count.
+/// Diagnostic polling counts all records. VT-d probes require the exact
+/// requester, full fault page and direction, not a command identifier.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r <==> expected.is_none() || expected == Some(observed),
+    ensures r <==> expected.is_none() || expected == Some((sid, page, write)),
 ))]
-pub fn fault_matches(expected: Option<u16>, observed: u16) -> bool {
+pub fn vtd_matches(expected: Option<(u16, u64, bool)>, sid: u16, page: u64, write: bool) -> bool {
     match expected {
-        Some(requester) => requester == observed,
+        Some((id, addr, wr)) => id == sid && addr == page && wr == write,
+        None => true,
+    }
+}
+
+/// QEMU AMD-Vi reports address zero even for nonzero probe pages. Only
+/// attribute I/O page fault events (code 2) to the matching requester.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r <==> expected.is_none() || (expected.unwrap().0 == sid && code == 2),
+))]
+pub fn amd_matches(expected: Option<(u16, u64, bool)>, sid: u16, code: u64) -> bool {
+    match expected {
+        Some((id, _, _)) => id == sid && code == 2,
         None => true,
     }
 }

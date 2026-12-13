@@ -36,6 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 IOMMU = "crates/hal/src/iommu.rs"
+E1000 = "crates/hal/src/e1000.rs"
 MM = "crates/hal/src/mm.rs"
 GUARD = "crates/hal/src/dmaguard.rs"
 PAGING = "crates/hal/src/paging.rs"
@@ -188,14 +189,16 @@ def check(srcs):
     errs, seen = user_claims(srcs[PAGING]), set()
     # Source tripwire, not a proof of device event semantics. Drain all
     # records, but neither backend may credit a peer's event to a probe.
+    if strip_comments(srcs[E1000]).count('faults += crate::iommu::poll_faults_for(&self.dev, f.addr(), false);') != 1:
+        errs.append('review e1000 read fault attribution')
     fault_src = ' '.join(strip_comments(srcs[IOMMU]).split())
     for required in (
-        'hw::poll_faults(Some(source_id(dev.bus, dev.dev, dev.func)))',
+        'hw::poll_faults(Some((source_id(dev.bus, dev.dev, dev.func), page, write)))',
         'return amd_poll_faults(&st, expected);',
         'let (sid, is_write, code) = plan::amd_event_decode(lo);',
         'let sid = hi as u16;',
-        'head = (head + 16) % RING_BYTES; n += plan::fault_matches(expected, sid) as usize;',
-        'w32(u.base, off + 12, 1 << 31); n += plan::fault_matches(expected, sid) as usize;',
+        'head = (head + 16) % RING_BYTES; n += plan::amd_matches(expected, sid, code) as usize;',
+        'w32(u.base, off + 12, 1 << 31); n += plan::vtd_matches(expected, sid, lo & !4095, hi & (1 << 62) == 0) as usize;',
     ):
         if fault_src.count(required) != 1:
             errs.append(f'{IOMMU}: review DMA fault attribution: {required}')
@@ -273,8 +276,12 @@ def check(srcs):
 
 
 MUTANTS = [
-    ('probe loses PCI function', IOMMU, 'hw::poll_faults(Some(source_id(dev.bus, dev.dev, dev.func)))',
-     'hw::poll_faults(Some(source_id(dev.bus, dev.dev, 0)))'),
+    ('e1000 credits unrelated events', E1000, 'faults += crate::iommu::poll_faults_for(&self.dev, f.addr(), false);', 'faults += crate::iommu::poll_faults();'),
+    ('AMD substitutes page fault', IOMMU, 'amd_matches(expected, sid, code)', 'amd_matches(expected, sid, 2)'),
+    ('VT-d drops upper address', IOMMU, 'sid, lo & !4095, hi', 'sid, lo & PTE_ADDR_MASK, hi'),
+    ('VT-d assumes write', IOMMU, 'hi & (1 << 62) == 0) as usize', 'true) as usize'),
+    ('probe loses PCI function', IOMMU, 'hw::poll_faults(Some((source_id(dev.bus, dev.dev, dev.func), page, write)))',
+     'hw::poll_faults(Some((source_id(dev.bus, dev.dev, 0), page, write)))'),
     ('AMD probe counts peer faults', IOMMU, 'return amd_poll_faults(&st, expected);',
      'return amd_poll_faults(&st, None);'),
     ('VT-d probe truncates requester', IOMMU, 'let sid = hi as u16;', 'let sid = (hi & 255) as u16;'),

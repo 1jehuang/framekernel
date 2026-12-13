@@ -95,3 +95,16 @@ for rewrite in 's/(decide (poll n samples = some .disabled))/true/' \
     grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "NVMe claim adapter: rejected $rewrite"
 done
+
+# Decoded event histories: nonmatching records never increase the count.
+audit=$( { cat RkProofs/ProbeFault.lean; printf '\n#print axioms ProbeFault.vtd_insert_nonmatch\n#print axioms ProbeFault.amd_insert_nonmatch\n'; } | lean -DwarningAsError=true --stdin )
+grep -Fx "'ProbeFault.vtd_insert_nonmatch' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+grep -Fx "'ProbeFault.amd_insert_nonmatch' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+for rewrite in 's/f.bdf == target/f.bdf != target/' 's/f.bdf == q.bdf/f.bdf != q.bdf/'; do
+    if out=$(sed "$rewrite" RkProofs/ProbeFault.lean | lean --stdin 2>&1); then
+        echo "fault attribution mutation survived: $rewrite" >&2
+        exit 1
+    fi
+    grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "fault attribution: rejected $rewrite"
+done

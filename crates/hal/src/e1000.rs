@@ -421,7 +421,7 @@ impl E1000 {
         self.wr(REG_TDT, self.tx_next as u32);
         let mut faults = 0;
         for _ in 0..2_000_000u32 {
-            faults += crate::iommu::poll_faults();
+            faults += crate::iommu::poll_faults_for(&self.dev, f.addr(), false);
             // SAFETY: as above.
             let c = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.tx_ring, i)) };
             if c[12] & DESC_DD != 0 && faults > 0 {
