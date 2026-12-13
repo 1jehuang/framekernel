@@ -21,11 +21,29 @@ The generated `linkedHandoff` specializes `BiosTrace.handoff` to the extracted E
 # and stable Rust with the x86_64-unknown-none and x86_64-unknown-linux-musl targets.
 ./scripts/verify-bios-lean.sh                                  # fresh release ELF
 ./scripts/verify-bios-lean.sh path/to/post-fixup/kernel.elf    # audit one artifact
-QEMU_EXTRA_ARGS='-cpu qemu64,+pdpe1gb' ./scripts/run-qemu-bios.sh
-QEMU_EXTRA_ARGS='-cpu qemu64,-pdpe1gb' ./scripts/run-qemu-bios.sh
+QEMU_KVM=0 QEMU_CPU=qemu64,+rdrand,+pdpe1gb ./scripts/run-qemu-bios.sh
+QEMU_KVM=0 QEMU_CPU=qemu64,+rdrand,-pdpe1gb ./scripts/run-qemu-bios.sh
+# Separate runtime checks after the verified trampoline:
+RELEASE=1 ./scripts/run-qemu-iommu.sh --bios
+RELEASE=1 ./scripts/run-qemu-amd-iommu.sh --bios
 ```
 
+The plain BIOS runner opts out of mandatory DMA translation for development.
+The two `--bios` gates require translation, a single high-half Multiboot2
+receipt, domain attachment, a blocked NVMe access to an unmapped frame,
+and a bounded teardown ledger. They exercise emulated remapping after
+`bios_main`, not physical device drain or interrupt isolation on Nitro.
+
 **Recorded local run (2026-12-06 UTC):** The release disk from source `d9186ba` contained `kernel.elf` with SHA-256 `4e7920ca0b2520cd28dd403c40370a9e4bd06bcc5645b729d94f046059d54fc0` (extracted from FAT and compared with the build output). SeaBIOS/QEMU TCG with `qemu64,+pdpe1gb` and `qemu64,-pdpe1gb` both reached the kernel self-test pass marker and exited 33. This was not a new AWS run.
+
+**Translated local runs (2026-12-13 UTC):** Both release runs blocked NVMe
+DMA to an unmapped frame. The VT-d teardown ledger was 45/4096 and AMD-Vi
+was 46/4096. The two builds were not byte-identical. Each disk's FAT
+`kernel.elf` matched its own post-fixup ELF byte-for-byte, and each passed
+the linked Lean certificate and corrupt-image controls separately:
+
+* VT-d SHA-256 `7c88e191b367b2e0b5eeefa018266d298b734fd9039c1cd8ff47f3e26d037d5c`
+* AMD-Vi SHA-256 `dd34f4e70619c3d96fe7acb904f919b2bea66b9b187a7b89afb8f9bc7c412e03`
 
 ## What remains trusted
 

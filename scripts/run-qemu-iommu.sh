@@ -6,8 +6,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/target/qemu-iommu-serial.log"
 mkdir -p "$ROOT/target"
+runner=run-qemu.sh
+if [[ $# == 1 && $1 == --bios ]]; then
+  runner=run-qemu-bios.sh
+  LOG="$ROOT/target/qemu-bios-iommu-serial.log"
+elif (( $# )); then exit 2; fi
 set +e
-IOMMU=1 "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
+IOMMU=1 "$ROOT/scripts/$runner" | tee "$LOG"
 status=("${PIPESTATUS[@]}")
 set -e
 [[ ${status[1]} == 0 ]] || { echo "FAIL: serial log not retained" >&2; exit 1; }
@@ -18,5 +23,5 @@ grep -q 'IOMMU ok: VT-d blocked NVMe DMA to unmapped frame' "$LOG" || { echo "FA
 # DMA ledger must return to baseline (IOMMU tables only) once every NVMe
 # controller instance is dropped: each init pins ~262 frames, so a leak shows
 # up as hundreds of entries after the repeated NVMe self-tests.
-python3 "$ROOT/scripts/check-dma-ledger.py" "$LOG"
+python3 "$ROOT/scripts/check-dma-ledger.py" "$LOG" "$@"
 echo "PASS: VT-d DMA remapping confines NVMe to its domain"

@@ -7,8 +7,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="${AMD_IOMMU_LOG:-$ROOT/target/qemu-amd-iommu-serial.log}"
 mkdir -p "$ROOT/target"
+runner=run-qemu.sh
+if [[ $# == 1 && $1 == --bios ]]; then
+  runner=run-qemu-bios.sh
+  LOG="${AMD_IOMMU_LOG:-$ROOT/target/qemu-bios-amd-iommu-serial.log}"
+elif (( $# )); then exit 2; fi
 set +e
-IOMMU="${AMD_IOMMU_MODE:-amd}" "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
+IOMMU="${AMD_IOMMU_MODE:-amd}" "$ROOT/scripts/$runner" | tee "$LOG"
 status=("${PIPESTATUS[@]}")
 set -e
 [[ ${status[1]} == 0 ]] || { echo "FAIL: serial log not retained" >&2; exit 1; }
@@ -32,5 +37,5 @@ else
   # KVM's in-kernel irqchip; either way the unit must say which it is.
   grep -q 'AMD-Vi unit at .* \(interrupt remapping on\|lacks interrupt remapping\)' "$LOG" || { echo "FAIL: AMD-Vi IR state not reported" >&2; exit 1; }
 fi
-python3 "$ROOT/scripts/check-dma-ledger.py" "$LOG"
+python3 "$ROOT/scripts/check-dma-ledger.py" "$LOG" "$@"
 echo "PASS: AMD-Vi DMA remapping confines NVMe to its domain"

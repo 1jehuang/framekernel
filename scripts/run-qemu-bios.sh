@@ -3,9 +3,15 @@
 # same NVMe scratch disk and isa-debug-exit contract as run-qemu.sh.
 set -euo pipefail
 STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
-# Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
-# dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
-export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
+# Only the plain development run opts out. Never let a caller's inherited
+# opt-out silently weaken a requested translation test.
+IOMMU_ARGS=()
+case ${IOMMU:-0} in
+  0) export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}" ;;
+  1) export RK_REQUIRE_IOMMU=1; IOMMU_ARGS=(-device intel-iommu,aw-bits=48) ;;
+  amd) export RK_REQUIRE_IOMMU=1; IOMMU_ARGS=(-device amd-iommu,dma-remap=on) ;;
+  *) echo 'Unsupported BIOS IOMMU mode' >&2; exit 2 ;;
+esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 "$ROOT/scripts/build-usertests.sh"
@@ -27,6 +33,7 @@ set +e
 "$STALL_RUN" "${QEMU_STALL_SECS:-300}" - \
 qemu-system-x86_64 -machine q35 -smp 2 -m 256M -nographic -serial stdio -monitor none \
   "${CPU_ARGS[@]}" \
+  "${IOMMU_ARGS[@]}" \
   -drive file="$ROOT/target/rust-kernel-bios.img",format=raw,if=ide \
   -drive file="$NVME_IMG",format=raw,if=none,id=nvm \
   -device nvme,serial=rustkernel,drive=nvm \
@@ -34,6 +41,4 @@ qemu-system-x86_64 -machine q35 -smp 2 -m 256M -nographic -serial stdio -monitor
   ${QEMU_EXTRA_ARGS:-} -no-reboot
 rc=$?
 set -e
-[[ "$rc" -eq 33 ]] && exit 0
-echo "QEMU exited with unexpected code: $rc" >&2
-exit "$rc"
+exec bash "$ROOT/scripts/qemu-guest-verdict.sh" "$rc"

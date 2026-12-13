@@ -12,9 +12,10 @@ printf '%s\n' 'IOMMU: VT-d unit 0 at test translating' 'IOMMU: attached test to 
 exit "${BOOT_RC:-0}"
 MOCK
 chmod +x "$d/scripts/run-qemu.sh"
+cp "$d/scripts/run-qemu.sh" "$d/scripts/run-qemu-bios.sh"
 check() {
   local rc=0
-  ROWS="$2" bash "$d/scripts/${runner:-run-qemu-iommu.sh}" > "$d/output" 2>&1 || rc=$?
+  ROWS="$2" bash "$d/scripts/${runner:-run-qemu-iommu.sh}" "${@:4}" > "$d/output" 2>&1 || rc=$?
   if [[ $rc != "$1" ]] || ! grep -Fq "$3" "$d/output"; then cat "$d/output" >&2; return 1; fi
 }
 good='[verdict] dma_ledger=64/4096'
@@ -50,7 +51,16 @@ amd="$amd"$'\n'"$good"
 check 0 "$amd" 'PASS: AMD-Vi'
 BOOT_RC=1 check 1 "$amd" 'kernel boot rc=1'
 PATH="$d/bin:$PATH" check 1 "$amd" 'serial log not retained'
-echo 'PASS: synthetic VT-d ledger and Intel/AMD capture controls'
+boot='[rust-kernel] legacy BIOS boot via Multiboot2 (high half: image at 0xffff800000100000)'
+for runner in run-qemu-iommu.sh run-qemu-amd-iommu.sh; do
+  rows=$good
+  if [[ $runner == run-qemu-amd-iommu.sh ]]; then rows=$amd; fi
+  check 0 "$boot"$'\r\n'"$rows" 'PASS:' --bios
+  for bad in '' "${boot/ffff8000/00000000}" "$boot"$'\n'"$boot" "$boot FAILED"; do
+    check 1 "$bad"$'\n'"$rows" 'expected one complete BIOS' --bios
+  done
+done
+echo 'PASS: synthetic BIOS identity, VT-d ledger and Intel/AMD capture controls'
 irq='[rust-kernel] NVMe irq_live=true polls=0 irq_cmds=12 irq_wakes=0 device_irqs=10'
 printf '%s\r\n' "$irq" > "$d/irq"
 python3 scripts/check-nvme-irq.py "$d/irq"
