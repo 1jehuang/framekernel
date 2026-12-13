@@ -74,6 +74,10 @@ ALLOWED = {
 
 # Required bodies: (file, impl-or-None, fn, [regexes that must all match]).
 BODIES = [
+    (TLB, None, "CpuRoots", [r"\A\s*RootCells \{\s*slots: &ROOTS\[cpu\],\s*ovf: &ROOTS_OVF\[cpu\],\s*last: &LAST_NOTED\[cpu\],\s*\}\s*\Z"]),
+    (PROTO, None, "holds", [r"\A\s*crate::rootset_plan::may_hold\(s\.ovf\(\), root, \|i\| s\.get\(i\)\)\s*\Z"]),
+    (PROTO, "impl rootset::Slots for RootCells<'_>", "get", [r"\A\s*self\.slots\[i\]\.load\(Ordering::SeqCst\)\s*\Z"]),
+    (PROTO, "impl rootset::Slots for RootCells<'_>", "ovf", [r"\A\s*self\.ovf\.load\(Ordering::SeqCst\)\s*\Z"]),
     (TLB, "impl Initiator for X86", "is_target",
      [r"wants_ipi\(\s*ONLINE\[cpu\]\.load", r"USER_CPU\[cpu\]\.load", r"rootset::holds\(&CpuRoots\(cpu\), self\.root\)"]),
     (TLB, "impl Initiator for X86", "publish", [r"^\s*GEN\.publish\(generation\);\s*$"]),
@@ -218,6 +222,10 @@ def check(srcs):
 
 
 MUTANTS = [
+    ("root scan aliases first CPU", TLB, "slots: &ROOTS[cpu],", "slots: &ROOTS[0],"),
+    ("root scan ignores overflow", PROTO, "may_hold(s.ovf(), root,", "may_hold(false, root,"),
+    ("root scan repeats first slot", PROTO, "self.slots[i].load(Ordering::SeqCst)", "self.slots[0].load(Ordering::SeqCst)"),
+    ("overflow scan loses SC", PROTO, "self.ovf.load(Ordering::SeqCst)", "self.ovf.load(Ordering::Relaxed)"),
     ("flush_page_targets reports success regardless of the rounds",
      TLB, "\n    ok\n}\n\n/// Extra request rounds", "\n    true\n}\n\n/// Extra request rounds"),
     ("flush_page_targets uses a local counter instead of the locked generation",

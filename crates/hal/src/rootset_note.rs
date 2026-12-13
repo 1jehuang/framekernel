@@ -41,8 +41,9 @@
 //! Proved: every root that this CPU may cache (loaded since its last full
 //! flush, except 0 and the kernel root) is advertised: the overflow flag is
 //! set or some slot holds it. A remote `may_hold` over a stable slot or the
-//! flag therefore targets this CPU (`rootset_plan::may_hold`), and the Kani
-//! torn-scan harness covers a scan concurrent with a prune.
+//! flag therefore targets this CPU (`rootset_plan::may_hold`). A negative
+//! torn scan of an initially cached root requires a retiring prune before
+//! the missed slot read (`lemma_negative_scan_retirement`).
 //!
 //! Also proved: the root an entry stub can load is the live root, so it is
 //! advertised whenever it is tracked (`lemma_entry_root_advertised`).
@@ -288,6 +289,79 @@ pub proof fn lemma_entry_root_advertised(kernel: u64, boot: u64, evs: Seq<Ev>)
     lemma_cached_roots_advertised(kernel, boot, evs);
     let s = run(init_ap(kernel, boot), evs);
     assert(s.cached.insert(s.pair) =~= s.cached);
+}
+
+/// A nonzero advertised slot survives arbitrary intervening owner steps,
+/// unless a full flush prunes a root that is neither current nor pending.
+proof fn lemma_slot_or_flush(s: Cpu, evs: Seq<Ev>, kernel: u64, j: int, r: u64)
+    requires inv(s, kernel), valid(s, evs, kernel), tracked(r, kernel),
+        0 <= j < SLOTS, s.slots[j] == r,
+    ensures run(s, evs).slots[j] == r || exists|k: int| 0 <= k < evs.len()
+        && #[trigger] evs[k] is Prune
+        && !keep(r, run(s, evs.take(k)).cur, run(s, evs.take(k)).last, kernel),
+    decreases evs.len(),
+{
+    if evs.len() == 0 { return; }
+    let pre = evs.drop_last();
+    lemma_slot_or_flush(s, pre, kernel, j, r);
+    let t = run(s, pre);
+    if t.slots[j] != r {
+        let k = choose|k: int| 0 <= k < pre.len() && #[trigger] pre[k] is Prune
+            && !keep(r, run(s, pre.take(k)).cur, run(s, pre.take(k)).last, kernel);
+        assert(pre.take(k) =~= evs.take(k));
+        assert(evs[k] == pre[k]);
+        return;
+    }
+    match evs.last() {
+        Ev::Prune { snap, plan, clear } => {
+            if keep(r, t.cur, t.last, kernel) {
+                assert(snap@[j] == r);
+                assert(plan@[j].is_none());
+                assert(applied(snap, plan, j) == r);
+            } else {
+                let k = evs.len() - 1;
+                assert(evs.take(k) =~= pre);
+                assert(evs[k] is Prune);
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Overflow is sampled first, then each slot at its own cut in the
+/// continuation. No simultaneous snapshot or bound on intervening steps.
+/// A negative scan of an initially cached tenant root witnesses retirement
+/// before one of the reads. Later refills are outside this claim.
+pub proof fn lemma_negative_scan_retirement(kernel: u64, boot: u64, before: Seq<Ev>,
+    during: Seq<Ev>, cut: spec_fn(int) -> int, r: u64)
+    requires
+        valid(init_ap(kernel, boot), before, kernel), tracked(r, kernel), r != boot,
+        run(init_ap(kernel, boot), before).cached.contains(r),
+        !run(init_ap(kernel, boot), before).ovf,
+        forall|i: int| 0 <= i < SLOTS ==> {
+            let n = #[trigger] cut(i);
+            let s = run(init_ap(kernel, boot), before);
+            &&& 0 <= n <= during.len()
+            &&& valid(s, during.take(n), kernel)
+            &&& run(s, during.take(n)).slots[i] != r
+        },
+    ensures ({
+        let s = run(init_ap(kernel, boot), before);
+        exists|j: int, k: int| 0 <= j < SLOTS && s.slots[j] == r && 0 <= k < #[trigger] cut(j)
+            && #[trigger] during[k] is Prune
+            && run(s, during.take(k)).cur != r && run(s, during.take(k)).last != r
+    }),
+{
+    lemma_cached_roots_advertised(kernel, boot, before);
+    let s = run(init_ap(kernel, boot), before);
+    assert(adv(s, r));
+    let j = choose|j: int| 0 <= j < SLOTS && s.slots[j] == r;
+    let obs = during.take(cut(j));
+    lemma_slot_or_flush(s, obs, kernel, j, r);
+    let k = choose|k: int| 0 <= k < obs.len() && #[trigger] obs[k] is Prune
+        && !keep(r, run(s, obs.take(k)).cur, run(s, obs.take(k)).last, kernel);
+    assert(obs.take(k) =~= during.take(k));
+    assert(during[k] == obs[k]);
 }
 
 } // verus!
