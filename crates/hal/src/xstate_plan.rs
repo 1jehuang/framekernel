@@ -7,7 +7,7 @@
 //! Proved for all CPUID values and save-area sizes:
 //! - [`plan_xcr0`] only ever returns XCR0 = x87|SSE|AVX (never AVX-512, AMX
 //!   or any other component), and only when CPUID advertises XSAVE, AVX and
-//!   all three components and the AVX component sits at offset 576 inside
+//!   all three components and the 256-byte AVX component sits at offset 576 inside
 //!   the save area (so the XSAVE header at 512..576 fits too). Conversely it
 //!   enables whenever all of that holds (no silent fallback to FXSAVE).
 //! - [`plan_save_mode`] picks XSAVEC exactly when CPUID 0xD.1 EAX[1] is set.
@@ -39,9 +39,12 @@ pub const XSAVE_MODE_XSAVEC: u8 = 2;
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         (r is Some) == (leaf1_ecx & (1u32 << 26) != 0 && leaf1_ecx & (1u32 << 28) != 0
-            && d0_eax & 7u32 == 7u32 && d2_ebx == 576u32
+            && d0_eax & 7u32 == 7u32 && d2_ebx == 576u32 && d2_eax == 256u32
             && d2_ebx as int + d2_eax as int <= area as int),
-        r is Some ==> r->Some_0 == 7u64 && XSAVE_HEADER_OFFSET + 64 <= area,
+        r is Some ==> r->Some_0 == 7u64
+            && XSAVE_HEADER_OFFSET + 64 == d2_ebx as int
+            && d2_ebx as int + d2_eax as int == XSAVE_AVX_BYTES
+            && XSAVE_AVX_BYTES <= area,
 ))]
 pub fn plan_xcr0(
     leaf1_ecx: u32,
@@ -64,6 +67,11 @@ pub fn plan_xcr0(
     }
     // The AVX component must sit where the standard format puts it and fit.
     if d2_ebx != XSAVE_AVX_OFFSET {
+        return None;
+    }
+    // Every task image must cover all sixteen YMM upper halves, even if
+    // CPUID reports a shorter component that would fit a smaller buffer.
+    if d2_eax != 256 {
         return None;
     }
     match (d2_ebx as usize).checked_add(d2_eax as usize) {
