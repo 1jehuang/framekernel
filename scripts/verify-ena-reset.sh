@@ -29,3 +29,16 @@ if out=$(sed 's/r u = 1/r u = 0/' "$model" | lake env lean --stdin 2>&1); then
 fi
 grep -q 'case inl' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form TSO rejected ENA admission that leaves the boot claim clear'
+
+lake build RkProofs.EnaReset RkProofs.EnaAdmission >/dev/null
+model=RkProofs/EnaRetirement.lean
+audit=$({ cat "$model"; echo '#print axioms EnaRetirement.batch'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'EnaRetirement.batch' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+for edit in 's/else pages$/else []/' 's/!revoked a/!revoked 0/' 's/pinned a \&\&/false \&\&/'; do
+    if out=$(sed "$edit" "$model" | lake env lean --stdin 2>&1); then
+        echo "ENA retained-page mutation survived: $edit" >&2
+        exit 1
+    fi
+    grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "ENA retirement rejected $edit"
+done
