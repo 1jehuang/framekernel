@@ -26,6 +26,14 @@ if args.efi:
         raw = Path(tmp) / 'text'
         subprocess.run(['objcopy', '-O', 'binary', '-j', '.text', args.efi, raw], check=True)
         image = raw.read_bytes()
-        if image.find(code) < 0 or image.find(code) != image.rfind(code):
+        def unique(text):
+            return text.find(code) >= 0 and text.find(code) == text.rfind(code)
+
+        if not unique(image):
             raise SystemExit('missing or duplicate Form handback bytes in EFI')
+        offset = image.index(code)
+        corrupt = bytearray(image)
+        corrupt[offset + len(code) - 1] ^= 1
+        if unique(corrupt) or unique(image + code):
+            raise SystemExit('Form handback corruption or duplication survived')
         print(f'linked Form handback: {len(code)} bytes match')
