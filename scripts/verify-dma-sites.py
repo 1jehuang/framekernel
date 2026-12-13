@@ -145,8 +145,27 @@ def user_claims(raw):
     return errors
 
 
+def deferred_release(raw):
+    """Pin both dma_unpin overloads and the success-only tag clear, not allocator internals."""
+    src = strip_comments(raw)
+    expected = [
+        'fn dma_unpin(addr: u64) -> bool { FRAME_ALLOC.lock().dma_unpin(addr)',
+        ('fn dma_unpin(&mut self, addr: u64) -> bool { match crate::dma_pins::unpin_b( '
+         '&mut self.dma_pins, self.pins_hw, &mut self.pin_buckets, addr, ) { '
+         'crate::dma_pins::Unpin::NotPinned => false, crate::dma_pins::Unpin::Held => true, '
+         'crate::dma_pins::Unpin::Released { deferred } => { if deferred { '
+         'self.try_dealloc_frame(PhysFrame::from_raw(addr)); } true } }'),
+        ('fn try_dealloc_frame(&mut self, frame: PhysFrame) -> bool { let addr = frame.addr; '
+         'let freed = self.try_dealloc_frame_inner(frame); if freed { crate::dmaguard::on_free(addr); } freed'),
+    ]
+    actual = [' '.join(src[a:b].split()) for name, a, b in fn_spans(src)
+              if name in ('dma_unpin', 'try_dealloc_frame')]
+    return [] if sorted(actual) == sorted(expected) else [f'{MM}: review locked deferred release and tag clear']
+
+
 def check(srcs):
     errs, seen = user_claims(srcs[PAGING]), set()
+    errs.extend(deferred_release(srcs[MM]))
     for f, raw in srcs.items():
         src = strip_comments(raw)
         spans, tests = None, None
@@ -220,6 +239,13 @@ def check(srcs):
 
 
 MUTANTS = [
+    ('unpin wrapper redirects frame', MM, 'FRAME_ALLOC.lock().dma_unpin(addr)',
+     'FRAME_ALLOC.lock().dma_unpin(addr + PAGE_SIZE)'),
+    ('release skips owner deferral check', MM, 'if deferred {', 'if true {'),
+    ('retry frees a neighboring frame', MM, 'if deferred {\n                    self.try_dealloc_frame(PhysFrame::from_raw(addr));',
+     'if deferred {\n                    self.try_dealloc_frame(PhysFrame::from_raw(addr + PAGE_SIZE));'),
+    ('tag cleared on unsuccessful free', MM, 'if freed {\n            crate::dmaguard::on_free(addr);',
+     'if true {\n            crate::dmaguard::on_free(addr);'),
     ("KPTI scratch frame skips user claim", PAGING,
      "if crate::dmaguard::claim_user(pa) != crate::dmaguard::Claim::Ok {", "if false {"),
     ("CoW copy claims old rather than fresh frame", PAGING,

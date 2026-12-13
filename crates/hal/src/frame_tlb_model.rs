@@ -602,31 +602,36 @@ pub proof fn lemma_deferred_permission(s: St, t: nat, h: Seq<Step>)
     }
 }
 
-/// A deferred retry needs the original holder's CPU release permission to
-/// remain valid until unpin. This is an explicit lifetime premise, not a
-/// claim about lock scheduling. `h` is the hardware outcome before unpin;
+/// CPU permission is needed at deferral, not at unpin. The owner must
+/// stay parked until unpin, but peer acknowledgements may regress. An
+/// empty trace recovers immediate retry. `h` is the hardware outcome before unpin;
 /// `unmap_post` assumes a completed invalidation really removed the mapping.
 pub(crate) fn refine_deferred_retry(
     revoked: bool, addr: u64, pins: &mut [crate::dma_pins::DmaPin], hw: usize,
     buckets: &mut [u16], Ghost(s): Ghost<St>, Ghost(t): Ghost<nat>,
     Ghost(g): Ghost<crate::dma_isolation::Dma>, Ghost(h): Ghost<crate::dma_isolation::Dma>,
+    Ghost(initial): Ghost<St>, Ghost(trace): Ghost<Seq<Step>>,
     Ghost(d): Ghost<u16>,
 ) -> (retry: bool)
     requires
         reuse_inv(s, old(pins)@),
+        inv(initial), valid(initial, trace), s == run(initial, trace),
         crate::dma_isolation::iso(g),
         crate::dma_isolation::unmap_post(g, h, d, addr, revoked),
         crate::dma_pins::wf(old(pins)@, hw as int),
         crate::dma_pins::bwf(old(pins)@, old(buckets)@, old(buckets)@.len() as usize),
         forall|i: int| 0 <= i < old(pins)@.len()
             && crate::dma_pins::live_for(old(pins)@, i, addr) && old(pins)@[i].free_deferred
-            ==> enabled(s, Step::Free(t)) && held(s.pc[t]) == addr,
+            ==> enabled(initial, Step::Free(t)) && held(initial.pc[t]) == addr
+                && parked_interval(initial, t, trace, false),
     ensures
         !revoked ==> !retry && final(pins)@ == old(pins)@ && final(buckets)@ == old(buckets)@,
         retry <==> revoked && crate::dma_pins::holds(old(pins)@, addr) == (1nat, true),
         forall|a: u64| a != addr ==> crate::dma_pins::holds(final(pins)@, a)
             == crate::dma_pins::holds(old(pins)@, a),
-        retry ==> revoked && enabled(s, Step::Free(t)) && held(s.pc[t]) == addr
+        retry ==> revoked && enabled(initial, Step::Free(t)) && held(s.pc[t]) == addr
+            && s.pc[t] == initial.pc[t] && !s.free.contains(addr)
+            && next(s, Step::Free(t)).free.contains(addr)
             && uncached(s, addr) && !crate::dma_pins::pinned(final(pins)@, addr)
             && (forall|e: u16| !h.reach.contains((e, addr)))
             && reuse_inv(next(s, Step::Free(t)), final(pins)@),
@@ -646,7 +651,7 @@ pub(crate) fn refine_deferred_retry(
     match outcome {
         crate::dma_pins::Unpin::Released { deferred: true } => {
             proof {
-                lemma_gate_free_preserves(s, t);
+                lemma_deferred_effect(initial, t, trace);
                 let after = next(s, Step::Free(t));
                 assert(after.free.contains(addr));
                 assert forall|a: u64| #[trigger] after.free.contains(a)

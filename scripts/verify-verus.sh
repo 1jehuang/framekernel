@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|                && parked_interval(initial, t, trace, false),|                && true,|deferred unpin forgets CPU owner parking"
   "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|        claimed != e & ADDR,|        true,|CoW copy admits the original shared frame"
   "crates/hal/verus/dmaguard_step.rs|crates/hal/src/dmaguard_step.rs|    &&& (at != protected|    &&& (at != protected \|\| tag(w, protected) == USER|packed claim history permits DMA takeover of USER"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|Ok(l) => l \| soft,|Ok(l) => (l ^ 4096) \| soft,|leaf publication substitutes adjacent frame after claim"
