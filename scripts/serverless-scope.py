@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import unicodedata
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = 'docs/SERVERLESS-RELEASE-CONTRACT.md'
@@ -70,6 +71,13 @@ def unique_keys(pairs):
 
 def check_review(data, template):
     # Shape and consistency only. Names and references are not authenticated.
+    today = date.today()
+    def identity(name):
+        name = unicodedata.normalize('NFKC', name).casefold()
+        if any(unicodedata.category(c).startswith('C') for c in name):
+            raise ValueError('control or format character in review identity')
+        return ' '.join(name.split())
+
     def check_fields(value, expected):
         if isinstance(expected, dict):
             if not isinstance(value, dict) or value.keys() != expected.keys():
@@ -89,10 +97,13 @@ def check_review(data, template):
             decision = row[role]
             if decision['decision'] != 'accept':
                 raise ValueError('not all exclusions accepted')
-            if date.fromisoformat(decision['date']).isoformat() != decision['date']:
+            reviewed = date.fromisoformat(decision['date'])
+            if reviewed.isoformat() != decision['date']:
                 raise ValueError('expected YYYY-MM-DD')
-        names = tuple(' '.join(row[r]['name'].casefold().split()) for r in ('owner', 'reviewer'))
-        if any(name in {'owner', 'reviewer', 'security reviewer', 'release owner',
+            if reviewed > today:
+                raise ValueError('future review date')
+        names = tuple(identity(row[r]['name']) for r in ('owner', 'reviewer'))
+        if any(name in {'', 'pending', 'tbd', 'owner', 'reviewer', 'security reviewer', 'release owner',
                         'independent security reviewer'} for name in names):
             raise ValueError('name the people, not just their roles')
         if names[0] == names[1]:

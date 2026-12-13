@@ -56,6 +56,27 @@ class Review(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.check(data)
 
+    def test_consistent_but_invalid_reviewers(self):
+        # Mutate all rows so cross-row inconsistency cannot mask a failure.
+        for change in (dict(name='Ｓynthetic owner'), dict(name='synthetic\u200b owner'),
+                       dict(name='ＰＥＮＤＩＮＧ'), dict(name='\u202eowner'),
+                       dict(date='9999-12-31')):
+            data = deepcopy(self.data)
+            for row in data['exclusions'].values():
+                row['reviewer'].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.check(data)
+
+    def test_canonical_names(self):
+        for row in self.data['exclusions'].values():
+            row['owner']['name'] = 'Renée Example'
+            row['reviewer']['name'] = 'Rene\u0301e Example'
+        with self.assertRaisesRegex(ValueError, 'independent reviewer'):
+            self.check(self.data)
+        for row in self.data['exclusions'].values():
+            row['reviewer']['name'] = '李 Example'
+        self.check(self.data)
+
 
 if __name__ == '__main__':
     unittest.main()
