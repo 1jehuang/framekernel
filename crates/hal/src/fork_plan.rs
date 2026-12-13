@@ -28,6 +28,17 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// A successful round need not have cleared a concurrent failure. Require
+/// both its acknowledgement and a clean observation before copying.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == (acknowledged && !still_stale),
+))]
+pub(crate) fn recovered_for_copy(acknowledged: bool, still_stale: bool) -> bool {
+    acknowledged && !still_stale
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const P: u64 = 1 << 0;
 #[cfg_attr(verus_keep_ghost, verus_verify)]

@@ -73,7 +73,22 @@ bash "$ROOT/scripts/qemu-guest-verdict.sh" "$rc"
 { grep -a '^FORKRSS' "$SERIAL_LOG" || true; } | tr -d '\r' | tee "$RUN_DIR/forkrss.txt"
 [[ -n "${JOB_OUT:-}" ]] && cp "$RUN_DIR/forkrss.txt" "$SERIAL_LOG" "$JOB_OUT/" 2>/dev/null || true
 grep -a -E 'panic|PANIC|scripted workload|FORKRSS' "$SERIAL_LOG" | tail -8 || true
-[[ $(grep -c 'rt_us=' "$RUN_DIR/forkrss.txt") -ge 3 ]] || { echo "forkrss: incomplete" >&2; exit 1; }
-# Fail loudly if the guest ran a different n than requested.
-bad=$(grep -E '^FORKRSS mb=' "$RUN_DIR/forkrss.txt" | grep -v " n=$FORKRSS_N\$" || true)
-[[ -z "$bad" ]] || { echo "[forkrss-qemu] FAIL: requested n=$FORKRSS_N, guest reported: $bad" >&2; exit 1; }
+# Validate each requested sample and summary, not an arbitrary line count.
+python3 - "$RUN_DIR/forkrss.txt" "$FORKRSS_N" "$FORKRSS_SIZES" <<'PYTHON'
+import re, sys
+from pathlib import Path
+path, runs, sizes = sys.argv[1:]
+rows = iter(Path(path).read_text().splitlines())
+def require(pattern):
+    row = next(rows, None)
+    if row is None or not re.fullmatch(pattern, row):
+        raise SystemExit(f"forkrss: expected {pattern}, got {row!r}")
+if not sizes.split():
+    raise SystemExit("forkrss: missing sizes")
+for mb in map(int, sizes.split()):
+    for i in range(int(runs)):
+        require(rf"FORKRSS_S mb={mb} i={i} fork_us=[0-9]+ rt_us=[0-9]+")
+    require(rf"FORKRSS mb={mb} fork_us=[0-9]+ rt_us=[0-9]+ fails=0 n={int(runs)}")
+if next(rows, None) is not None:
+    raise SystemExit("forkrss: unexpected extra receipt")
+PYTHON

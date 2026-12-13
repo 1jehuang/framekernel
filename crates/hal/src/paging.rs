@@ -1934,8 +1934,13 @@ mod x86_64 {
             // CPU a writable translation of `old`: drain it before the copy
             // so no write lands in `old` after it was copied. Not
             // acknowledged: change nothing and let the fault retry.
-            if crate::tlb::stale_possible() && !crate::tlb::flush_all_cpus() {
-                return CowFault::Resolved;
+            if crate::tlb::stale_possible() {
+                let acknowledged = crate::tlb::flush_all_cpus();
+                // A pinned waiter may have cancelled the recovery while
+                // this round was in flight. Retry before allocating a copy.
+                if !fork_plan::recovered_for_copy(acknowledged, crate::tlb::stale_possible()) {
+                    return CowFault::Resolved;
+                }
             }
             let new = match mm::alloc_frame_charged() {
                 Ok(f) => f,

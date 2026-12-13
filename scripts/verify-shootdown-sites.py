@@ -122,19 +122,19 @@ BODIES = [
     (ACK, None, "wants_ipi", [r"online && \(!user_only \|\| user\(\)\) && \(root == 0 \|\| holds\(\)\)"]),
     (TLB, None, "flush_page_targets", [
         r"let root = if user_only \{\s*effective_root\(root, kernel_root\(\)\)\s*\} else \{\s*0\s*\};\s*let me = self_index\(\);",
-        r"Wait::GiveUp => \{\s*TIMEOUT_TAINT\.fail\(\);\s*FAILED\.fetch_add\(1, Ordering::Relaxed\);\s*return false;",
-        r"let Some\(mut generation\) = w\.guard else \{\s*TIMEOUT_TAINT\.fail\(\);\s*return false;\s*\};\s*"
-        r"let recovering = kind == Kind::Full && !user_only && TIMEOUT_TAINT\.begin\(\);\s*"
+        r"Wait::GiveUp => \{\s*TIMEOUT_TAINT\.record_flush_failure\(\);\s*FAILED\.fetch_add\(1, Ordering::Relaxed\);\s*return false;",
+        r"let Some\(mut generation\) = w\.guard else \{\s*TIMEOUT_TAINT\.record_flush_failure\(\);\s*return false;\s*\};\s*"
+        r"let recovering = kind == Kind::Full && !user_only && TIMEOUT_TAINT\.begin_flush_recovery\(\);\s*"
         r"if recovering \{\s*#\[cfg\([^\]]+\)\]\s*hw::flush_all\(\);\s*\}\s*"
         r"let mut a = X86 \{\s*me,\s*user_only,\s*root,\s*\};",
         r"let ok = crate::tlb_ack::shootdown_rounds\(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES\);\s*"
-        r"if !ok \{\s*TIMEOUT_TAINT\.fail\(\);\s*\} else if recovering \{\s*TIMEOUT_TAINT\.commit\(\);\s*\}",
+        r"if !ok \{\s*TIMEOUT_TAINT\.record_flush_failure\(\);\s*\} else if recovering \{\s*TIMEOUT_TAINT\.commit_flush_recovery\(\);\s*\}",
         r"\n\s*ok\s*$"]),
-    (TLB, "impl Recovery", "begin", [r"self\.0\s*\.compare_exchange\(Self::DIRTY,\s*Self::RECOVERING,\s*Ordering::SeqCst,\s*Ordering::SeqCst\)\s*\.is_ok\(\)"]),
-    (TLB, "impl Recovery", "fail", [r"\A\s*self\.0\.store\(Self::DIRTY, Ordering::SeqCst\);\s*\Z"]),
-    (TLB, "impl Recovery", "stale", [r"\A\s*self\.0\.load\(Ordering::SeqCst\) != Self::CLEAN\s*\Z"]),
-    (TLB, None, "stale_possible", [r"\A\s*TIMEOUT_TAINT\.stale\(\)\s*\Z"]),
-    (TLB, "impl Recovery", "commit", [r"self\.0\.compare_exchange\(\s*Self::RECOVERING,\s*Self::CLEAN,\s*Ordering::SeqCst,\s*Ordering::SeqCst,?\s*\)"]),
+    (TLB, "impl Recovery", "begin_flush_recovery", [r"self\.0\s*\.compare_exchange\(Self::DIRTY,\s*Self::RECOVERING,\s*Ordering::SeqCst,\s*Ordering::SeqCst\)\s*\.is_ok\(\)"]),
+    (TLB, "impl Recovery", "record_flush_failure", [r"\A\s*self\.0\.store\(Self::DIRTY, Ordering::SeqCst\);\s*\Z"]),
+    (TLB, "impl Recovery", "flush_tainted", [r"\A\s*self\.0\.load\(Ordering::SeqCst\) != Self::CLEAN\s*\Z"]),
+    (TLB, None, "stale_possible", [r"\A\s*TIMEOUT_TAINT\.flush_tainted\(\)\s*\Z"]),
+    (TLB, "impl Recovery", "commit_flush_recovery", [r"self\.0\.compare_exchange\(\s*Self::RECOVERING,\s*Self::CLEAN,\s*Ordering::SeqCst,\s*Ordering::SeqCst,?\s*\)"]),
     (TLB, None, "handle_ipi",
      [r"if me < MAX_CPUS\s*&& crate::tlb_pin::may_answer\(me, MAX_CPUS, PINNED\[me\]\.load\(Ordering::Acquire\)\)\s*\{\s*respond_timed\(me\);"]),
     (TLB, "impl Waiter for X86Waiter", "pinned",
@@ -265,9 +265,9 @@ def check(srcs):
 MUTANTS = [
     ("recovery exposed as clean", TLB, "!= Self::CLEAN", "== Self::DIRTY"),
     ("failure preserves recovery credit", TLB, "self.0.store(Self::DIRTY,", "self.0.store(Self::RECOVERING,"),
-    ("pinned failure goes unrecorded", TLB, "Wait::GiveUp => {\n                TIMEOUT_TAINT.fail();", "Wait::GiveUp => {"),
+    ("pinned failure goes unrecorded", TLB, "Wait::GiveUp => {\n                TIMEOUT_TAINT.record_flush_failure();", "Wait::GiveUp => {"),
     ("recovery clears peer failure", TLB, "Self::RECOVERING, Self::CLEAN,", "Self::DIRTY, Self::CLEAN,"),
-    ("scoped recovery clears global taint", TLB, "!user_only && TIMEOUT_TAINT.begin()", "TIMEOUT_TAINT.begin()"),
+    ("scoped recovery clears global taint", TLB, "!user_only && TIMEOUT_TAINT.begin_flush_recovery()", "TIMEOUT_TAINT.begin_flush_recovery()"),
     ("recovery omits second local flush", TLB, "        hw::flush_all();\n    }\n    let mut a = X86", "    }\n    let mut a = X86"),
     ("broadcast narrowed at adapter", TLB, "        user_only,\n        root,\n    };", "        user_only: true,\n        root,\n    };"),
     ("early extra AP check-in", SMP, "crate::lapic::software_enable(base, 0xFF);",

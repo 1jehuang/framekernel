@@ -334,11 +334,12 @@ grep -Fq 'Tactic `decide` proved' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form rejected surviving pending walks and wrong-CPU drain'
 lake build RkProofs.TableDrain >/dev/null
 recovery=RkProofs/TlbRecovery.lean
-audit=$({ cat "$recovery"; echo '#print axioms TlbRecovery.dirty_persists'; echo '#print axioms TlbRecovery.fresh_recovery_clears'; } | lake env lean -DwarningAsError=true --stdin)
+audit=$({ cat "$recovery"; echo '#print axioms TlbRecovery.dirty_persists'; echo '#print axioms TlbRecovery.fresh_recovery_clears'; echo '#print axioms TlbRecovery.copy_requires_recovery'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'TlbRecovery.copy_requires_recovery' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
 for theorem in dirty_persists fresh_recovery_clears; do
     grep -Fx "'TlbRecovery.$theorem' depends on axioms: [propext]" <<<"$audit"
 done
-for m in 's/if let .recovering := s then .clean else s/.clean/' \
+for m in 's/ack \&\& !flagged s/ack/' 's/ack \&\& !flagged s/!flagged s/' 's/if let .recovering := s then .clean else s/.clean/' \
     's/| .fail => .dirty/| .fail => s/' \
     's/| .commit true true =>/| .commit _ true =>/' \
     's/| .commit true true =>/| .commit true _ =>/'; do

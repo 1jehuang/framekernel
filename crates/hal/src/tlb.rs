@@ -760,19 +760,19 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
             Wait::Acquired => break,
             Wait::Retry => core::hint::spin_loop(),
             Wait::GiveUp => {
-                TIMEOUT_TAINT.fail();
+                TIMEOUT_TAINT.record_flush_failure();
                 FAILED.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
         }
     }
     let Some(mut generation) = w.guard else {
-        TIMEOUT_TAINT.fail();
+        TIMEOUT_TAINT.record_flush_failure();
         return false;
     };
     // The caller's initial local flush may predate a failure while we
     // waited for LOCK. Cover that interval before publishing recovery.
-    let recovering = kind == Kind::Full && !user_only && TIMEOUT_TAINT.begin();
+    let recovering = kind == Kind::Full && !user_only && TIMEOUT_TAINT.begin_flush_recovery();
     if recovering {
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
         hw::flush_all();
@@ -793,9 +793,9 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
     // depends on the root publication and pruning protocol.
     let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);
     if !ok {
-        TIMEOUT_TAINT.fail();
+        TIMEOUT_TAINT.record_flush_failure();
     } else if recovering {
-        TIMEOUT_TAINT.commit();
+        TIMEOUT_TAINT.commit_flush_recovery();
     }
     if remote {
         KIND_CYC[kind as usize].fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
@@ -836,23 +836,23 @@ impl Recovery {
     const DIRTY: u8 = 1;
     const RECOVERING: u8 = 2;
 
-    fn fail(&self) {
+    fn record_flush_failure(&self) {
         self.0.store(Self::DIRTY, Ordering::SeqCst);
     }
 
-    fn begin(&self) -> bool {
+    fn begin_flush_recovery(&self) -> bool {
         self.0
             .compare_exchange(Self::DIRTY, Self::RECOVERING, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
-    fn commit(&self) {
+    fn commit_flush_recovery(&self) {
         let _ = self.0.compare_exchange(
             Self::RECOVERING, Self::CLEAN, Ordering::SeqCst, Ordering::SeqCst,
         );
     }
 
-    fn stale(&self) -> bool {
+    fn flush_tainted(&self) -> bool {
         self.0.load(Ordering::SeqCst) != Self::CLEAN
     }
 }
@@ -862,7 +862,7 @@ impl Recovery {
 /// writes through a stale writable entry would otherwise land in the old
 /// frame after the copy and be lost (docs/tla cfg tlb_timeout).
 pub fn stale_possible() -> bool {
-    TIMEOUT_TAINT.stale()
+    TIMEOUT_TAINT.flush_tainted()
 }
 
 struct X86Waiter {

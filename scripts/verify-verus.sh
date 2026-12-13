@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    acknowledged && !still_stale|    acknowledged|CoW copy ignores racing failure"
+  "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    acknowledged && !still_stale|    !still_stale|CoW copy ignores missing recovery ACK"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|e.extend_scan(index);|let _ = index;|join omits scan extension"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|e.mark_online(index);|e.mark_online(0);|join publishes wrong CPU"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|e.flush_joiner(index);|let _ = index;|join omits final flush"

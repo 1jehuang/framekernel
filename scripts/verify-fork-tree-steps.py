@@ -146,7 +146,18 @@ def check(src):
             for g in rows[n][2]:
                 if g not in before:
                     errs.append(f"{fn}: site '{rows[n][1]}' ({rows[n][3]}) lacks guard '{g}'")
-        del text
+        if fn == "cow_fault":
+            guard = compact("""if crate::tlb::stale_possible() {
+                let acknowledged = crate::tlb::flush_all_cpus();
+                if !fork_plan::recovered_for_copy(acknowledged, crate::tlb::stale_possible()) {
+                    return CowFault::Resolved;
+                }
+            }
+            let new = match mm::alloc_frame_charged() {""")
+            code = compact(text)
+            copy = "core::ptr::copy_nonoverlapping("
+            if code.count(guard) != 1 or code.count(copy) != 1 or code.index(guard) > code.index(copy):
+                errs.append("cow_fault: require acknowledged, still-clean recovery before copying")
     for n, r in enumerate(rows):
         if used[n] == 0:
             errs.append(f"stale row: {r[0]}: {r[1]}")
@@ -154,6 +165,8 @@ def check(src):
 
 
 MUTANTS = [
+    ("recovered_for_copy(acknowledged, crate::tlb::stale_possible())", "recovered_for_copy(acknowledged, false)", "lost post-flush observation"),
+    ("recovered_for_copy(acknowledged, crate::tlb::stale_possible())", "recovered_for_copy(true, crate::tlb::stale_possible())", "substituted recovery ACK"),
     ("if !m.cow_share(c & ADDRESS) {", "if false {", "push-down duplicates a child without taking its reference"),
     ("if !m.cow_is_shared(t) {", "if m.cow_is_shared(t) {", "adopt while still shared"),
     ("m.cow_put(c & ADDRESS);", "m.cow_put(new);", "rollback drops the wrong child"),

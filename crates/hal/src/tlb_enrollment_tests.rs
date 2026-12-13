@@ -89,15 +89,17 @@ fn skipped_joiner_cannot_retain_prechange_translation() {
 #[test]
 fn pinned_failure_cancels_a_concurrent_recovery() {
     use super::{AtomicU8, Recovery};
+    use crate::paging::fork_plan::recovered_for_copy;
     let flag = Recovery(AtomicU8::new(Recovery::CLEAN));
-    assert!(!flag.begin());
-    flag.fail();
-    assert!(flag.begin());
-    assert!(flag.stale());
-    flag.fail(); // Wait::GiveUp on a peer while this CPU holds LOCK
-    flag.commit();
-    assert!(flag.stale());
-    assert!(flag.begin());
-    flag.commit();
-    assert!(!flag.stale());
+    assert!(!flag.begin_flush_recovery());
+    flag.record_flush_failure();
+    assert!(flag.begin_flush_recovery());
+    assert!(flag.flush_tainted());
+    flag.record_flush_failure(); // Wait::GiveUp on a peer while this CPU holds LOCK
+    flag.commit_flush_recovery();
+    assert!(!recovered_for_copy(true, flag.flush_tainted()));
+    assert!(flag.begin_flush_recovery());
+    flag.commit_flush_recovery();
+    assert!(!recovered_for_copy(false, flag.flush_tainted()));
+    assert!(recovered_for_copy(true, flag.flush_tainted()));
 }

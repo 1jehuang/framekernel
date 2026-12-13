@@ -56,3 +56,20 @@ theorem fresh_recovery_clears (s : State) :
     step (step (step s .fail) .beginRecovery) (.commit true true) = .clean := rfl
 
 end TlbRecovery
+
+namespace TlbRecovery
+
+-- Once a failure has occurred, a successful ACK alone is insufficient:
+-- the observation following the round must also be clean. This says
+-- nothing about failures after the observation or later frame accesses.
+def copyAllowed (ack : Bool) (s : State) := ack && !flagged s
+
+theorem copy_requires_recovery (s : State) (xs : List Event) (ack : Bool)
+    (allow : copyAllowed ack (xs.foldr (fun e a => step a e) (step s .fail)) = true) :
+    ack = true ∧ completed xs := by
+  simp [copyAllowed] at allow
+  by_cases done : completed xs
+  · simp_all
+  · have dirty := dirty_persists s xs done
+    simp_all
+end TlbRecovery
