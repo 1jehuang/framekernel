@@ -132,6 +132,26 @@ pub proof fn lemma_entry(p: SwitchPolicy, prev: u64, res: (u64, u64, u64), next:
 {
 }
 
+/// On a party change even mixed prior residue is safe for each supported,
+/// non-immune structure. Use raw architectural masks independently of the
+/// policy constants so a misindexed immunity bit cannot silently waive a fence.
+pub proof fn lemma_cross_tenant_raw_caps(
+    caps: CpuMitigationCaps, prev: u64, next: u64, res: (u64, u64, u64),
+)
+    requires prev != next,
+    ensures
+        caps.ibpb ==> after(res, next, actions(prev, next, policy_spec(caps))).0 == next,
+        caps.md_clear && (caps.arch_caps & 0x120u64) != 0x120u64 ==>
+            after(res, next, actions(prev, next, policy_spec(caps))).1 == next,
+        caps.l1d_flush && (caps.arch_caps & 1u64) == 0 ==>
+            after(res, next, actions(prev, next, policy_spec(caps))).2 == next,
+{
+    let raw = caps.arch_caps;
+    assert(ARCH_CAP_RDCL_NO == 1u64) by (bit_vector);
+    assert((raw & 0x120u64) != 0x120u64 ==>
+        (raw & ARCH_CAP_MDS_NO) == 0 || (raw & ARCH_CAP_TAA_NO) == 0) by (bit_vector);
+}
+
 /// Same-tenant re-entry never pays for a barrier.
 pub proof fn lemma_same_tenant_free(p: SwitchPolicy, t: u64)
     ensures actions(t, t, p) == (SwitchPolicy { ibpb: false, verw: false, l1d: false }),
