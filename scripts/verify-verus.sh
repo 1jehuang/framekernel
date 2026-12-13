@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|&&& p.cached.contains(r)|&&& s.cached.contains(r)|mid-prune scan credits a pre-flush cache entry"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|&&& !p.ovf|&&& true|mid-prune scan ignores overflow"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|0 < d < k && (#[trigger] events[d] is Load|0 < d < k && (#[trigger] events[d] is Publish|mid-prune scan mistakes publication for a root switch"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|prune_prefix(t, plan, clear, m).slots[j] != r,|prune_prefix(t, plan, clear, m).slots[0] != r,|interrupted scan reads wrong slot"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|prune_prefix(t, plan, clear, m).slots[j] != r,|prune_prefix(t, plan, clear, m + 1).slots[j] != r,|interrupted scan observes future write"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|m <= SLOTS + 1 && enabled(t, events[n], kernel)|m <= SLOTS + 1|interrupted scan trusts arbitrary prune plan"

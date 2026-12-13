@@ -46,7 +46,8 @@
 //! the missed slot read (`lemma_negative_scan_retirement`).
 //! `lemma_split_scan` also allows each slot read inside a different prune.
 //! For an overlapping retirement the original slot must already have been
-//! processed. The initial overflow read is still at an owner event boundary.
+//! processed. The overflow read may itself fall inside a prune
+//! (`lemma_mid_prune_overflow`); after its final store use the boundary case.
 //!
 //! Also proved: the root an entry stub can load is the live root, so it is
 //! advertised whenever it is tracked (`lemma_entry_root_advertised`).
@@ -494,6 +495,84 @@ pub proof fn lemma_split_scan(kernel: u64, boot: u64, before: Seq<Ev>, events: S
             _ => {},
         }
     }
+}
+
+/// A change of the active root needs an actual load, not just a note.
+proof fn lemma_departure(s: Cpu, events: Seq<Ev>, r: u64)
+    requires s.cur == r, run(s, events).cur != r,
+    ensures exists|d: int| 0 <= d < events.len() && (#[trigger] events[d] is Load
+        || events[d] is RawLoad) && run(s, events.take(d)).cur == r
+        && step(run(s, events.take(d)), events[d]).cur != r,
+    decreases events.len(),
+{
+    if events.len() == 0 { return; }
+    let pre = events.drop_last();
+    if run(s, pre).cur == r {
+        let d = events.len() - 1;
+        assert(events.take(d) =~= pre);
+        assert(events[d] is Load || events[d] is RawLoad);
+    } else {
+        lemma_departure(s, pre, r);
+        let d = choose|d: int| 0 <= d < pre.len() && (#[trigger] pre[d] is Load
+            || pre[d] is RawLoad) && run(s, pre.take(d)).cur == r
+            && step(run(s, pre.take(d)), pre[d]).cur != r;
+        assert(events.take(d) =~= pre.take(d));
+        assert(events[d] == pre[d]);
+    }
+}
+
+/// Overflow sampled after the local full flush, possibly between any two
+/// slot writes. After the final overflow store the ordinary boundary case
+/// applies. The ongoing prune cannot itself justify a negative scan of a
+/// root still cached at the overflow read: a *later* prune must retire it.
+pub proof fn lemma_mid_prune_overflow(kernel: u64, boot: u64, before: Seq<Ev>,
+    events: Seq<Ev>, cut: spec_fn(int) -> int, writes: spec_fn(int) -> Option<nat>,
+    r: u64, snap: [u64; SLOTS], plan: [Option<u64>; SLOTS], clear: bool, n: nat)
+    requires
+        valid(init_ap(kernel, boot), before, kernel), tracked(r, kernel), r != boot,
+        events.len() > 0, events[0] == (Ev::Prune { snap, plan, clear }), n <= SLOTS,
+        ({
+            let s = run(init_ap(kernel, boot), before);
+            let p = prune_prefix(s, plan, clear, n);
+            &&& enabled(s, events[0], kernel)
+            &&& p.cached.contains(r)
+            &&& !p.ovf
+        }),
+        forall|i: int| 0 <= i < SLOTS ==> {
+            let k = #[trigger] cut(i);
+            let s = run(init_ap(kernel, boot), before);
+            &&& 0 <= k <= events.len()
+            &&& k == 0 ==> writes(i) is Some && n <= writes(i)->Some_0
+            &&& valid(s, events.take(k), kernel)
+            &&& observed_miss(s, events, k, writes(i), i, r, kernel)
+        },
+    ensures ({
+        let s = run(init_ap(kernel, boot), before);
+        exists|j: int, k: int| 0 <= j < SLOTS && s.slots[j] == r && 1 < k < events.len()
+            && (k < #[trigger] cut(j) || (k == cut(j) && writes(j) is Some && j < writes(j)->Some_0))
+            && #[trigger] events[k] is Prune
+            && run(s, events.take(k)).cur != r && run(s, events.take(k)).last != r
+            && exists|d: int| 0 < d < k && (#[trigger] events[d] is Load || events[d] is RawLoad)
+                && run(s, events.take(d)).cur == r && step(run(s, events.take(d)), events[d]).cur != r
+    }),
+{
+    let s = run(init_ap(kernel, boot), before);
+    lemma_cached_roots_advertised(kernel, boot, before);
+    lemma_prune_prefix(s, snap, plan, clear, kernel, n);
+    assert(s.cur == r);
+    assert(!s.ovf);
+    lemma_split_scan(kernel, boot, before, events, cut, writes, r);
+    let (j,k) = choose|j: int, k: int| 0 <= j < SLOTS && s.slots[j] == r && 0 <= k < events.len()
+        && (k < #[trigger] cut(j) || (k == cut(j) && writes(j) is Some && j < writes(j)->Some_0))
+        && #[trigger] events[k] is Prune
+        && run(s, events.take(k)).cur != r && run(s, events.take(k)).last != r;
+    let pre = events.take(k);
+    lemma_departure(s, pre, r);
+    let d = choose|d: int| 0 <= d < pre.len() && (#[trigger] pre[d] is Load || pre[d] is RawLoad)
+        && run(s, pre.take(d)).cur == r && step(run(s, pre.take(d)), pre[d]).cur != r;
+    assert(events[d] == pre[d]);
+    assert(d > 0);
+    assert(events.take(d) =~= pre.take(d));
 }
 
 } // verus!
