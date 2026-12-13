@@ -25,7 +25,7 @@ mod tests {
         crate::shuttle_serial()
     }
 
-    const KEY: u64 = 0x5000;
+    const KEY: u32 = 0x5000;
     const UADDR: u64 = 0x7000;
     const W: (i64, u64) = (10, 11);
     const WAKER: i64 = 20;
@@ -53,9 +53,9 @@ mod tests {
             return Out::Again;
         }
         if parked {
-            SHARED.lock().arm_parked(W.0, W.1, KEY, UADDR);
+            SHARED.lock().arm_parked(W.0, W.1, KEY.into(), UADDR);
         } else {
-            SHARED.lock().arm(W.0, W.1, KEY);
+            SHARED.lock().arm(W.0, W.1, KEY.into());
         }
         if recheck && word.load(Ordering::SeqCst) != 0 {
             let mut t = SHARED.lock();
@@ -86,7 +86,7 @@ mod tests {
                 let (w2, u2) = (word.clone(), unparked.clone());
                 let waker = thread::spawn(move || {
                     w2.store(1, Ordering::SeqCst);
-                    SHARED.lock().wake(KEY, 1, WAKER, |_, _, _| {
+                    SHARED.lock().wake(KEY.into(), 1, WAKER, |_, _, _| {
                         u2.store(true, Ordering::SeqCst);
                         true
                     })
