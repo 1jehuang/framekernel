@@ -51,6 +51,8 @@ mod tests {
         publish_late: bool,
         sched_only: bool,
         after_sched: bool,
+        omit_record: bool,
+        replay_batch: bool,
     }
 
     /// Lessee CPUs (each leasing a sibling thread of the same process).
@@ -60,8 +62,9 @@ mod tests {
         lease: [Lease; N],
         /// Owner process dock (the process context lock).
         dock: Mutex<()>,
-        /// `SCHED`.
-        sched: Mutex<()>,
+        /// Projection of one owner's saved records in the SCHED window.
+        /// This adds no lock or scheduling point to the handshake.
+        sched: Mutex<Vec<(usize, u64)>>,
         /// Each lessee CPU is on the leased root.
         on_root: [AtomicBool; N],
         // Diagnostic edges for the blocking-hand-back mutant only.
@@ -76,15 +79,27 @@ mod tests {
         reclaimed: [AtomicU64; N],
     }
 
+    fn restore(records: &mut Vec<(usize, u64)>, cpu: usize, tid: u64) {
+        let index = records
+            .iter()
+            .position(|r| *r == (cpu, tid))
+            .expect("missing lease record");
+        records.swap_remove(index);
+        assert!(!records.iter().any(|&(c, t)| c == cpu || t == tid));
+    }
+
     fn lessee(w: &World, m: Mut, i: usize) {
         {
             let _d = w.dock.lock().unwrap();
             {
-                let _s = w.sched.lock().unwrap();
+                let mut records = w.sched.lock().unwrap();
                 // Revalidate while holding both locks: a parked reclaimer
                 // need not acquire the dock to invalidate the old scan.
                 if w.freed.load(SeqCst) {
                     return;
+                }
+                if !m.omit_record {
+                    records.push((i, 42 + i as u64));
                 }
                 if !m.publish_late && !m.after_sched {
                     w.lease[i].publish(PID, ROOT);
@@ -128,16 +143,18 @@ mod tests {
                         assert!(!w.waiting_for_left[i].load(SeqCst), "lease wait cycle");
                         let _d = w.dock.lock().unwrap();
                         w.needs_dock[i].store(false, SeqCst);
-                        let _s = w.sched.lock().unwrap();
+                        let mut records = w.sched.lock().unwrap();
+                        restore(&mut records, i, 42 + i as u64);
                         w.put_back[i].store(1, SeqCst);
                         return true;
                     }
                     let Ok(_d) = w.dock.try_lock() else {
                         return false;
                     };
-                    let Ok(_s) = w.sched.try_lock() else {
+                    let Ok(mut records) = w.sched.try_lock() else {
                         return false;
                     };
+                    restore(&mut records, i, 42 + i as u64);
                     w.put_back[i].store(1, SeqCst);
                     true
                 },
@@ -172,7 +189,8 @@ mod tests {
 
     fn reclaimer(w: &World, m: Mut) {
         let _d = (!m.sched_only).then(|| w.dock.lock().unwrap());
-        let _s = w.sched.lock().unwrap();
+        let mut records = w.sched.lock().unwrap();
+        let mut batch = Vec::new();
         // As `lease::reclaim`: flag every CPU first, then wait for each.
         let mine: [bool; N] = core::array::from_fn(|c| w.lease[c].request(ROOT, PID));
         for c in (0..N).filter(|&c| mine[c]) {
@@ -193,6 +211,15 @@ mod tests {
             w.lease[c].finish();
             if let Some(v) = w.slot[c].lock().unwrap().take() {
                 w.reclaimed[c].store(v, SeqCst);
+                batch.push((c, v));
+            }
+        }
+        // Simulate recall_into before final shutdown. No record is removed
+        // while still waiting for another CPU to settle.
+        for (cpu, tid) in batch {
+            restore(&mut records, cpu, tid);
+            if m.replay_batch {
+                restore(&mut records, cpu, tid);
             }
         }
         // Teardown frees the root.
@@ -209,7 +236,7 @@ mod tests {
         let w = Arc::new(World {
             lease: core::array::from_fn(|_| Lease::new()),
             dock: Mutex::new(()),
-            sched: Mutex::new(()),
+            sched: Mutex::new(Vec::new()),
             needs_dock: core::array::from_fn(|_| AtomicBool::new(false)),
             waiting_for_left: core::array::from_fn(|_| AtomicBool::new(false)),
             on_root: core::array::from_fn(|_| AtomicBool::new(false)),
@@ -231,6 +258,10 @@ mod tests {
         for h in hs {
             h.join().unwrap();
         }
+        assert!(
+            w.sched.lock().unwrap().is_empty(),
+            "lease root lifetime: outstanding record"
+        );
         // Never lost: put back by the lessee, or deposited and taken by the
         // reclaimer, or never leased (the process was already gone).
         for i in 0..N {
@@ -260,6 +291,24 @@ mod tests {
     #[test]
     fn lease_reclaim_handshake() {
         check(Mut::default());
+    }
+
+    #[test]
+    #[should_panic(expected = "missing lease record")]
+    fn mutant_publish_without_record() {
+        check(Mut {
+            omit_record: true,
+            ..Mut::default()
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "missing lease record")]
+    fn mutant_replay_captured_image() {
+        check(Mut {
+            replay_batch: true,
+            ..Mut::default()
+        });
     }
 
     #[test]

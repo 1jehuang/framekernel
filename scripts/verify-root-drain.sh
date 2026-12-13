@@ -21,6 +21,11 @@ for clause in (
     if s.count(clause) != 1:
         raise SystemExit('review scheduler drain adapter: ' + clause)
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
+for owner in ('old', 'cur'):
+    discard = f'lease::discard(&mut s, {owner}.task.pml4, {owner}.pid);'
+    clear = f'{owner}.leased.clear();'
+    if s.count(discard + ' ' + clear) != 1 or s.count(clear) != 1:
+        raise SystemExit('review lease record teardown for ' + owner)
 runq = ' '.join(Path('crates/kernel/src/runq.rs').read_text().split())
 for fragment in (
     'fn note_handback(&mut self, pid: i64) { self.note_wake(Some(WaitOn::Handback(pid))); }',
@@ -44,6 +49,9 @@ def confined(text):
         'fn reclaim(life: &RootLifetime, rq: &mut RunQueue, pml4: u64, pid: i64)',
         'if h.pid != pid || !retire_handback(life, rq, c, &h)',
         'matches_claim(&s.life, &s.rq, serial, epoch, cpu, pid, tid)',
+        'at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed); p.leased.push((cpu, t)); '
+        '// Publish before dropping SCHED so a drain cannot miss the claim. '
+        'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);',
         'fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) { '
         'let i = p .leased .iter() .position(|e| super::root_drain::matches_record(p.pid, e.0, e.1.tid, pid, cpu, tid)) '
         '.expect("missing lease record"); let (_, mut t) = p.leased.swap_remove(i); '
@@ -57,6 +65,8 @@ if not confined(lease):
     raise SystemExit('review scheduler handback confinement')
 for old, new in (
     ('if p.proc.pid != pid', 'if false'),
+    ('p.leased.push((cpu, t));', ''),
+    ('p.leased.push((cpu, t));', 'p.leased.push((0, t));'),
     ('.expect("missing lease record")', '.unwrap_or(0)'),
     ('p.leased.swap_remove(i)', 'p.leased.swap_remove(0)'),
     ('t.sig_pending |= sig;', 't.sig_pending = sig;'),
@@ -69,7 +79,7 @@ for old, new in (
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 10 adapter mutations')
+print('Handback confinement: rejected 12 adapter mutations')
 for clause, count in (
     ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig); }', 1),
     ('super::root_drain::matches_record(p.pid, e.0, e.1.tid, pid, cpu, tid)', 1),
