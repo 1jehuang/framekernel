@@ -90,9 +90,12 @@ condition from the pre-store registers for each array, assuming stable
 reads, the indicated pointer and wrapper bounds. `bounds` proves the two
 arrays disjoint and aligned given 160 bytes of aligned stack space. For
 Form's direct-map projection, the same execution preserves all twelve
-words, the return word and DF. This does not identify the real virtual
-stack with that projection or rule out writes between calls. Neither
-stack translation nor the origin of the source registers is proved.
+words, the return word and DF. `StackAlias.physical` keeps high RSP and RDI unchanged and
+reindexes word memory by HAL's direct-map base minus Form's KBASE.
+The gate checks both HAL address constants. Assuming the aligned caller
+words are backed below the scratch region, the theorem derives the
+verdict and unchanged words through this projection. Actual PTE backing,
+low identity stacks, intervening writes and register provenance remain open.
 
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,
 not just the parked-map key, alongside CPU and TID. The four-vCPU guest

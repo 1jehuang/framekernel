@@ -191,6 +191,27 @@ if out=$(sed 's/0x24, 0x98/0x24, 0x90/' RkProofs/StackMov.lean | lean --stdin 2>
 fi
 grep -iq 'decide.*proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form caller rejected colliding assignment TID stores'
+lake build RkProofs.CallerStack >/dev/null
+python3 - <<'PY_ALIAS'
+import re
+from pathlib import Path
+hal = Path('../../crates/hal/src/phys.rs').read_text()
+model = Path('RkProofs/StackAlias.lean').read_text()
+for key, name in [('DIRECT_MAP_BASE', 'high'), ('KERNEL_SCRATCH_BASE', 'scratch')]:
+    actual = re.findall(rf'^pub const {key}: u64 = (0x[0-9a-f_]+);$', hal, re.M)
+    expected = re.findall(rf'^def {name} : Nat := (0x[0-9a-f]+)$', model, re.M)
+    if len(actual) != 1 or len(expected) != 1 or int(actual[0], 16) != int(expected[0], 16):
+        raise SystemExit('Form stack projection drift: ' + key)
+PY_ALIAS
+alias_audit=$({ cat RkProofs/StackAlias.lean; for t in project physical; do echo "#print axioms StackAlias.$t"; done; } | lake env lean -DwarningAsError=true --stdin)
+for t in project physical; do
+    grep -Fx "'StackAlias.$t' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$alias_audit"
+done
+if out=$(sed 's/high - X86.KBASE + pa/high - X86.KBASE + pa + 8/' RkProofs/StackAlias.lean | lake env lean --stdin 2>&1); then
+    echo 'shifted stack projection survived' >&2; exit 1
+fi
+grep -Fq 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form stack rejected shifted physical projection'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"

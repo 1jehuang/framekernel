@@ -53,7 +53,7 @@ open FormLang FormLang.Sys FormLang.Isa FormLang.Backend.X64 HandbackArgs
 theorem verdict (r m word : Nat → Nat) (sp : Nat) (t : XSt) (assignment : Bool)
     (ops : List (Nat × Nat)) (decoded : StackMov.decode StackMov.bytes = some ops)
     (pointer : t.r 7 = sp + base assignment)
-    (stable : ∀ off, base assignment ≤ off → off < base assignment + 48 →
+    (stable : ∀ off, base assignment ≤ off → off < base assignment + 48 → off % 8 = 0 →
       word (sp + off) = ops.foldl (write r) m off)
     (callSp : t.r RSP + 8 = sp) (aligned : sp % 8 = 0) (room : sp + 160 ≤ W)
     (stack : X86.KBASE + 48 ≤ t.r RSP)
@@ -70,7 +70,7 @@ theorem verdict (r m word : Nat → Nat) (sp : Nat) (t : XSt) (assignment : Bool
   subst ops
   have read : ∀ i, i < 6 → word (t.r 7 + 8*i) = r (source assignment i) := by
     intro i hi
-    rw [pointer, Nat.add_assoc, stable _ (by omega) (by omega)]
+    rw [pointer, Nat.add_assoc, stable _ (by omega) (by omega) (by cases assignment <;> simp [base] <;> omega)]
     exact layout r m assignment i hi
   have sized : ∀ i, i < 6 → word (t.r 7 + 8*i) < W := by
     intro i hi
