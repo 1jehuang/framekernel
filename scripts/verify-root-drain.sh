@@ -157,6 +157,16 @@ fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
 lake build RkProofs.LeaseRecordSpin RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+paired=RkProofs/PairedRestore.lean
+paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"
+for change in 's/if target = reply/if reply = reply/' 's/serial.regs 3 = life.regs 3/serial.regs 3 = serial.regs 3/'; do
+    if out=$(sed "$change" "$paired" | lake env lean --stdin 2>&1); then
+        echo "paired restore mutation survived: $change" >&2; exit 1
+    fi
+    grep -Fq 'error: omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Form paired restore rejected: $change"
+done
 audit=$(lake env lean --stdin <<'LEAN'
 import RkProofs.LeaseRecordSpin
 import RkProofs.LeaseReentry

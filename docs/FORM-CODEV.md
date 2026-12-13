@@ -49,6 +49,22 @@ has a usable x86-TSO model (FormLang M4).
 | G24 | Concurrent loops and locked operations | Lower `Stmt` loops to TSO thread code and recover the `TsoTicket` state machine | open |
 | G25 | AP lease completion | Form Sys six-word identity guard | Local Form experiment 891cbac mirrored in RkProofs/FormHandback.lean against the kernel pin. LeaseLifetime composes abstract execution with arbitrary adoption histories. Two scratch registers fit native homes. scripts/verify-root-drain.sh checks native boundary cases. Form 4abacba adds `wrapper_result`, backported at the pin. `LeaseHandback.nativeDecision` proves the modeled x64 RAX verdict at ret, under stack, word and memory correspondence assumptions; `decoded` checks the emitted instructions in the Form decoder. In `LIVE_FORM_LEAF=1`, the same occupied slot sample is checked by Rust and the linked Form guard; disagreement halts the pilot. Rust remains authoritative. `proofs/lean/EmitHandback.lean` emits the bytes checked against `form_handback.S` and EFI `.text` by `scripts/check-form-handback.py`. The serial probe tests the ABI, not scheduler path coverage. CPU selection, synchronized publication, same-lifetime non-reissue, linked placement and hardware correspondence remain open. |
 
+### G25: paired restore boundary
+
+`LeaseMigration.pairedRestore` composes two modeled x64 wrapper runs (root
+epoch and assignment serial). If both return 1 and the target process's
+lookup succeeds, its PID word matches both sampled owners, the selected CPU
+and TID match the record, and neither survives in the remaining lease list.
+This assumes a coherent reply PID/TID, the wrapper input contracts, a
+reachable record history and a split at the actual selected index. It does
+not establish those premises from Rust locks or prove register payloads.
+
+At `6675b33a` the Rust restore predicate checks the borrowed process PID,
+not just the parked-map key, alongside CPU and TID. The four-vCPU guest
+exercised the shadow comparison. A failed record search is still a fail-stop
+condition, not a recoverable syscall error. The focused gate rejects both a
+PID-blind lookup and two guards fed unrelated reply PIDs.
+
 ## Pinned invocation and frame pilot (2026-12-13 UTC)
 
 Kernel `43836c08` pins `form-lang` master commit
