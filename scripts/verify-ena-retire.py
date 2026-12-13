@@ -6,6 +6,7 @@ acknowledgements cannot satisfy an ordered list of calls. --selftest mutates
 only in memory. Review these contracts when changing driver control flow.
 """
 import argparse
+from hashlib import sha256
 from pathlib import Path
 import re
 
@@ -233,7 +234,22 @@ def normalize(text):
     return ' '.join(t for t in TOKEN.findall(text) if not t.startswith(('//', '/*')))
 
 
+# Entire production bodies: the selected buffer must agree with the grant,
+# address, req_id and bitmap bit; only the SQ write offset uses the tail.
+RX = {
+    'post_rx_buffer': 'a7785f033fa97ecaea81ebc0964e2a5f38453d5740a2187802e67ff4c32c59e7',
+    'post_rx': 'f9d54f8732adc014ccadfdf8661518eb2b2f44136852406d771b770c72553e64',
+    'receive': '0faacf129c8e37545d85aed27686cbc8d7b89e390c8d3147119db900e6c019d8',
+}
+
+
 def check(source):
+    for name, expected in RX.items():
+        start = source.index('fn ' + name + '(')
+        close = '\n}' if name == 'post_rx_buffer' else '\n    }'
+        end = source.index(close, start) + len(close)
+        if sha256(normalize(source[start:end]).encode()).hexdigest() != expected:
+            raise ValueError(f'review ENA RX adapter: {name}')
     production = normalize(source).partition(normalize('#[cfg(test)] mod tests {'))[0]
     for label, contract in CONTRACTS.items():
         if production.count(normalize(contract)) != 1:
@@ -245,6 +261,13 @@ def check(source):
 
 
 def mutants():
+    yield 'let Some(addr) = grant(id)', 'let Some(addr) = grant(slot)'
+    yield 'id as u16, tail.phase()', 'slot as u16, tail.phase()'
+    yield 'own_set(owned, id);', 'own_set(owned, slot);'
+    yield 'write(slot * RX_DESC_SIZE, &d)', 'write(id * RX_DESC_SIZE, &d)'
+    yield 'let addr = buf_addr(bufs, id);', 'let addr = buf_addr(bufs, 0);'
+    yield 'self.post_rx(Some(id));', 'self.post_rx(None);'
+    yield 'for _ in 0..ENA_RING_DEPTH {', 'loop {'
     yield 'remaining = next;', ''
     yield 'let mut remaining = ENA_RING_DEPTH;', 'let mut remaining = usize::MAX;'
     yield 'if own_take(owned, id) {', 'if true {'

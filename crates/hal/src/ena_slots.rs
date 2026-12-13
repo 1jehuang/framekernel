@@ -303,3 +303,32 @@ pub(crate) fn tx_poll_budget(remaining: usize, inflight: usize) -> Option<usize>
     }
     Some(remaining - 1)
 }
+
+/// The SQ position can still name a posted buffer after reordered completions.
+/// Prefer the normal free tail; otherwise use only the newly returned buffer.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    tail >= ENA_RING_DEPTH ==> r.is_none(),
+    tail < ENA_RING_DEPTH && !busy ==> r == Some(tail),
+    busy && r.is_some() ==> returned == r && r.unwrap() != tail && !still_owned,
+    r.is_some() ==> r.unwrap() < ENA_RING_DEPTH,
+    tail < ENA_RING_DEPTH && busy && returned.is_some() && !still_owned
+        && returned.unwrap() < ENA_RING_DEPTH && returned.unwrap() != tail ==> r == returned,
+))]
+pub(crate) fn rx_select(
+    tail: usize,
+    busy: bool,
+    returned: Option<usize>,
+    still_owned: bool,
+) -> Option<usize> {
+    if tail >= ENA_RING_DEPTH {
+        return None;
+    }
+    if !busy {
+        return Some(tail);
+    }
+    match returned {
+        Some(id) if id < ENA_RING_DEPTH && id != tail && !still_owned => Some(id),
+        _ => None,
+    }
+}

@@ -42,3 +42,13 @@ for edit in 's/else pages$/else []/' 's/!revoked a/!revoked 0/' 's/pinned a \&\&
     grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "ENA retirement rejected $edit"
 done
+
+model=RkProofs/EnaRx.lean
+audit=$({ cat "$model"; printf '\n#print axioms EnaRx.history\n'; } | lean -DwarningAsError=true --stdin)
+grep -Fx "'EnaRx.history' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+if out=$(sed 's/then id else tail/then tail else tail/' "$model" | lean --stdin 2>&1); then
+    echo 'ENA occupied-tail recycle survived' >&2
+    exit 1
+fi
+grep -Fq 'error: Tactic `decide` proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'ENA RX: rejected duplicate posting after reordered completion'

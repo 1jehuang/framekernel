@@ -346,6 +346,33 @@ fn reap_tx_batch(
     reaped
 }
 
+/// SQ positions and request IDs need not coincide. The grant, descriptor
+/// address and ownership bit all refer to the selected buffer, not the SQ slot.
+fn post_rx_buffer(
+    tail: &mut RingCursor,
+    owned: &mut [u64; ENA_RING_DEPTH / 64],
+    returned: Option<usize>,
+    grant: impl FnOnce(usize) -> Option<u64>,
+    write: impl FnOnce(usize, &[u8; RX_DESC_SIZE]),
+) {
+    let slot = tail.slot();
+    let Some(id) = slots::rx_select(
+        slot,
+        own_test(owned, slot),
+        returned,
+        returned.is_some_and(|id| own_test(owned, id)),
+    ) else {
+        return;
+    };
+    let Some(addr) = grant(id) else {
+        return;
+    };
+    let d = encode_rx_desc(addr, BUF_SIZE as u16, id as u16, tail.phase());
+    write(slot * RX_DESC_SIZE, &d);
+    own_set(owned, id);
+    tail.advance();
+}
+
 /// Encode an RX buffer descriptor (`ena_eth_io_rx_desc`).
 pub fn encode_rx_desc(addr: u64, len: u16, req_id: u16, phase: bool) -> [u8; RX_DESC_SIZE] {
     let mut d = [0u8; RX_DESC_SIZE];
@@ -1525,7 +1552,7 @@ impl Ena {
 
         // Post every RX buffer but one (keeps tail != head + depth).
         for _ in 0..ENA_RING_DEPTH - 1 {
-            nic.post_rx();
+            nic.post_rx(None);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         nic.wr(nic.rx_db as usize, nic.rx_tail.counter as u32);
@@ -1538,17 +1565,21 @@ impl Ena {
         crate::iommu::span_granted(addr, len, |p| crate::iommu::granted(&dev, p))
     }
 
-    fn post_rx(&mut self) {
-        let slot = self.rx_tail.slot();
-        let addr = buf_addr(&self.rx_bufs, slot);
-        if !self.gate(addr, BUF_SIZE as u64) {
-            // Never publish a revoked buffer; the RX ring runs one short.
-            return;
-        }
-        let d = encode_rx_desc(addr, BUF_SIZE as u16, slot as u16, self.rx_tail.phase());
-        Self::write_bytes(&self.rx_sq, slot * RX_DESC_SIZE, &d);
-        own_set(&mut self.rx_owned, slot);
-        self.rx_tail.advance();
+    fn post_rx(&mut self, returned: Option<usize>) {
+        let dev = self.dev;
+        let bufs = &self.rx_bufs;
+        let sq = &self.rx_sq;
+        post_rx_buffer(
+            &mut self.rx_tail,
+            &mut self.rx_owned,
+            returned,
+            |id| {
+                let addr = buf_addr(bufs, id);
+                crate::iommu::span_granted(addr, BUF_SIZE as u64, |p| crate::iommu::granted(&dev, p))
+                    .then_some(addr)
+            },
+            |offset, d| Self::write_bytes(sq, offset, d),
+        );
     }
 
     fn reap_tx(&mut self) {
@@ -1651,7 +1682,7 @@ impl Ena {
 
     /// Poll the RX completion queue; copies at most one received frame into `out`.
     pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
-        loop {
+        for _ in 0..ENA_RING_DEPTH {
             let c: [u8; RX_CDESC_SIZE] = Self::read_bytes(
                 &self.rx_cq,
                 io_slot_offset(self.rx_cq_head.counter, RX_CDESC_SIZE),
@@ -1691,11 +1722,9 @@ impl Ena {
             } else {
                 None // multi-descriptor or malformed frame: drop
             };
-            // Recycle: post a fresh buffer at the tail (buffer index == slot, rings
-            // move in lockstep). A stray completion returned no buffer, so posting
-            // one would overrun the ring.
+            // Stray completions consume CQ budget but return no buffer.
             if owned {
-                self.post_rx();
+                self.post_rx(Some(id));
             }
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.wr(self.rx_db as usize, self.rx_tail.counter as u32);
@@ -1707,6 +1736,9 @@ impl Ena {
                 return Some(n);
             }
         }
+        // A full lap of dropped completions must not monopolize the caller.
+        self.rearm_irq();
+        None
     }
 
     /// ENA links are always up once queues exist (link changes arrive via AENQ).
@@ -2120,6 +2152,35 @@ mod tests {
                 Ok(route)
             );
         }
+    }
+
+    #[test]
+    fn reordered_rx_never_posts_an_owned_buffer() {
+        let mut owned = [0; ENA_RING_DEPTH / 64];
+        let mut tail = RingCursor::new(ENA_RING_DEPTH as u16);
+        let addr = |id: usize| Some(0x1000_0000 + (id * BUF_SIZE) as u64);
+        for _ in 0..ENA_RING_DEPTH - 1 {
+            post_rx_buffer(&mut tail, &mut owned, None, addr, |_, _| {});
+        }
+        // Completing 1 and 2 before 0 leaves buffer 0 live when SQ wraps.
+        for (id, slot, expected) in [(1, 255, 255), (2, 0, 2), (0, 1, 1)] {
+            assert!(own_take(&mut owned, id));
+            assert!(!own_test(&owned, expected));
+            post_rx_buffer(&mut tail, &mut owned, Some(id as usize), addr, |off, d| {
+                assert_eq!(off, slot * RX_DESC_SIZE);
+                assert_eq!(get_u16(d, 4) as usize, expected);
+                assert_eq!(get_u32(d, 8) as u64, addr(expected).unwrap());
+            });
+            assert!(own_test(&owned, expected));
+            assert_eq!(owned.iter().map(|w| w.count_ones()).sum::<u32>(), 255);
+        }
+        let before = (tail, owned);
+        post_rx_buffer(&mut tail, &mut owned, Some(2), |_| panic!(), |_, _| panic!());
+        assert_eq!((tail, owned), before);
+        assert!(own_take(&mut owned, 5));
+        let before = (tail, owned);
+        post_rx_buffer(&mut tail, &mut owned, Some(5), |_| None, |_, _| panic!());
+        assert_eq!((tail, owned), before);
     }
 
     #[test]
