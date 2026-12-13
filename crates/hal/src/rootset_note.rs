@@ -44,6 +44,9 @@
 //! flag therefore targets this CPU (`rootset_plan::may_hold`). A negative
 //! torn scan of an initially cached root requires a retiring prune before
 //! the missed slot read (`lemma_negative_scan_retirement`).
+//! `lemma_split_scan` also allows each slot read inside a different prune.
+//! For an overlapping retirement the original slot must already have been
+//! processed. The initial overflow read is still at an owner event boundary.
 //!
 //! Also proved: the root an entry stub can load is the live root, so it is
 //! advertised whenever it is tracked (`lemma_entry_root_advertised`).
@@ -424,6 +427,73 @@ pub proof fn lemma_negative_scan_retirement(kernel: u64, boot: u64, before: Seq<
         && !keep(r, run(s, obs.take(k)).cur, run(s, obs.take(k)).last, kernel);
     assert(obs.take(k) =~= during.take(k));
     assert(during[k] == obs[k]);
+}
+
+/// A slot read may land inside the next prune, after the hardware flush
+/// and exactly `writes` loop iterations. None denotes an event boundary.
+pub open spec fn observed_miss(s: Cpu, events: Seq<Ev>, n: int, writes: Option<nat>,
+    j: int, r: u64, kernel: u64) -> bool {
+    let t = run(s, events.take(n));
+    match writes {
+        None => t.slots[j] != r,
+        Some(m) => n < events.len() && m <= SLOTS + 1 && enabled(t, events[n], kernel)
+            && match events[n] {
+                Ev::Prune { snap, plan, clear } => prune_prefix(t, plan, clear, m).slots[j] != r,
+                _ => false,
+            },
+    }
+}
+
+/// The advertised slot can disappear during the observed prune only if
+/// its own write has already executed. No credit for a future flush.
+pub proof fn lemma_split_scan(kernel: u64, boot: u64, before: Seq<Ev>, events: Seq<Ev>,
+    cut: spec_fn(int) -> int, writes: spec_fn(int) -> Option<nat>, r: u64)
+    requires
+        valid(init_ap(kernel, boot), before, kernel), tracked(r, kernel), r != boot,
+        run(init_ap(kernel, boot), before).cached.contains(r),
+        run(init_ap(kernel, boot), before).ovf == false,
+        forall|i: int| 0 <= i < SLOTS ==> {
+            let n = #[trigger] cut(i);
+            let s = run(init_ap(kernel, boot), before);
+            &&& 0 <= n <= events.len()
+            &&& valid(s, events.take(n), kernel)
+            &&& observed_miss(s, events, n, writes(i), i, r, kernel)
+        },
+    ensures ({
+        let s = run(init_ap(kernel, boot), before);
+        exists|j: int, k: int| 0 <= j < SLOTS && s.slots[j] == r && 0 <= k < events.len()
+            && (k < #[trigger] cut(j) || (k == cut(j) && writes(j) is Some && j < writes(j)->Some_0))
+            && #[trigger] events[k] is Prune
+            && run(s, events.take(k)).cur != r && run(s, events.take(k)).last != r
+    }),
+{
+    lemma_cached_roots_advertised(kernel, boot, before);
+    let s = run(init_ap(kernel, boot), before);
+    assert(adv(s, r));
+    let j = choose|j: int| 0 <= j < SLOTS && s.slots[j] == r;
+    let n = cut(j);
+    let obs = events.take(n);
+    let t = run(s, obs);
+    assert(observed_miss(s, events, n, writes(j), j, r, kernel));
+    if t.slots[j] != r {
+        lemma_slot_or_flush(s, obs, kernel, j, r);
+        let k = choose|k: int| 0 <= k < obs.len() && #[trigger] obs[k] is Prune
+            && !keep(r, run(s, obs.take(k)).cur, run(s, obs.take(k)).last, kernel);
+        assert(obs.take(k) =~= events.take(k));
+        assert(events[k] == obs[k]);
+    } else {
+        assert(writes(j) is Some);
+        let m = writes(j)->Some_0;
+        match events[n] {
+            Ev::Prune { snap, plan, clear } => {
+                lemma_prune_prefix(t, snap, plan, clear, kernel, m);
+                assert(prune_prefix(t, plan, clear, m).slots[j] != r);
+                assert(j < m);
+                assert(!keep(r, t.cur, t.last, kernel));
+            },
+            _ => {},
+        }
+    }
 }
 
 } // verus!

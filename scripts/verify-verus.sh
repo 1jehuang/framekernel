@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|prune_prefix(t, plan, clear, m).slots[j] != r,|prune_prefix(t, plan, clear, m).slots[0] != r,|interrupted scan reads wrong slot"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|prune_prefix(t, plan, clear, m).slots[j] != r,|prune_prefix(t, plan, clear, m + 1).slots[j] != r,|interrupted scan observes future write"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|m <= SLOTS + 1 && enabled(t, events[n], kernel)|m <= SLOTS + 1|interrupted scan trusts arbitrary prune plan"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|    online && (!user_only|    true && (!user_only|IPI selects an offline CPU"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|!user_only \|\| user()|user_only \|\| user()|IPI inverts user scope"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|root == 0 \|\| holds()|root != 0 \|\| holds()|IPI drops unrestricted broadcast"
