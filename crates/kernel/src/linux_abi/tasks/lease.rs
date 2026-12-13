@@ -142,7 +142,7 @@ fn scan_cannot_cross_root_adoption_or_owner_change() {
 /// process running elsewhere. No lock held on entry. Returns the image to
 /// enter and its root.
 pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
-    if !ENABLED.load(Ordering::Relaxed) || cpu == 0 {
+    if !ENABLED.load(Ordering::Relaxed) || cpu == 0 || cpu >= NCPU {
         return None;
     }
     // Read one `running` slot at a time: a copy of the whole per-CPU table
@@ -189,6 +189,20 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         };
         let mut s = SCHED.lock();
         let domain = revalidate(&s, c, epoch, pid)?;
+        // SCHED excludes concurrent publication and reclaim. A busy SLOT
+        // is a retry, never a reason to wait or consume a runnable thread.
+        let lease = LEASE.get(cpu)?;
+        let occupied = SLOT.get(cpu)?.try_lock()?.is_some();
+        if !super::root_drain::available(
+            cpu,
+            NCPU,
+            lease.leased(),
+            lease.held.load(Ordering::Acquire),
+            lease.want.load(Ordering::Acquire),
+            occupied,
+        ) {
+            return None;
+        }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let serial = reserve(&NEXT)?;
         let t = p.runnable.remove(i)?;

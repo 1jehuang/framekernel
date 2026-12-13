@@ -186,3 +186,28 @@ fn outstanding_image_is_never_replaced() {
     assert!(deposit_once(&mut slot, (2, 9)));
     assert_eq!(slot.take(), Some((2, 9)));
 }
+
+/// A lease may only start on a distinct AP after the last assignment has
+/// left its root and any requested image has been consumed.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (0 < cpu && cpu < limit && pid == 0 && held == 0 && !want && !occupied),
+))]
+pub(super) fn available(
+    cpu: usize, limit: usize, pid: u64, held: u64, want: bool, occupied: bool,
+) -> bool {
+    cpu != 0 && cpu < limit && pid == 0 && held == 0 && !want && !occupied
+}
+
+#[cfg(test)]
+#[test]
+fn only_idle_ap_can_start_a_lease() {
+    for cpu in [0, 1, 7, 8, usize::MAX] {
+        for bits in 0..16u64 {
+            assert_eq!(
+                available(cpu, 8, bits & 1, bits & 2, bits & 4 != 0, bits & 8 != 0),
+                (1..8).contains(&cpu) && bits == 0,
+            );
+        }
+    }
+}

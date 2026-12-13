@@ -19,7 +19,7 @@ for clause, count in (
     ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, tid, regs, sig); s.rq.release_on(cpu, now_ns()); s.rq.remove((pid, tid));', 1),
     ('match scan_owner(&s, c) { Some(pid) => (pid, s.life.lease_epoch),', 1),
     ('let domain = admitting_domain(s)?; if !super::root_drain::scan_valid(s.life.lease_epoch, epoch, scan_owner(s, cpu), pid) { return None; } Some(domain)', 1),
-    ('let mut s = SCHED.lock(); let domain = revalidate(&s, c, epoch, pid)?; static NEXT: AtomicU64 = AtomicU64::new(1); let serial = reserve(&NEXT)?; let t = p.runnable.remove(i)?; at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);', 1),
+    ('let mut s = SCHED.lock(); let domain = revalidate(&s, c, epoch, pid)?; // SCHED excludes concurrent publication and reclaim. A busy SLOT // is a retry, never a reason to wait or consume a runnable thread. let lease = LEASE.get(cpu)?; let occupied = SLOT.get(cpu)?.try_lock()?.is_some(); if !super::root_drain::available( cpu, NCPU, lease.leased(), lease.held.load(Ordering::Acquire), lease.want.load(Ordering::Acquire), occupied, ) { return None; } static NEXT: AtomicU64 = AtomicU64::new(1); let serial = reserve(&NEXT)?; let t = p.runnable.remove(i)?; at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);', 1),
     ('let active = s.life.lease_epoch; let current = s.rq.current_on(cpu); let assigned = at(&ASSIGN, cpu).load(Ordering::Relaxed); let fresh = verdict(assigned, serial, current, pid, tid); let allowed = verdict(active, epoch, current, pid, tid); if let Some((owner, thread)) = current { hal::form_handback::check_pair( [active, epoch, pid_word(owner), pid_word(pid), thread, tid], allowed, [ assigned, serial, pid_word(owner), pid_word(pid), thread, tid, ], fresh, ); } allowed && fresh', 1),
     ('let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed);', 1),
     ('let image = Handback { serial, epoch, pid, tid, regs, sig, };', 1),
@@ -34,6 +34,7 @@ for clause, count in (
 handshake = ' '.join(Path('crates/kernel/src/lease_handshake.rs').read_text().split())
 spin = ' '.join(Path('crates/hal/src/spinlock.rs').read_text().split())
 for text, clause in (
+    (spin, 'self.locked .compare_exchange( ACQUIRE_EXPECT, ACQUIRE_NEW, Ordering::Acquire, Ordering::Relaxed, ) .ok() .map(|_| SpinLockGuard { lock: self })'),
     (spin, 'locked: AtomicBool::new(INIT_VALUE),'),
     (spin, 'while self .locked .compare_exchange_weak( ACQUIRE_EXPECT, ACQUIRE_NEW, Ordering::Acquire, Ordering::Relaxed, ) .is_err()'),
     (spin, "impl<T> Drop for SpinLockGuard<'_, T> { fn drop(&mut self) { self.lock.locked.store(RELEASE_VALUE, Ordering::Release); } }"),
@@ -70,9 +71,9 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.LeaseSpin RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+lake build RkProofs.LeaseCycle RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 audit=$(lake env lean --stdin <<'LEAN'
-import RkProofs.LeaseSpin
+import RkProofs.LeaseCycle
 import RkProofs.LeaseRemote
 import RkProofs.HandbackNative
 import RkProofs.FormMigration
@@ -80,6 +81,7 @@ import RkProofs.FormRecall
 #print axioms FormLang.Experiments.LeaseRecall.nativeRecall
 #print axioms LeaseTso.Remote.delayedTake
 #print axioms RkProofs.LeaseSlot.first_success_until_take
+#print axioms RkProofs.LeaseCycle.guardedDeposit
 #print axioms LeaseSpin.agreement
 #print axioms LeaseSpin.refusal
 #print axioms FormLang.Sys.Tso.Spin.split_cas_two_winners
@@ -92,6 +94,13 @@ import RkProofs.FormRecall
 #print axioms FormLang.Experiments.LeaseHandback.decoded
 LEAN
 )
+grep -Fx "'RkProofs.LeaseCycle.guardedDeposit' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+if out=$(sed 's/ \&\& s.slot.isNone then/ then/' RkProofs/LeaseCycle.lean | lake env lean --stdin 2>&1); then
+    echo 'admission over occupied SLOT survived' >&2
+    exit 1
+fi
+grep -q 'case admit.isTrue' <<<"$out" || { echo "$out"; exit 1; }
+echo 'Lease cycle rejected reissue over pending handback'
 for theorem in LeaseSpin.agreement LeaseSpin.refusal FormLang.Sys.Tso.Spin.split_cas_two_winners FormLang.Sys.Tso.Spin.early_unlock_stale; do
     case "$theorem" in
         LeaseSpin.*) axioms='[propext, Classical.choice, Quot.sound]' ;;
