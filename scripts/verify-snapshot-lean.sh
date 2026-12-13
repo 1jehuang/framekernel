@@ -75,6 +75,9 @@ mutants=(
 # These are production wiring checks. Rejection must happen during extraction,
 # not as a side effect of a later Lean build failure.
 source_guards=(
+  'rng.rs|/let _ = self.reset_output(hal::rng::try_hardware_entropy_u64);/d|fork skips DRBG reset'
+  'rng.rs|/pub fn fork(/,/^    }/s/remaining: 0,/remaining: self.remaining,/|fork inherits parent output credit'
+  'rng.rs|/pub fn thaw(/,/^    }/s/output: None,/output: Some(key),/|thaw restores a DRBG key'
   'linux_abi/tasks/live_snapshot.rs|s/table.retired = true;/table.retired = false;/|drain without retirement'
   'linux_abi/tasks/live_snapshot.rs|s/alloc(self.retired,/alloc(false,/|allocate in detached store'
   'linux_abi/tasks/live_snapshot.rs|/let Some((id, epoch)) = snaps.allocate()/,+1s/Return(-ENOSPC)/Return(0)/|false success on freeze refusal'

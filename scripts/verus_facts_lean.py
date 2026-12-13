@@ -470,7 +470,12 @@ def generate_snapshot(kernel_dir, repo_root):
     rb, ng = re.subn(r"#\[cfg\(any\(test, kani\)\)\]\s*\{\s*self\.fresh_words = self\.fresh_words\.saturating_add\(\d+\);\s*\}", "", rb)
     if ng > 1:
         raise Fail("rng::reseed_on_fork: more than one ghost fresh_words block")
-    lines = ["(state, fork_epoch)"]
+    # Project only legacy state. The output generator must reset first, even
+    # though its success/failure belongs to the separate DRBG budget gate.
+    reset = "let _ = self.reset_output(hal::rng::try_hardware_entropy_u64);"
+    if not rb.strip().startswith(reset):
+        raise Fail("rng::reseed_on_fork: missing strict output reset")
+    rb = rb.strip()[len(reset):]
     seq = []
     for st in [x.strip() for x in rb.split(";") if x.strip()]:
         mm = re.fullmatch(r"self\.fork_epoch = (.+)", st, re.S)
@@ -484,12 +489,12 @@ def generate_snapshot(kernel_dir, repo_root):
             seq.append("let state := stepSpec state")
         else:
             raise Fail(f"rng::reseed_on_fork: unsupported statement {st!r}")
-    L.append("/-- `SandboxRng::reseed_on_fork` (extracted statement by statement;")
+    L.append("/-- `SandboxRng::reseed_on_fork` (legacy state only, after mandatory DRBG reset attempt;")
     L.append("`e` = the four `hardware_entropy_u64` words). -/")
     L.append("def reseedOnFork (state : St) (fork_epoch : UInt64) (e : St) : St × UInt64 :=\n  "
              + "\n  ".join(seq + ["(state, fork_epoch)"]))
     L.append("")
-    copy = r"let mut (\w) = (?:Self|SandboxRng) \{\s*state: self\.state,\s*fork_epoch: self\.fork_epoch,\s*(?:#\[cfg\(any\(test, kani\)\)\]\s*fresh_words: 0,\s*)?\};\s*"
+    copy = r"let mut (\w) = (?:Self|SandboxRng) \{\s*output: None,\s*remaining: 0,\s*state: self\.state,\s*fork_epoch: self\.fork_epoch,\s*(?:#\[cfg\(any\(test, kani\)\)\]\s*fresh_words: 0,\s*)?\};\s*"
     for fn, after, lean in (("fork", "pub fn fork(", "forkRng"), ("thaw", "pub fn thaw(&self) -> SandboxRng", "thawRng")):
         b = _fn_body(rg, fn, after=after)
         mm = re.fullmatch(copy + r"((?:\1\.reseed_on_fork\(\);\s*)*)\1", b)

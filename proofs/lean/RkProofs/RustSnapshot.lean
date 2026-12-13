@@ -732,7 +732,7 @@ theorem snapshot_facts_pinned : snapshotFacts = [
   ("clock_resync.rs::lemma_chain_resumes", "fn lemma_chain_resumes(lag: u64, steps: Seq<(u64, u64)>) requires steps.len() > 0, ensures ({ let (f, n) = steps.last(); wsub(n, chain(lag, steps)) == wsub(f, chain(lag, steps.drop_last())) }),"),
   ("rng_core.rs::step_spec", "fn step_spec(s: St) -> St { let (s0, s1, s2, s3) = s; let c1 = s2 ^ s0; let d1 = s3 ^ s1; let b1 = s1 ^ c1; let a1 = s0 ^ d1; (a1, b1, c1 ^ (s1 << 17u64), (d1 << 45u64) | (d1 >> 19u64)) }"),
   ("rng_core.rs::mix_spec", "fn mix_spec(s: St, e: St, epoch: u64) -> St { ( s.0 ^ wadd(e.0, epoch), s.1 ^ wadd(e.1, epoch), s.2 ^ wadd(e.2, epoch), s.3 ^ wadd(e.3, epoch), ) }"),
-  ("rng_core.rs::step", "verus_spec(r => ensures (final(s)[0], final(s)[1], final(s)[2], final(s)[3]) == step_spec((old(s)[0], old(s)[1], old(s)[2], old(s)[3])), ))] fn step(s: &mut [u64; 4]) -> u64"),
+  ("rng_core.rs::step", "verus_spec(r => ensures r == output_spec(old(s)[1]), (final(s)[0], final(s)[1], final(s)[2], final(s)[3]) == step_spec((old(s)[0], old(s)[1], old(s)[2], old(s)[3])), ))] fn step(s: &mut [u64; 4]) -> u64"),
   ("rng_core.rs::reseed_mix", "verus_spec( ensures (final(s)[0], final(s)[1], final(s)[2], final(s)[3]) == mix_spec( (old(s)[0], old(s)[1], old(s)[2], old(s)[3]), (e[0], e[1], e[2], e[3]), epoch), ))] fn reseed_mix(s: &mut [u64; 4], e: [u64; 4], epoch: u64)"),
   ("rng_core.rs::lemma_never_converge", "fn lemma_never_converge(x: St, y: St, k: nat) requires x != y, ensures iter(x, k) != iter(y, k), decreases k,"),
   ("rng_core.rs::lemma_mix_injective", "fn lemma_mix_injective(s: St, e: St, f: St, epoch: u64, k: nat) requires e != f, ensures iter(mix_spec(s, e, epoch), k) != iter(mix_spec(s, f, epoch), k),"),
