@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../proofs/lean"
 export PATH="$PATH:$HOME/.elan/bin"
-lake build RkProofs.FormFrameBridge RkProofs.FormScrubSpan RkProofs.InvocationReuse RkProofs.UpstreamKScrub RkProofs.UpstreamBootCacheLive >/dev/null
+lake build RkProofs.FormDirectScrub RkProofs.FormFrameBridge RkProofs.FormScrubSpan RkProofs.InvocationReuse RkProofs.UpstreamKScrub RkProofs.UpstreamBootCacheLive >/dev/null
 lake env python3 - <<'PY'
 import runpy, subprocess
 check = runpy.run_path("../../scripts/check-lean-audit-output.py")["check"]
@@ -15,7 +15,18 @@ for call in ('unsafe { form_frame_zero(word_index(dst as u64)) }',
     if shim.count(call) != 1:
         raise SystemExit('review Form shim word conversion: ' + call)
 
+# Pin the arithmetic projection, not the existence or stability of mappings.
+phys = ' '.join(Path('../../crates/hal/src/phys.rs').read_text().split())
+for clause in ('pub const DIRECT_MAP_BASE: u64 = 0xffff_8000_0000_0000;',
+               'pub const KERNEL_SCRATCH_BASE: u64 = 0xffff_ff80_0000_0000;',
+               'pub fn p2v(pa: u64) -> u64 { pa.wrapping_add(offset()) }',
+               'pub fn ptr<T>(pa: u64) -> *mut T { p2v(pa) as *mut T }'):
+    if phys.count(clause) != 1:
+        raise SystemExit('review Form direct-map projection: ' + clause)
+
 checks = {
+    'FormDirectScrub': ('FormDirectScrub', ['protected_span'],
+                        'translate offset (calls j)', 'translate offset (calls j + 4096)'),
     'FormScrubSpan': ('FormScrubSpan', ['exact_span', 'realizable', 'independent'],
                       'b.regs 0 = calls j / 8', 'b.regs 0 = calls j / 8 + 1'),
     'FormEntryCS': ('RkProofs.FormEntryCS', ['low_bits', 'user_branch'],
