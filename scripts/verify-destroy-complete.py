@@ -118,6 +118,8 @@ STATICS = {
     "PENDING": ("drained", "take"),
     "REWOUND": ("bounded", None),
     "LEASE": ("bounded", None),
+    "MERGING": ("bounded", None),
+    "BILLING": ("bounded", None),
     "SLOT": ("bounded", None),
     "DOCKS": ("bounded", None),
     "CPU_STAT_LAST": ("bounded", None),
@@ -130,7 +132,7 @@ STATICS = {
     "MARKS": ("kernel", None),
     "IMDS_ID": ("kernel", None),
     "FORCE": ("kernel", None),
-    "CONSOLE_CAPTURE": ("kernel", None),
+    "CONSOLE_CAPTURE": ("capture", None),
     "CENSUS": ("kernel", None),
     "STACK_GROWTH": ("kernel", None),
 }
@@ -220,6 +222,18 @@ def check(root):
                     errs.append(f"registry {name}: fn {arg} does not touch it")
                 if f"{arg}(" not in strip_tests(rd(TASKS)):
                     errs.append(f"registry {name}: exit/reap path never calls {arg}")
+            elif cls == "capture":
+                compact = " ".join(t.split())
+                for clause in (
+                    "&CONSOLE_CAPTURE[mm::current_domain() as usize]",
+                    "let mut cap = capture_slot().lock();",
+                    "append_capture(buf, src);",
+                    "*capture_slot().lock() = Some(Vec::with_capacity(CONSOLE_CAPTURE_MAX));",
+                    "capture_slot().lock().take().unwrap_or_default()",
+                    "let (old, skip) = capture_plan::discard(buf.len(), src.len(), CONSOLE_CAPTURE_MAX); buf.drain(..old); buf.extend_from_slice(&src[skip..]);",
+                ):
+                    if compact.count(clause) != 1:
+                        errs.append(f"registry {name}: review capture adapter {clause}")
             elif cls == "weak":
                 if "Weak<" not in ty or re.search(r"\bArc<", ty):
                     errs.append(f"registry {name}: declared weak but holds strong refs ({ty})")
@@ -267,6 +281,9 @@ def check(root):
 
 
 MUTANTS = [
+    (ABI, "&CONSOLE_CAPTURE[mm::current_domain() as usize]", "&CONSOLE_CAPTURE[0]", "console capture aliases domains"),
+    (ABI, "capture_slot().lock().take().unwrap_or_default()", "capture_slot().lock().clone().unwrap_or_default()", "console capture survives collection"),
+    (ABI, "buf.extend_from_slice(&src[skip..]);", "buf.extend_from_slice(src);", "oversized write bypasses capture bound"),
     (ABI, "    /// Its `fs.file-max` charge, released when the counter drops.\n    _kobj: crate::quota::KObj,\n", "", "eventfd counter carries no KObj"),
     (ABI, "    Reset,\n}", "    Reset,\n    TimerFd(u64),\n}", "new unclassified fd object"),
     ("crates/kernel/src/linux_abi/unix_sys.rs", "static AUTOBIND:", "static BOUND_BY_PID: SpinLock<BTreeMap<i64, u8>> = SpinLock::new(BTreeMap::new());\nstatic AUTOBIND:", "new unclassified tenant registry"),

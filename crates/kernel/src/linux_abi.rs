@@ -7344,6 +7344,7 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
 }
 
 pub(crate) mod argcheck;
+mod capture_plan;
 mod decode;
 mod dock;
 mod futex_shared;
@@ -7419,31 +7420,51 @@ pub(crate) fn cur_proc() -> &'static SpinLock<Option<ProcessContext>> {
 /// fd land in a bounded memory buffer instead of the (synchronous, ~100k
 /// cycles/byte under KVM) UART, like the Linux baseline's `>/dev/null
 /// 2>/tmp/err`. The harness prints the capture only for failed samples.
-static CONSOLE_CAPTURE: SpinLock<Option<Vec<u8>>> = SpinLock::new(None);
+static CONSOLE_CAPTURE: [SpinLock<Option<Vec<u8>>>; mm::CHARGE_DOMAINS] =
+    [const { SpinLock::new(None) }; mm::CHARGE_DOMAINS];
 const CONSOLE_CAPTURE_MAX: usize = 64 * 1024;
 
-/// Append to the capture if active (keeping the newest bytes).
+fn capture_slot() -> &'static SpinLock<Option<Vec<u8>>> {
+    &CONSOLE_CAPTURE[mm::current_domain() as usize]
+}
+
+/// Drop old bytes before appending: a large write must not grow the
+/// diagnostic buffer to the size of the original tenant request.
+fn append_capture(buf: &mut Vec<u8>, src: &[u8]) {
+    let (old, skip) = capture_plan::discard(buf.len(), src.len(), CONSOLE_CAPTURE_MAX);
+    buf.drain(..old);
+    buf.extend_from_slice(&src[skip..]);
+}
+
 fn console_capture(src: &[u8]) -> bool {
-    let mut cap = CONSOLE_CAPTURE.lock();
+    let mut cap = capture_slot().lock();
     let Some(buf) = cap.as_mut() else {
         return false;
     };
-    buf.extend_from_slice(src);
-    if buf.len() > CONSOLE_CAPTURE_MAX {
-        let drop = buf.len() - CONSOLE_CAPTURE_MAX;
-        buf.drain(..drop);
-    }
+    append_capture(buf, src);
     true
 }
 
-/// Start capturing console output (see `CONSOLE_CAPTURE`).
 pub fn console_capture_begin() {
-    *CONSOLE_CAPTURE.lock() = Some(Vec::new());
+    *capture_slot().lock() = Some(Vec::with_capacity(CONSOLE_CAPTURE_MAX));
 }
 
-/// Stop capturing and return what was captured.
 pub fn console_capture_end() -> Vec<u8> {
-    CONSOLE_CAPTURE.lock().take().unwrap_or_default()
+    capture_slot().lock().take().unwrap_or_default()
+}
+
+#[test]
+fn capture_retains_exact_suffix_without_growth() {
+    let mut buf = Vec::with_capacity(CONSOLE_CAPTURE_MAX);
+    let capacity = buf.capacity();
+    let mut reference = Vec::new();
+    for n in [0, 1, 65534, 1, 13, 65536, 131099, 0, 37] {
+        let bytes: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        reference.extend_from_slice(&bytes);
+        append_capture(&mut buf, &bytes);
+        assert_eq!(buf, &reference[reference.len().saturating_sub(CONSOLE_CAPTURE_MAX)..]);
+        assert_eq!(buf.capacity(), capacity);
+    }
 }
 
 /// Host-wide zero-copy read-only CAS page cache: `(Arc_data_ptr, file_offset) -> PhysFrame`.
