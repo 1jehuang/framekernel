@@ -103,4 +103,19 @@ theorem commit_safe (s t : State I P) (proposal forced process : Mask)
       simp
   · contradiction
 
+/-- For a bit with the same mask value as at commit, with the same process-pending
+    snapshot, only a later thread post surviving clears or the final fault
+    can make it deliverable. Other bits may be edited arbitrarily. -/
+theorem delivery_after_commit (s t : State I P) (proposal forced process fault : Mask)
+    (history : List Edit) (i : Fin 64)
+    (ok : commitMask s proposal forced process = some t)
+    (stable : (finish t history fault).blocked.getLsbD i = t.blocked.getLsbD i) :
+    ((process ||| (finish t history fault).pending) &&& ~~~(finish t history fault).blocked).getLsbD i =
+      ((latest (pendingWrite i) history false || fault.getLsbD i) && !t.blocked.getLsbD i) := by
+  have clean := congrArg (fun x : Mask => x.getLsbD i) (commit_safe s t proposal forced process ok).2.2
+  obtain ⟨hp,_⟩ := finish_bits t history fault i
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_not, hp, stable] at clean ⊢
+  cases h : history.reverse.findSome? (pendingWrite i) <;>
+    simp [latest, h] at clean ⊢ <;> grind
+
 end RkProofs.LeaseSignals

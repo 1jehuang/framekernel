@@ -176,7 +176,14 @@ scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,lease_step,cpu_a
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 signals=RkProofs/LeaseSignals.lean
-{ cat "$signals"; printf '\n#print axioms RkProofs.LeaseSignals.%s\n' finish_bits preserves commit_safe; } | lean -DwarningAsError=true --stdin
+{ cat "$signals"; printf '\n#print axioms RkProofs.LeaseSignals.%s\n' finish_bits preserves commit_safe delivery_after_commit; } | lean -DwarningAsError=true --stdin
+for change in 's/history false || fault.getLsbD i/history false || false/' 's/!t.blocked.getLsbD i/true/'; do
+    if out=$(sed "$change" "$signals" | lean --stdin 2>&1); then
+        echo "delivery mutant survived: $change" >&2; exit 1
+    fi
+    grep -Fq 'error: `grind` failed' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Lease delivery: rejected $change"
+done
 for change in 's/proposal \&\&\& ~~~forced/proposal \&\&\& forced/' 's/if process \&\&\& ~~~next/if process \&\&\& next/'; do
     if out=$(sed "$change" "$signals" | lean --stdin 2>&1); then
         echo "lease mask mutant survived: $change" >&2; exit 1
