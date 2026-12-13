@@ -7,6 +7,21 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// Arithmetic eligibility only; the platform must map the BAR aperture.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok <==> (base > 0 && base % 8 == 0 && 1 <= count && count <= 2048
+        && base as int + 16 * count as int <= limit as int),
+))]
+pub(crate) const fn msix_fits(base: u64, count: u16, limit: u64) -> bool {
+    base != 0
+        && base % 8 == 0
+        && count != 0
+        && count <= 2048
+        && base <= limit
+        && 16 * (count as u64) <= limit - base
+}
+
 /// CONFIG_ADDRESS (port 0xCF8) value for a dword of `bus:dev.func` config space.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(a =>

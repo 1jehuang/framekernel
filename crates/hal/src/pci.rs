@@ -483,11 +483,13 @@ pub fn read_config(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     }
 }
 
-/// MSI-X table physical address and entry count; `None` if absent.
+/// MSI-X table physical address and entry count; reject spans outside the direct map.
 pub fn msix_table(d: &PciDevice) -> Option<(u64, u16)> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        x86_64::msix_table(d)
+        x86_64::msix_table(d).filter(|&(base, count)| {
+            cfg_addr::msix_fits(base, count, crate::phys::KERNEL_SCRATCH_BASE - crate::phys::DIRECT_MAP_BASE)
+        })
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
@@ -808,6 +810,21 @@ mod tests {
                 assert!(!enable_msi_with(&mut c, &dev, 0xfee00000, 64));
             }
             assert_eq!(c.0, before);
+        }
+    }
+
+    #[test]
+    fn msix_span_excludes_scratch_and_wraparound() {
+        let limit = crate::phys::KERNEL_SCRATCH_BASE - crate::phys::DIRECT_MAP_BASE;
+        for n in 1..=2048u16 {
+            let end_fit = limit - 16 * u64::from(n);
+            assert!(cfg_addr::msix_fits(end_fit, n, limit));
+            for bad in [0, end_fit - 4, end_fit + 8, limit, u64::MAX - 7] {
+                assert!(!cfg_addr::msix_fits(bad, n, limit));
+            }
+        }
+        for n in [0, 2049] {
+            assert!(!cfg_addr::msix_fits(8, n, limit));
         }
     }
 

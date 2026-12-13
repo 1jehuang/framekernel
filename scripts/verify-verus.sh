@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+ "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|16 * (count as u64) <= limit - base|8 * (count as u64) <= limit - base|MSI-X half-sized table span"
+ "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|        && base % 8 == 0|        && base % 4 == 0|MSI-X accepts misaligned table"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|id == sid && addr == page|addr == page|VT-d credits peer requester"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|addr == page && wr == write|wr == write|VT-d credits wrong page"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|&& wr == write,|,|VT-d credits wrong direction"
