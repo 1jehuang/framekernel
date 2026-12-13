@@ -56,8 +56,8 @@ def confined(text):
         'let mut t = take_saved(&mut p.leased, p.pid, pid, cpu, tid) .expect("missing lease record"); '
         'if let Some(r) = regs { t.regs = r; } t.sig_pending |= sig; p.runnable.push_back(t); }',
         'fn take_saved( leased: &mut Vec<(usize, SavedThread)>, owner: i64, pid: i64, cpu: usize, tid: u64, '
-        ') -> Option<SavedThread> { let i = leased.iter().position(|e| { '
-        'super::root_drain::matches_record(owner, e.0, e.1.tid, pid, cpu, tid) })?; Some(super::root_drain::remove_at(leased, i)?.1) }',
+        ') -> Option<SavedThread> { super::root_drain::take_record(leased, owner, pid, cpu, tid) }',
+        'impl super::root_drain::Record for SavedThread { #[inline] fn saved_tid(&self) -> u64 { self.tid } }',
     )) and 'pub(super) fn reclaim(' not in text and 'pub(super) fn restore_owner(' not in text
 
 freeze = ' '.join(Path('crates/kernel/src/linux_abi/tasks/live_snapshot.rs').read_text().split())
@@ -71,7 +71,8 @@ for old, new in (
     ('p.leased.push((cpu, t));', 'p.leased.push((0, t));'),
     ('.expect("missing lease record")', '.unwrap()'),
     ('take_saved(&mut p.leased, p.pid, pid', 'take_saved(&mut p.leased, pid, pid'),
-    ('remove_at(leased, i)', 'remove_at(leased, 0)'),
+    ('take_record(leased, owner, pid, cpu, tid)', 'take_record(leased, owner, pid, 0, tid)'),
+    ('fn saved_tid(&self) -> u64 { self.tid }', 'fn saved_tid(&self) -> u64 { self.flags }'),
     ('t.sig_pending |= sig;', 't.sig_pending = sig;'),
     ('p.runnable.push_back(t);', 'p.runnable.push_front(t);'),
     ('if h.pid != pid ||', 'if false ||'),
@@ -82,10 +83,10 @@ for old, new in (
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 13 adapter mutations')
+print('Handback confinement: rejected 14 adapter mutations')
 for clause, count in (
     ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig); }', 1),
-    ('super::root_drain::matches_record(owner, e.0, e.1.tid, pid, cpu, tid)', 1),
+    ('super::root_drain::take_record(leased, owner, pid, cpu, tid)', 1),
     ('fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext) { for h in reclaim(life, rq, p.task.pml4, p.pid) { put_back(p, h.pid, h.cpu, h.tid, h.regs, h.sig); } }', 1),
     ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, pid, cpu, tid, regs, sig); if dest == Destination::Dock { s.rq.note_handback(pid); } finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());', 1),
     ('finish_return(&mut s.rq, cpu, pid, tid, parked, now_ns());', 1),

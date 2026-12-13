@@ -57,6 +57,10 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|while i < xs.len() {|while i < xs.len() / 2 {|lease scan misses tail records"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|entry.1.saved_tid(), pid|tid, pid|lease scan trusts reply thread"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|record_index(xs.as_slice(), owner, pid|record_index(xs.as_slice(), pid, pid|lease lookup substitutes reply owner"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|Some(remove_at(xs, i)?.1)|Some(remove_at(xs, 0)?.1)|lease removal ignores lookup result"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|Some(xs.swap_remove(i))|Some(xs.swap_remove(0))|lease removes first peer instead of selected record"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if i >= xs.len() {|if i > xs.len() {|lease accepts one-past-end record"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|Some(xs.swap_remove(i))|Some(xs.remove(i))|lease shifts peers instead of moving only tail"

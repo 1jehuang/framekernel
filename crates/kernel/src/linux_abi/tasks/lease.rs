@@ -657,14 +657,18 @@ fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option
     p.runnable.push_back(t);
 }
 
+impl super::root_drain::Record for SavedThread {
+    #[inline]
+    fn saved_tid(&self) -> u64 {
+        self.tid
+    }
+}
+
 #[inline]
 fn take_saved(
     leased: &mut Vec<(usize, SavedThread)>, owner: i64, pid: i64, cpu: usize, tid: u64,
 ) -> Option<SavedThread> {
-    let i = leased.iter().position(|e| {
-        super::root_drain::matches_record(owner, e.0, e.1.tid, pid, cpu, tid)
-    })?;
-    Some(super::root_drain::remove_at(leased, i)?.1)
+    super::root_drain::take_record(leased, owner, pid, cpu, tid)
 }
 
 // One serialized owner edit. Distinct records mirror the admission guard.

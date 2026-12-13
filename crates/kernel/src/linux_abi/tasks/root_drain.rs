@@ -313,6 +313,56 @@ pub(super) fn matches_record(record_pid: i64, record_cpu: usize, record_tid: u64
     record_pid == pid && record_cpu == cpu && record_tid == tid
 }
 
+/// The adapter projects only the saved thread ID, not registers or signals.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(super) trait Record {
+    #[cfg(verus_keep_ghost)]
+    verus! { uninterp spec fn id(&self) -> u64; }
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.id()))]
+    fn saved_tid(&self) -> u64;
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    match r {
+        Some(i) => i < xs@.len() && (owner, xs@[i as int].0, xs@[i as int].1.id()) == (pid, cpu, tid) &&
+            forall|j:int| 0 <= j < i ==> (owner, #[trigger] xs@[j].0, xs@[j].1.id()) != (pid, cpu, tid),
+        None => forall|j:int| 0 <= j < xs@.len() ==> (owner, #[trigger] xs@[j].0, xs@[j].1.id()) != (pid, cpu, tid),
+    },
+))]
+pub(super) fn record_index<T: Record>(xs: &[(usize, T)], owner: i64, pid: i64, cpu: usize, tid: u64) -> Option<usize> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        i <= xs@.len(),
+        forall|j:int| 0 <= j < i ==> (owner, #[trigger] xs@[j].0, xs@[j].1.id()) != (pid, cpu, tid),
+        decreases xs@.len() - i,
+    ))]
+    while i < xs.len() {
+        let entry = &xs[i];
+        if matches_record(owner, entry.0, entry.1.saved_tid(), pid, cpu, tid) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    match r {
+        None => final(xs)@ == old(xs)@ && forall|j:int| 0 <= j < old(xs)@.len() ==>
+            (owner, #[trigger] old(xs)@[j].0, old(xs)@[j].1.id()) != (pid, cpu, tid),
+        Some(t) => owner == pid && t.id() == tid && final(xs)@.len() + 1 == old(xs)@.len() &&
+            exists|k:int| 0 <= k < old(xs)@.len() && #[trigger] old(xs)@[k] == (cpu, t) &&
+                (forall|j:int| 0 <= j < final(xs)@.len() ==> #[trigger] final(xs)@[j] ==
+                    if j == k { old(xs)@.last() } else { old(xs)@[j] }),
+    },
+))]
+pub(super) fn take_record<T: Record>(xs: &mut Vec<(usize, T)>, owner: i64, pid: i64, cpu: usize, tid: u64) -> Option<T> {
+    let i = record_index(xs.as_slice(), owner, pid, cpu, tid)?;
+    Some(remove_at(xs, i)?.1)
+}
+
 /// A process cannot lend the same thread twice or have two records on one AP.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
