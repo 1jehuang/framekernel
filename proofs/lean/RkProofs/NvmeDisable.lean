@@ -69,3 +69,35 @@ example : retainQuarantine (poll 1 [.pending, .disabled]) = true := rfl
 example : retainQuarantine (poll 3 [.pending, classify true false, .disabled]) = true := rfl
 
 end RkProofs.NvmeDisable
+
+namespace RkProofs.NvmeDisable
+
+/-- Each input is a distinct owned frame and its release verdict. Reset
+    failure bypasses all callbacks. Hardware completion remains a premise. -/
+def retire : List (Nat × Bool) → Bool × List Nat
+  | [] => (true, [])
+  | (addr, ok) :: tail =>
+    let (complete, pins) := retire tail
+    (ok && complete, if ok then pins else addr :: pins)
+
+theorem exact_batch (xs : List (Nat × Bool)) :
+    (retire xs).1 = xs.all Prod.snd ∧
+    (retire xs).2 = (xs.filter (fun x => !x.2)).map Prod.fst := by
+  induction xs with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons x xs ih =>
+    obtain ⟨a, b⟩ := x
+    cases b <;> simp [retire, ih.1, ih.2]
+
+def finish (status : Option Status) (xs : List (Nat × Bool)) : Bool × List Nat :=
+  if retainQuarantine status then (false, xs.map Prod.fst) else retire xs
+
+theorem claim_release_iff (n : Nat) (samples : List Status) (xs : List (Nat × Bool)) :
+    (finish (poll n samples) xs).1 = true ↔
+    (samples.take n).find? (· != .pending) = some .disabled ∧
+    ∀ x ∈ xs, x.2 = true := by
+  rw [← success_iff]
+  cases poll n samples with
+  | none => simp [finish, retainQuarantine]
+  | some s => cases s <;> simp [finish, retainQuarantine, (exact_batch xs).1]
+end RkProofs.NvmeDisable

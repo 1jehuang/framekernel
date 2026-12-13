@@ -59,3 +59,11 @@ if out=$(sed 's/\.fatal :: _ => some .fatal/.fatal :: _ => some .disabled/' "$mo
 fi
 grep -q 'case succ.cons.fatal' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'NVMe disable: rejected fatal-as-disabled'
+for rewrite in 's/ok \&\& complete/complete/' 's/else addr :: pins/else pins/'; do
+    if out=$(sed "$rewrite" "$model" | lean --stdin 2>&1); then
+        echo "NVMe retirement mutation survived: $rewrite" >&2
+        exit 1
+    fi
+    grep -q 'case cons.false' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "NVMe retirement: rejected $rewrite"
+done
