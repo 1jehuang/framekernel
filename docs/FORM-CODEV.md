@@ -48,10 +48,48 @@ has a usable x86-TSO model (FormLang M4).
 | G23 | Syscall dispatcher no-panic (P3.1): totality of a ~300-arm dispatcher over all args | Totality/no-trap checker for `Stmt` with per-callee `Total` contracts, so a dispatcher can be proved panic-free compositionally rather than by whole-program CBMC (which exceeds 64 GiB) | open |
 | G24 | Concurrent loops and locked operations | Lower `Stmt` loops to TSO thread code and recover the `TsoTicket` state machine | open |
 
+## Pinned invocation and frame pilot (2026-12-13 UTC)
+
+Kernel `43836c08` pins `form-lang` master commit
+`673e36768336a47b8ce0d0e8b8cd9280a02cfc70`. `scripts/verify-form-reuse.sh`
+checks eight theorems and five negative controls. The old Lean-Rust linkage
+suite also passes after repairing the stale legacy RNG projection. The DRBG
+reset is required by the extractor, not modeled as infallible entropy.
+
+- `FormFrameBridge.same_bytes` relates `ByteMem.frameZero8` and `KScrub`
+  on **every byte**, including exterior memory, for well-formed bytes and
+  512 words. The production shim's `word_index` and offset arithmetic are
+  Verus-checked. Pointer provenance, exclusive frame ownership, native ABI,
+  final linking and the correspondence of the two specifications are not
+  established by those arithmetic checks.
+- `InvocationReuse.bounded_reuse` composes relocated scrubbed frames and a
+  common loaded prefix with a remaining instruction budget. The observations
+  are the returned status and byte. `KGuest` is Form wordcode, **not** the
+  Linux worker, and the budget is neither cycles nor a billing proof.
+- `UpstreamBootCacheLive.tenant_miss_after_loads` covers the last successful
+  user miss in the certified paired-image model. It assumes page-table and
+  paging-structure-cache soundness. It says nothing about stale hits or the
+  actual Framekernel page tables.
+
+Reproduce the opt-in **real worker** pilot from a clean revision:
+
+```sh
+LIVE_FORM_LEAF=1 LIVE_TRANSPORT=host LIVE_SMP=2 PEER_WORKER_BIN=/path/to/trusted/jcode \
+  scripts/run-qemu-live-worker-revision.sh HEAD
+```
+
+On kernel `43836c08`, the C differentials passed 20,000 copies, 2,000
+zeros, 20,000 descriptor writes and 4,000 user reads. The exact 116-byte
+copy and 117-byte zero functions were present in the booted EFI. Four bad
+ABI/object bundles were rejected. The restored worker passed six tools,
+stdio MCP, Python/Git/Node, 16 batched reads, cancellation and overlapping
+peer checks. This demonstrates compatibility, not per-call tracing or Nitro
+acceptance. Default builds still use Rust.
+
 ## Integrated evidence (2026-12-12 UTC)
 
 FormLang `62fabaf` and kernel HAL `c9c3015f` are the frame pilot inputs.
-The kernel's separate `proofs/lean/lakefile.toml` dependency stays pinned at
+The kernel's separate `proofs/lean/lakefile.toml` dependency was then pinned at
 `58115ce8`. A green side-door proof is **not** a proof of the new FFI.
 
 - FormLang `lake build`, `lake env lean Audit.lean`, `scripts/x64-dec.sh`

@@ -21,8 +21,27 @@ if [[ ${LIVE_TRANSPORT:-internal} == host ]]; then
   features=host-worker-probe
   require_iommu=1
 fi
+# Explicit pilot only. Generate from this archive's Lake lockfile, never
+# from the developer's mutable ~/form-lang or an inherited object bundle.
+case "${LIVE_FORM_LEAF:-0}" in
+  0) ;;
+  1)
+    export PATH="$PATH:$HOME/.elan/bin"
+    export RK_FORM_LEAF_DIR="$run/form-objects"
+    (cd proofs/lean
+     lake build RkProofs.FormFrameBridge >/dev/null
+     cd .lake/packages/form-lang
+     git rev-parse HEAD > "$run/form-revision"
+     bash scripts/x64-obj.sh "$RK_FORM_LEAF_DIR")
+    features+=,hal/form-leaf
+    ;;
+  *) echo 'LIVE_FORM_LEAF must be 0 or 1' >&2; exit 2 ;;
+esac
 RK_REQUIRE_IOMMU=$require_iommu rustup run stable cargo build --release --features "$features" -p boot-uefi --target x86_64-unknown-uefi
 export PEER_EFI="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/boot-uefi.efi" PEER_WORKER_BIN="$worker"
+if [[ ${LIVE_FORM_LEAF:-0} == 1 ]]; then
+  python3 scripts/verify-form-leaf.py --objects "$RK_FORM_LEAF_DIR" --efi "$PEER_EFI"
+fi
 if [[ ${LIVE_TRANSPORT:-internal} == host ]]; then
   python3 scripts/linked-inventory.py "$PEER_EFI" "$(dirname "$PEER_EFI")/boot_uefi.pdb" \
     --output "$run/linked-inventory.json"
