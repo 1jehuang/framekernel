@@ -157,6 +157,15 @@ fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
 lake build RkProofs.LeaseRecordSpin RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+lake build RkProofs.SysVDisp8 RkProofs.PairedRestore >/dev/null
+args_audit=$({ cat RkProofs/HandbackArgs.lean; echo '#print axioms HandbackArgs.decodedRegisters'; echo '#print axioms HandbackArgs.inputRegs'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'HandbackArgs.decodedRegisters' depends on axioms: [propext]" <<<"$args_audit"
+grep -Fx "'HandbackArgs.inputRegs' depends on axioms: [propext, Quot.sound]" <<<"$args_audit"
+if out=$(sed 's/0x4f, 0x28/0x4f, 0x29/' RkProofs/SysVDisp8.lean | lake env lean --stdin 2>&1); then
+    echo 'wrong final register displacement survived' >&2; exit 1
+fi
+grep -iq 'decide.*proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form decoder rejected incorrect final displacement'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"

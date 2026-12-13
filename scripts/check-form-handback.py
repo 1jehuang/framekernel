@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Match pinned Form emission to the assembler input and optional linked EFI."""
 import argparse
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,6 +22,14 @@ if args.generate:
     source.write_bytes(asm.encode())
 if source.read_bytes() != asm.encode():
     raise SystemExit('Form handback assembly drift')
+# Check the literal consumed by SysVDisp8.decoded, even without an EFI.
+model = source.parents[3] / 'proofs/lean/RkProofs/SysVDisp8.lean'
+match = re.search(r'def bytes : List Nat :=\s*\[([0-9a-fx,\s]+)\]', model.read_text())
+if not match:
+    raise SystemExit('missing Form adapter byte declaration')
+arg_loads = bytes(int(x.strip(), 0) for x in match[1].split(','))
+if arg_loads != bytes.fromhex('488b07 488b7708 488b5710 488b4f18 4c8b4720 4c8b4f28'):
+    raise SystemExit('Form adapter load bytes drifted')
 if args.efi:
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / 'text'
@@ -42,15 +51,7 @@ if args.efi:
         # Save word zero in RAX until all loads through RDI have completed.
         # Fail closed on different lowering. This is a byte-level tripwire,
         # not a disassembly or proof about indirect control flow.
-        loads = bytes.fromhex(
-            '48 8b 07 '     # rax <- [rdi]
-            '48 8b 77 08 '  # rsi <- [rdi+8]
-            '48 8b 57 10 '  # rdx <- [rdi+16]
-            '48 8b 4f 18 '  # rcx <- [rdi+24]
-            '4c 8b 47 20 '  # r8  <- [rdi+32]
-            '4c 8b 4f 28 '  # r9  <- [rdi+40]
-            '48 89 c7 e9'   # rdi <- rax; jmp rel32
-        )
+        loads = arg_loads + bytes.fromhex('48 89 c7 e9')  # mov rdi,rax; jmp rel32
 
         def adapter(text):
             start = text.find(loads)

@@ -65,6 +65,18 @@ shared reply PID/TID requirement at array construction, not the earlier
 runqueue sampling or subsequent compiler register placement. Separate
 hosted Rust and native SysV checks exercise 46,656 boundary tuples each.
 
+The linked pilot now uses a non-inlined SysV adapter (5d9f6d07). The
+local Form experiment SysVDisp8 (b17f0e5), mirrored in the kernel proof
+tree, decodes the restricted RDI-relative load sequence. Given a valid
+array pointer in RDI and stable, successful word reads, HandbackArgs
+proves the six homes required by the native wrapper, including the final
+move from RAX to RDI. Other ISA scratch homes require initialization as
+specified by inputRegs. The EFI check matches a unique adapter and its
+relative tail jump to the unique emitted body. This is not proof of
+caller reachability, stack translation, or hardware decoding. Both the
+SMP4 lease guest and the restored two-vCPU worker passed with this adapter;
+the previous worker image with the same guard but no adapter was rejected.
+
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,
 not just the parked-map key, alongside CPU and TID. The four-vCPU guest
 exercised the shadow comparison. A failed record search is still a fail-stop
