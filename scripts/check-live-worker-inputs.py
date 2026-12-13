@@ -48,10 +48,13 @@ def check(directory, efi, worker, xboot_media=None):
                     require(digest(stream) == worker, 'worker archive mismatch')
         require(seen, 'missing worker member')
 
+    archive_hash = hashlib.sha256()
     with archive.open('rb') as source, disk_path.open('rb') as disk:
         disk.seek(100 * 512)
         for chunk in iter(lambda: source.read(1024 * 1024), b''):
             require(disk.read(len(chunk)) == chunk, 'NVMe archive mismatch')
+            archive_hash.update(chunk)
+    print(f'live-worker archive: {archive_hash.hexdigest()}')
     print(f'live-worker inputs: EFI {efi}, worker {worker}, archive matches NVMe at LBA 100')
 
 

@@ -78,7 +78,8 @@ dirs=(bin workspace usr lib64)
 tar --format=ustar -C "$D/root" -cf "$D/root.tar" "${dirs[@]}"
 truncate -s $(( $(stat -c %s "$D/root.tar") + 64*1024*1024 )) "$D/nvme.img"
 dd if="$D/root.tar" of="$D/nvme.img" bs=512 seek=100 conv=notrunc status=none
-python3 scripts/check-live-worker-inputs.py "$D" "$efi_sha" "$worker_sha" | tee "$D/staging.log"
+check_inputs=(python3 scripts/check-live-worker-inputs.py "$D" "$efi_sha" "$worker_sha")
+"${check_inputs[@]}" | tee "$D/staging.log"
 check_efi() {
   [[ $(sha256sum < "$D/esp/EFI/BOOT/BOOTX64.EFI" | cut -d' ' -f1) == "$efi_sha" ]] || {
     echo 'live-worker: EFI changed across guest boots' >&2; exit 1;
@@ -123,6 +124,7 @@ scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine 
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
 check_efi
+"${check_inputs[@]}" | tee "$D/staging.after" | cmp - "$D/staging.log"
 if [[ ${LIVE_FORM_LEAF:-0} == 1 ]]; then grep -F "Form handback: SysV probe passed" "$D/serial.log"; fi
 if [[ $program == snap_host_worker ]]; then
   python3 scripts/check-live-worker-boot.py protected "$D/serial.log"

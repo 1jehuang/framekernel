@@ -58,12 +58,12 @@ boot() {
   local expected=${pins[0]}
   if [[ $tag == peer ]]; then expected=${pins[1]}; fi
   local -a check_inputs=(python3 scripts/check-live-worker-inputs.py "$d" "$expected" "${pins[5]}" --xboot-media "$media")
-  "${check_inputs[@]}"
+  "${check_inputs[@]}" | tee "$d/$tag.staging"
   local timing=()
   if [[ $tag == receiver && $scale == 1 ]]; then echo $(( $(mono) - stage_start )) > "$d/staging_ns"; timing=(python3 scripts/time-worker-xboot.py "$d/elapsed_ns"); fi
   scripts/stall-run.sh 90 "$d/$tag.log" timeout -k 3 300 "${timing[@]}" qemu-system-x86_64 -rtc clock=vm -machine q35,kernel-irqchip=split -device intel-iommu,aw-bits=48,intremap=on -enable-kvm -cpu host -smp 1 -m "$mem" -nic user,model=e1000e,restrict=on -nographic -serial stdio -monitor none -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$d/$tag.fd" -drive if=none,id=espdisk,format=raw,file=fat:rw:"$d/esp" -device ide-hd,drive=espdisk,bootindex=1 -drive file="$media/disk",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
   [[ $rc == 33 ]] || return 1; local source=Firmware; [[ $attr != 7 ]] || source=Rejected
-  "${check_inputs[@]}"
+  "${check_inputs[@]}" | tee "$d/$tag.after" | cmp - "$d/$tag.staging"
   python3 scripts/check-live-worker-boot.py xboot "$d/$tag.log"
   python3 scripts/check-dma-ledger.py "$d/$tag.log" --backend VT-d
   grep -aq "snapshot host key: $source" "$d/$tag.log"

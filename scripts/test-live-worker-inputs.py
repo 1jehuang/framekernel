@@ -60,6 +60,17 @@ class LiveWorkerInputs(unittest.TestCase):
             self.assertEqual(result.returncode, 0, output)
         else:
             self.assertGreater(result.returncode, 0, output)
+        return result.stdout
+
+    def test_matching_disk_and_archive_substitution_changes_receipt(self):
+        before = self.check_inputs(valid=True)
+        with tarfile.open(self.archive, 'a') as tar:
+            tar.addfile(tarfile.TarInfo('workspace/extra'))
+        data = self.archive.read_bytes()
+        self.disk.write_bytes(bytes(OFFSET) + data)
+        after = self.check_inputs(valid=True)
+        self.assertIn(hashlib.sha256(data).hexdigest(), after)
+        self.assertNotEqual(before, after)
 
     def test_matching_inputs_with_disk_padding(self):
         self.check_inputs(valid=True)
