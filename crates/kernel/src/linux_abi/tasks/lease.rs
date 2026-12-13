@@ -43,8 +43,12 @@ static EPOCH: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 /// Only take writes ASSIGN, under SCHED and before publishing the PID.
 static ASSIGN: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 fn reserve(next: &AtomicU64) -> Option<u64> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, super::root_drain::next_serial)
-        .ok()
+    next.fetch_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        super::root_drain::next_serial,
+    )
+    .ok()
 }
 /// Per CPU: tid of the leased thread (published by the lease pid).
 static TID: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
@@ -296,11 +300,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
                 if let Some(p) = s.parked.get_mut(&pid) {
                     put_back(&mut p.proc, cpu, tid, regs, sig);
                 }
-                s.rq.release_on(cpu, now_ns());
-                s.rq.remove((pid, tid));
-                if parked && s.rq.is_blocked((pid, 0)) {
-                    s.rq.enqueue((pid, 0));
-                }
+                finish_return(&mut s.rq, cpu, pid, tid, parked, now_ns());
                 return true;
             }
             owner
@@ -320,16 +320,15 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
         // its old dock. Retry from the owner lookup without consuming pid
         // or releasing the runqueue claim. Reclaim can still request SLOT.
         use super::root_drain::{Destination, destination};
-        let target = match destination(g.as_ref().map(|p| p.pid), pid, s.parked.contains_key(&pid))
-        {
+        let dest = destination(g.as_ref().map(|p| p.pid), pid, s.parked.contains_key(&pid));
+        let target = match dest {
             Destination::Dock => g.as_mut(),
             Destination::Parked => s.parked.get_mut(&pid).map(|p| &mut *p.proc),
             Destination::Retry => return false,
         };
         let Some(target) = target else { return false };
         put_back(target, cpu, tid, regs, sig);
-        s.rq.release_on(cpu, now_ns());
-        s.rq.remove((pid, tid));
+        finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());
         true
     };
     loop {
@@ -359,6 +358,17 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
     }
 }
 
+/// Under SCHED, use the location at insertion, not the first owner scan.
+/// Between scans the owner can block and park with its last runnable sibling
+/// still leased. Returning that sibling must make the process runnable again.
+fn finish_return(rq: &mut RunQueue, cpu: usize, pid: i64, tid: u64, parked: bool, now: u64) {
+    rq.release_on(cpu, now);
+    rq.remove((pid, tid));
+    if parked && rq.is_blocked((pid, 0)) {
+        rq.enqueue((pid, 0));
+    }
+}
+
 /// This CPU is back on the kernel root after a lease (`ap_dispatch`).
 pub(super) fn left(cpu: usize) {
     let lease = at(&LEASE, cpu);
@@ -376,7 +386,7 @@ pub(super) fn left(cpu: usize) {
 /// running it and wait until each has left the root (`SCHED` held; the
 /// caller may also hold the owner's dock). Returns their images: freeze
 /// puts them back, teardown drops them. No-op without leases.
-fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
+fn reclaim(life: &RootLifetime, rq: &mut RunQueue, pml4: u64, pid: i64) -> Vec<Handback> {
     let mut out = Vec::new();
     if pml4 == 0 {
         return out;
@@ -385,7 +395,7 @@ fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
     let mut mine = [false; NCPU];
     for c in 0..NCPU {
         if c != me
-            && at(&EPOCH, c).load(Ordering::Relaxed) == s.life.lease_epoch
+            && at(&EPOCH, c).load(Ordering::Relaxed) == life.lease_epoch
             && at(&LEASE, c).request(pml4, pid as u64)
         {
             if let Some(m) = mine.get_mut(c) {
@@ -414,7 +424,7 @@ fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
         }
         at(&LEASE, c).finish();
         if let Some(h) = at(&SLOT, c).lock().take() {
-            if h.pid != pid || !retire_handback(s, c, &h) {
+            if h.pid != pid || !retire_handback(life, rq, c, &h) {
                 continue;
             }
             RECLAIMED.fetch_add(1, Ordering::Relaxed);
@@ -425,9 +435,21 @@ fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
 }
 
 fn owns_completion(s: &Sched, serial: u64, epoch: u64, cpu: usize, pid: i64, tid: u64) -> bool {
+    matches_claim(&s.life, &s.rq, serial, epoch, cpu, pid, tid)
+}
+
+fn matches_claim(
+    life: &RootLifetime,
+    rq: &RunQueue,
+    serial: u64,
+    epoch: u64,
+    cpu: usize,
+    pid: i64,
+    tid: u64,
+) -> bool {
     use super::root_drain::{owns_completion as verdict, pid_word};
-    let active = s.life.lease_epoch;
-    let current = s.rq.current_on(cpu);
+    let active = life.lease_epoch;
+    let current = rq.current_on(cpu);
     let assigned = at(&ASSIGN, cpu).load(Ordering::Relaxed);
     let fresh = verdict(assigned, serial, current, pid, tid);
     let allowed = verdict(active, epoch, current, pid, tid);
@@ -449,12 +471,12 @@ fn owns_completion(s: &Sched, serial: u64, epoch: u64, cpu: usize, pid: i64, tid
     allowed && fresh
 }
 
-fn retire_handback(s: &mut Sched, cpu: usize, h: &Handback) -> bool {
-    if h.cpu != cpu || !owns_completion(s, h.serial, h.epoch, cpu, h.pid, h.tid) {
+fn retire_handback(life: &RootLifetime, rq: &mut RunQueue, cpu: usize, h: &Handback) -> bool {
+    if h.cpu != cpu || !matches_claim(life, rq, h.serial, h.epoch, cpu, h.pid, h.tid) {
         return false;
     }
-    s.rq.release_on(cpu, now_ns());
-    s.rq.remove((h.pid, h.tid));
+    rq.release_on(cpu, now_ns());
+    rq.remove((h.pid, h.tid));
     true
 }
 
@@ -518,7 +540,7 @@ fn stale_handback_cannot_retire_reused_root_thread() {
         sig: 0,
     };
     s.rq.run_on(cpu, (pid, tid), 1);
-    assert!(!retire_handback(&mut s, 0, &old));
+    assert!(!retire_handback(&s.life, &mut s.rq, 0, &old));
     assert!(!owns_completion(
         &s,
         old.serial,
@@ -537,51 +559,63 @@ fn stale_handback_cannot_retire_reused_root_thread() {
     ));
     assert_eq!(s.rq.current_on(cpu), Some((pid, tid)));
     let ticket = s.life.begin_drain(pid).unwrap();
-    assert!(retire_handback(&mut s, cpu, &old));
+    assert!(retire_handback(&s.life, &mut s.rq, cpu, &old));
     s.finish_root_drain(ticket);
     assert!(s.life.adopt(pid, 7, 0x1000));
     s.rq.run_on(cpu, (pid, tid), 2);
-    assert!(!retire_handback(&mut s, cpu, &old));
+    assert!(!retire_handback(&s.life, &mut s.rq, cpu, &old));
     assert_eq!(s.rq.current_on(cpu), Some((pid, tid)));
     let new = Handback {
         epoch: s.life.lease_epoch,
         ..old
     };
-    assert!(!retire_handback(&mut s, cpu, &Handback { cpu: 2, ..new }));
+    assert!(!retire_handback(
+        &s.life,
+        &mut s.rq,
+        cpu,
+        &Handback { cpu: 2, ..new }
+    ));
     assert_eq!(s.rq.current_on(cpu), Some((pid, tid)));
-    assert!(retire_handback(&mut s, cpu, &new));
+    assert!(retire_handback(&s.life, &mut s.rq, cpu, &new));
     let serial = reserve(&next).unwrap();
     assert_eq!(reserve(&next), None);
     assert_eq!(reserve(&next), None);
     at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);
     s.rq.run_on(cpu, (pid, tid), 3);
-    assert!(!retire_handback(&mut s, cpu, &new));
+    assert!(!retire_handback(&s.life, &mut s.rq, cpu, &new));
     assert_eq!(s.rq.current_on(cpu), Some((pid, tid)));
-    assert!(retire_handback(&mut s, cpu, &Handback { serial, ..new }));
+    assert!(retire_handback(
+        &s.life,
+        &mut s.rq,
+        cpu,
+        &Handback { serial, ..new }
+    ));
     assert_eq!(s.rq.current_on(cpu), None);
 }
 
 /// Destructive teardown never returns a restorable image to the caller.
 pub(super) fn discard(s: &mut Sched, pml4: u64, pid: i64) {
-    drop(reclaim(s, pml4, pid));
+    drop(reclaim(&s.life, &mut s.rq, pml4, pid));
 }
 
 /// Keep the scheduler guard borrowed from capture through the last restore.
 /// The caller supplies the exclusively borrowed dock process.
 pub(super) fn recall_into(s: &mut SpinLockGuard<'static, Sched>, p: &mut ProcessContext) {
-    let hs = reclaim(s, p.task.pml4, p.pid);
+    let Sched { life, rq, .. } = &mut **s;
+    let hs = reclaim(life, rq, p.task.pml4, p.pid);
     restore(p, hs);
 }
 
 pub(super) fn recall_parked(s: &mut SpinLockGuard<'static, Sched>, pid: i64) {
-    let Some(pml4) = s.parked.get(&pid).map(|p| p.proc.task.pml4) else {
+    // Hold the same parked entry throughout the wait. Reclaim has no
+    // access to the parked map, so it cannot replace or remove the owner.
+    let Sched {
+        life, rq, parked, ..
+    } = &mut **s;
+    let Some(p) = parked.get_mut(&pid) else {
         return;
     };
-    let hs = reclaim(s, pml4, pid);
-    let p = s
-        .parked
-        .get_mut(&pid)
-        .expect("parked owner lost under SCHED");
+    let hs = reclaim(life, rq, p.proc.task.pml4, pid);
     restore(&mut p.proc, hs);
 }
 
@@ -938,4 +972,23 @@ fn nested_merge_cannot_enter_until_guard_drops() {
     assert!(gate.try_lock().is_none());
     drop(outer);
     assert!(gate.try_lock().is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn handback_after_owner_parks_wakes_only_that_owner() {
+    use super::root_drain::{Destination, destination};
+    use crate::runq::WaitOn;
+    let mut rq = RunQueue::new();
+    rq.run_on(1, (7, 11), 0);
+    assert_eq!(destination(Some(7), 7, false), Destination::Dock);
+    for pid in [7, 8] {
+        rq.block((pid, 0), &[WaitOn::PipeReadable(42)], None);
+    }
+    let dest = destination(Some(8), 7, true);
+    finish_return(&mut rq, 1, 7, 11, dest == Destination::Parked, 10);
+    assert_eq!(rq.current_on(1), None);
+    assert_eq!(rq.pick_next_on(0, 11), Some((7, 0)));
+    assert!(rq.is_blocked((8, 0)));
+    assert_eq!(rq.wake(WaitOn::PipeReadable(42)), 1);
 }

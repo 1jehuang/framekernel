@@ -138,3 +138,30 @@ theorem reachable_retire (life serial : MSt) (pre post : List (Nat × Nat))
   rw [s] at c t
   exact ⟨.take history, (List.nodup_cons.mp c).1, (List.nodup_cons.mp t).1⟩
 end LeaseMigration
+
+namespace LeaseMigration
+open FormLang.Isa FormLang.Experiments.LeaseHandback
+
+/-- Projection onto blocked process keys under SCHED. Assumes enqueue
+    removes precisely its key from the blocked set. No dispatch fairness. -/
+def remaining (blocked : Nat → Bool) (owner : Nat) (dest : Target) (key : Nat) :=
+  match dest with
+  | .dock => blocked key
+  | .parked => if key == owner then false else blocked key
+
+theorem parked_wake {α : Type} (image : α) (log : List (Target × α))
+    (before : List Lookup) (misses : ∀ r ∈ before, Miss r)
+    (s : MSt) (live : result s = 1) (blocked : Nat → Bool) (key : Nat) :
+    let final := (before ++ [lookup s false true]).foldl step ⟨some image, log⟩
+    match final.transfers with
+    | [] => False
+    | (dest, _) :: _ => remaining blocked (s.regs 2) dest key =
+        if key = s.regs 3 then false else blocked key := by
+  obtain ⟨_, _, pairs⟩ := (accepts_iff s _ rfl).mp live
+  simp only [Option.some.injEq, Prod.mk.injEq] at pairs
+  have moved := transfer_once image log before [] (lookup s false true) misses
+    (by simp [lookup, live]) (Or.inr rfl)
+  dsimp only
+  rw [moved]
+  simp [lookup, remaining, pairs.1]
+end LeaseMigration
