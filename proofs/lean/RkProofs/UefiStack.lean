@@ -51,3 +51,29 @@ theorem handoff (pc top entry size : Nat) (ha : top % 16 = 0)
     · omega
     · rfl
 end UefiStack
+
+namespace UefiStack
+
+/-- RIP-relative LEA with a signed little-endian disp32. The image checker
+supplies bytes; reject target underflow/overflow rather than model wrap. -/
+def lea (reg next : Nat) : List Nat → Option Nat
+  | [0x48, 0x8d, m, a, b, c, d] =>
+    if m = reg ∧ a < 256 ∧ b < 256 ∧ c < 256 ∧ d < 256 then
+      let raw := a + 256 * b + 65536 * c + 16777216 * d
+      let target : Int := (next : Int) + raw - (if d < 128 then 0 else 4294967296)
+      if 0 ≤ target ∧ target < 2^64 then some target.toNat else none
+    else none
+  | _ => none
+
+example : lea 5 8 [72,141,5,248,255,255,255] = some 0 := by decide
+example : lea 5 7 [72,141,5,248,255,255,255] = none := by decide
+example : lea 5 0 [72,141,5,255,255,255,127] = some 2147483647 := by decide
+
+def operands (pre : List Nat) (pc top entry arg : Nat) : Prop :=
+  21 ≤ pc ∧ pre.length = 21 ∧
+  lea 0x05 (pc - 14) (pre.take 7) = some top ∧
+  lea 0x0d (pc - 7) ((pre.drop 7).take 7) = some entry ∧
+  lea 0x3d pc (pre.drop 14) = some arg
+  deriving Decidable
+
+end UefiStack

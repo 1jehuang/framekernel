@@ -52,10 +52,12 @@ with tempfile.TemporaryDirectory() as d:
     code = list(text[offset:offset+9])
     proof = scripts.parent / 'proofs/lean/RkProofs/UefiStack.lean'
     witness = work / 'Witness.lean'
-    def verify(code, top):
+    pre = list(text[offset-21:offset])
+    def verify(code, top, prefix=pre):
         witness.write_text(proof.read_text() + f'''
-theorem linked : UefiStack.contract {code} {pc} {top} {entry} {size} :=
-  UefiStack.handoff _ _ _ _ (by decide) (by decide) (by decide)
+theorem linked : UefiStack.operands {prefix} {pc} {top} {entry} {arg} ∧
+    UefiStack.contract {code} {pc} {top} {entry} {size} :=
+  ⟨by decide, UefiStack.handoff _ _ _ _ (by decide) (by decide) (by decide)⟩
 #print axioms linked
 ''')
         return subprocess.run(['lean', '-DwarningAsError=true', witness], cwd=proof.parent,
@@ -66,8 +68,17 @@ theorem linked : UefiStack.contract {code} {pc} {top} {entry} {size} :=
     audit = re.search(r"'linked' depends on axioms: \[([^\]]*)\]", ok.stdout)
     need(audit and set(audit[1].split(', ')) <= {'propext', 'Quot.sound', 'Classical.choice'},
          'unexpected axiom audit: ' + ok.stdout)
+    # Keep the decoded target consistent so alignment alone must reject it.
+    misaligned = pre.copy()
+    misaligned[3:7] = (top - 1 - (pc - 14)).to_bytes(4, 'little', signed=True)
     for name, result, reason in [('call register', verify(code[:6]+[0xd0]+code[7:], top), 'Type mismatch'),
-                                 ('stack alignment', verify(code, top-1), 'is false')]:
+                                 ('stack alignment', verify(code, top-1, misaligned), 'is false')]:
         need(result.returncode and reason.lower() in result.stdout.lower(),
              f'mutant {name} not rejected as expected: {result.stdout}')
-    print(f'UEFI stack Lean PASS: switch {pc:#x}, top {top:#x}, entry {entry:#x}, argument {arg:#x}, 2 Lean mutants and 4 argument controls rejected')
+    for i in (2, 3, 9, 13, 16, 20):
+        bad = pre.copy()
+        bad[i] ^= 0x80 if i in (13, 20) else 1
+        result = verify(code, top, bad)
+        need(result.returncode and 'is false' in result.stdout,
+             f'LEA mutation at byte {i} not rejected: {result.stdout}')
+    print(f'UEFI stack Lean PASS: switch {pc:#x}, top {top:#x}, entry {entry:#x}, argument {arg:#x}, 8 Lean mutants and 4 argument controls rejected')
