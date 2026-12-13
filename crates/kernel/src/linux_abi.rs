@@ -9291,15 +9291,7 @@ impl ProcessContext {
 
     /// Dequeue the lowest pending signal in `mask` (thread-directed first).
     fn take_pending_signal(&mut self, mask: u64) -> Option<u64> {
-        for set in [&mut self.thread_pending, &mut self.sig_pending] {
-            let hit = *set & mask;
-            if hit != 0 {
-                let bit = hit & hit.wrapping_neg();
-                *set &= !bit;
-                return Some(u64::from(bit.trailing_zeros()) + 1);
-            }
-        }
-        None
+        crate::signal::take_pending(&mut self.thread_pending, &mut self.sig_pending, mask)
     }
 
     /// Blocked mask of thread `tid` in this process (`None`: no such thread).

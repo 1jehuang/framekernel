@@ -101,6 +101,55 @@ impl SigTable {
     }
 }
 
+/// Thread-directed signals take precedence; select the lowest eligible
+/// number within that source. Leave the other source intact even on ties.
+#[inline]
+pub(crate) fn take_pending(thread: &mut u64, process: &mut u64, mask: u64) -> Option<u64> {
+    for set in [thread, process] {
+        let hit = *set & mask;
+        if hit != 0 {
+            let bit = hit & hit.wrapping_neg();
+            *set &= !bit;
+            return Some(u64::from(bit.trailing_zeros()) + 1);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn pending_priority_and_ties() {
+    let mut thread = (1u64 << 63) | 2;
+    let mut process = thread | 1;
+    assert_eq!(take_pending(&mut thread, &mut process, !2), Some(64));
+    assert_eq!(take_pending(&mut thread, &mut process, 0), None);
+    for sig in [2, 1, 2, 64] {
+        assert_eq!(take_pending(&mut thread, &mut process, !0), Some(sig));
+    }
+    assert_eq!((thread, process), (0, 0));
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn prove_pending_dequeue_exact() {
+    let (t, p, mask): (u64, u64, u64) = kani::any();
+    let (mut thread, mut process) = (t, p);
+    let result = take_pending(&mut thread, &mut process, mask);
+    let local = t & mask != 0;
+    let eligible = (if local { t } else { p }) & mask;
+    if let Some(sig) = result {
+        assert!(sig >= 1 && sig <= 64);
+        let selected = 1u64 << (sig - 1);
+        assert!(eligible & selected != 0);
+        assert!(eligible & (selected - 1) == 0);
+        assert!(thread == if local { t ^ selected } else { t });
+        assert!(process == if local { p } else { p ^ selected });
+    } else {
+        assert!(eligible == 0 && thread == t && process == p);
+    }
+}
+
 #[cfg(kani)]
 mod sig_slot_proofs {
     use super::*;

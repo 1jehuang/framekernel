@@ -9,6 +9,7 @@ KERNEL=(
   prove_trap_merge_consumes_only_own_slot
   prove_two_round_lease_slot
   prove_take_saved_projection
+  prove_pending_dequeue_exact
   prove_at_random_is_drawn_entropy
   prove_seed_wipe_summary_exact
   prove_every_generator_reseeded_after_copy
