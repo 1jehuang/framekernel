@@ -186,6 +186,19 @@ def deferred_release(raw):
 
 def check(srcs):
     errs, seen = user_claims(srcs[PAGING]), set()
+    # Source tripwire, not a proof of device event semantics. Drain all
+    # records, but neither backend may credit a peer's event to a probe.
+    fault_src = ' '.join(strip_comments(srcs[IOMMU]).split())
+    for required in (
+        'hw::poll_faults(Some(source_id(dev.bus, dev.dev, dev.func)))',
+        'return amd_poll_faults(&st, expected);',
+        'let (sid, is_write, code) = plan::amd_event_decode(lo);',
+        'let sid = hi as u16;',
+        'head = (head + 16) % RING_BYTES; n += plan::fault_matches(expected, sid) as usize;',
+        'w32(u.base, off + 12, 1 << 31); n += plan::fault_matches(expected, sid) as usize;',
+    ):
+        if fault_src.count(required) != 1:
+            errs.append(f'{IOMMU}: review DMA fault attribution: {required}')
     errs.extend(deferred_release(srcs[MM]))
     for f, raw in srcs.items():
         src = strip_comments(raw)
@@ -260,6 +273,11 @@ def check(srcs):
 
 
 MUTANTS = [
+    ('probe loses PCI function', IOMMU, 'hw::poll_faults(Some(source_id(dev.bus, dev.dev, dev.func)))',
+     'hw::poll_faults(Some(source_id(dev.bus, dev.dev, 0)))'),
+    ('AMD probe counts peer faults', IOMMU, 'return amd_poll_faults(&st, expected);',
+     'return amd_poll_faults(&st, None);'),
+    ('VT-d probe truncates requester', IOMMU, 'let sid = hi as u16;', 'let sid = (hi & 255) as u16;'),
     ('pin wrapper redirects frame', MM, 'FRAME_ALLOC.lock().dma_pin(frame)',
      'FRAME_ALLOC.lock().dma_pin(&PhysFrame::from_raw(frame.addr() + PAGE_SIZE))'),
     ('free wrapper redirects frame', MM, 'FRAME_ALLOC.lock().dealloc_frame(frame);',
