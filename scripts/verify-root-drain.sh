@@ -33,7 +33,22 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.LeaseLifetime
+lake build RkProofs.HandbackNative
+audit=$(lake env lean --stdin <<'LEAN'
+import RkProofs.HandbackNative
+#print axioms FormLang.Experiments.LeaseHandback.nativeDecision
+#print axioms FormLang.Experiments.LeaseHandback.decoded
+LEAN
+)
+for theorem in nativeDecision decoded; do
+  grep -Fx "'FormLang.Experiments.LeaseHandback.$theorem' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+done
+if out=$(sed 's/u.r 0 = result s ∧/u.r 10 = result s ∧/' RkProofs/HandbackNative.lean | lake env lean --stdin 2>&1); then
+    echo 'return via scratch register survived' >&2
+    exit 1
+fi
+grep -iq 'type mismatch' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form handback: rejected return via scratch register'
 if out=$(sed 's/requireEq nonzero active reply/requireEq nonzero reply reply/' RkProofs/FormHandback.lean | lake env lean --stdin 2>&1); then
     echo 'Form handback bypass survived' >&2
     exit 1
