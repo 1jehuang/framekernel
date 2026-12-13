@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../proofs/lean"
 export PATH="$PATH:$HOME/.elan/bin"
-lake build RkProofs.FormFrameBridge RkProofs.InvocationReuse RkProofs.UpstreamKScrub RkProofs.UpstreamBootCacheLive >/dev/null
+lake build RkProofs.FormFrameBridge RkProofs.FormScrubSpan RkProofs.InvocationReuse RkProofs.UpstreamKScrub RkProofs.UpstreamBootCacheLive >/dev/null
 lake env python3 - <<'PY'
 import runpy, subprocess
 check = runpy.run_path("../../scripts/check-lean-audit-output.py")["check"]
@@ -16,6 +16,8 @@ for call in ('unsafe { form_frame_zero(word_index(dst as u64)) }',
         raise SystemExit('review Form shim word conversion: ' + call)
 
 checks = {
+    'FormScrubSpan': ('FormScrubSpan', ['exact_span', 'realizable', 'independent'],
+                      'b.regs 0 = calls j / 8', 'b.regs 0 = calls j / 8 + 1'),
     'FormEntryCS': ('RkProofs.FormEntryCS', ['low_bits', 'user_branch'],
                     'rdLE 1 m a % 4 = rdLE', 'rdLE 1 m (a + 1) % 4 = rdLE'),
     'FormFrameBridge': ('RkProofs.FormFrameBridge', ['same_bytes'],
