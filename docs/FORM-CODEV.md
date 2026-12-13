@@ -115,6 +115,14 @@ by the HAL all-context plan on capable CPUs. After that operation the
 modeled access agrees with a cold walk, including faults for absent guards.
 The CR4.PGE fallback and cross-CPU completion are not covered here.
 
+Verus `tlb_ack::lemma_scan_witnesses` derives a completed flush event on
+each selected remote CPU after publication and before its individual ACK
+observation. The instance sampled at least the requested generation.
+In a separate Form model, `StackAlias.afterAllSuffix` shows that such CPU
+coverage suffices for cold-equivalent translation across a flush-only trace,
+even with repeated events. The correspondence between models, selection
+of every relevant CPU, and concurrent refills remain proof obligations.
+
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,
 not just the parked-map key, alongside CPU and TID. The four-vCPU guest
 exercised the shadow comparison. A failed record search is still a fail-stop

@@ -246,6 +246,14 @@ if out=$(sed 's/invpcid 2/invpcid 3/' RkProofs/StackFlush.lean | lake env lean -
 fi
 grep -Fq 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form stack flush rejected non-global-only invalidation'
+lake build RkProofs.StackFlush >/dev/null
+fleet=$({ cat RkProofs/StackSuffix.lean; echo '#print axioms StackAlias.afterAllSuffix'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'StackAlias.afterAllSuffix' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$fleet"
+if out=$(sed 's/if i = cpu then flush/if i ≠ cpu then flush/' RkProofs/StackSuffix.lean | lake env lean --stdin 2>&1); then
+    echo 'flushing only peer CPUs survived' >&2; exit 1
+fi
+grep -Fq 'not definitionally equal' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form fleet rejected wrong-CPU flush'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"

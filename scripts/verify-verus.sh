@@ -242,6 +242,8 @@ MUTANTS=(
   "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|limit - len < TRAILER {|limit - len < TAG {|seal admits an image past the size limit"
   "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|    body + le8(t) + hmac(key, le8(t) + body)|    body + le8(t) + hmac(key, body)|seal tag does not cover the owner (tenant swap undetected)"
   "crates/kernel/verus/seal_layout.rs|crates/kernel/src/seal_layout.rs|    body + le8(t) + hmac(key, le8(t) + body)|    body + key + hmac(key, le8(t) + body)|sealed image carries key bytes (secret reaches tenant file)"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|tr[j].inst[i].cpu == c && tr[j].inst[i].v >= g|tr[j].inst[i].cpu != c && tr[j].inst[i].v >= g|scan substitutes peer flush for target"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|tr[start+1].gen == g,|tr[start+1].gen == g + 1,|scan accepts credit from previous publication"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|    if !any {|    if !any { return false; } if !any {|local flush spuriously denied without remote targets"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|    if !any {|    if !any { a.local_flush(va);|local-only flush repeated unnecessarily"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|let stamp = after_publish(sampled);|let stamp = after_publish(request);|late responder credits a request published after its sample"

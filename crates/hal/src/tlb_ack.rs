@@ -598,4 +598,72 @@ pub proof fn lemma_scan_implies_flushed(tr: Seq<St>, n: int, end: int, me: int,
     }
 }
 
+/// A high observed ACK must come from a completed instance, not merely
+/// from a high ghost freshness watermark. Trace that instance backwards
+/// through nested responders, allowing ID reuse after retirement.
+pub open spec fn credited(s: St, c: int, g: int) -> bool {
+    s.ack[c] >= g || exists|i: int| #[trigger] s.inst.contains_key(i)
+        && s.inst[i].cpu == c && s.inst[i].v >= g && s.inst[i].flushed
+}
+
+pub open spec fn witnessed(tr: Seq<St>, start: int, end: int, c: int, g: int) -> bool {
+    exists|j: int, i: int| start < j < end && #[trigger] flush(tr[j], tr[j+1], i)
+        && tr[j].inst[i].cpu == c && tr[j].inst[i].v >= g
+}
+
+pub proof fn lemma_credit_witness(tr: Seq<St>, n: int, start: int, end: int, c: int, g: int)
+    requires
+        0 <= c < n, 0 <= start <= end < tr.len(), init(tr[0], n), tr[start].gen < g,
+        forall|j: int| 0 <= j < tr.len() - 1 ==> step(#[trigger] tr[j], tr[j + 1], n),
+        credited(tr[end], c, g),
+    ensures witnessed(tr, start, end, c, g),
+    decreases end - start,
+{
+    let t = tr[end];
+    if end == start {
+        lemma_trace_inv(tr, n, end);
+        assert(cpu_ok(t, n, c));
+        return;
+    }
+    let j = end - 1;
+    let s = tr[j];
+    assert(step(s, t, n));
+    if credited(s, c, g) {
+        lemma_credit_witness(tr, n, start, j, c, g);
+        return;
+    }
+    if exists|i: int| ack(s, t, i) {
+        let i = choose|i: int| ack(s, t, i);
+        assert(s.inst.contains_key(i));
+    } else if exists|i: int, d: int| read(s, t, n, i, d) {
+        let (i, d) = choose|i: int, d: int| read(s, t, n, i, d);
+    } else if exists|i: int| flush(s, t, i) {
+        let i = choose|i: int| flush(s, t, i);
+        lemma_trace_inv(tr, n, j);
+        assert(s.inst.contains_key(i));
+        assert(s.inst[i].cpu == c && s.inst[i].v >= g);
+        assert(start < j);
+        assert(flush(tr[j], tr[j+1], i));
+    }
+}
+
+/// Each target has its own post-publication flush before its scan read.
+/// Later ACK regressions cannot remove this event. No atomic scan assumed.
+pub proof fn lemma_scan_witnesses(tr: Seq<St>, n: int, start: int, end: int, me: int,
+    target: spec_fn(int) -> bool, observed: spec_fn(int) -> int, g: int)
+    requires
+        0 <= start < end < tr.len(), init(tr[0], n),
+        publish(tr[start], tr[start+1]), tr[start+1].gen == g,
+        forall|j: int| 0 <= j < tr.len() - 1 ==> step(#[trigger] tr[j], tr[j + 1], n),
+        forall|c: int| 0 <= c < n && c != me && #[trigger] target(c) ==>
+            start < observed(c) <= end && tr[observed(c)].ack[c] >= g,
+    ensures forall|c: int| 0 <= c < n && c != me && #[trigger] target(c) ==>
+        witnessed(tr, start, observed(c), c, g),
+{
+    assert forall|c: int| 0 <= c < n && c != me && #[trigger] target(c) implies
+        witnessed(tr, start, observed(c), c, g) by {
+        lemma_credit_witness(tr, n, start, observed(c), c, g);
+    }
+}
+
 } // verus!

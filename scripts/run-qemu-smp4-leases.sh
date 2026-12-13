@@ -27,7 +27,7 @@ if [[ ,${FEATURES:-}, == *,hal/form-leaf,* ]]; then
     body=$(mktemp)
     trap 'rm -f "$body"' EXIT
     cd "$ROOT/proofs/lean"
-    lake build RkProofs.StackFlush >/dev/null
+    lake build RkProofs.StackSuffix >/dev/null
     lake env lean --run EmitHandback.lean "$body"
     cd - >/dev/null
     python3 "$ROOT/scripts/check-form-handback.py" "$body" --efi "$efi" --require-dynamic
