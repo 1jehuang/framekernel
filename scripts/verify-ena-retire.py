@@ -71,16 +71,46 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
             return Err("ENA PCI endpoint changed since probe");
         }
         crate::iommu::attach(&info.pci)?;
-        MSIX_TABLE.store(
-            crate::pci::enable_msix_masked(&info.pci).map_or(0, |n| n as u32),
-            core::sync::atomic::Ordering::Relaxed,
-        );
+        let count = crate::pci::enable_msix_masked(&info.pci)
+            .filter(|&n| n >= 2)
+            .ok_or("ENA requires two masked MSI-X vectors")?;
+        let (table, _) = crate::pci::msix_table(&info.pci)
+            .filter(|&(_, n)| n == count)
+            .ok_or("ENA MSI-X table missing or changed")?;
         let dest = (crate::lapic::current_apic_id() & 0xff) as u8;
         with_interrupt_route(
             crate::iommu::msi_route(&info.pci, crate::lapic::DEVICE_IRQ_VECTOR, dest),
-            |addr, data| Self::init_routed(info, addr, data),
+            |addr, data| Self::init_routed(info, addr, data, table, count),
         )
-    }''',
+    }
+
+    fn init_routed(
+        info: &EnaInfo,
+        msi_addr: u32,
+        msi_data: u32,
+        table: u64,
+        count: u16,
+    ) -> Result<Self, &'static str> {
+        for v in 0..u64::from(count) {
+            let e = table + 16 * v;
+            // SAFETY: pci::msix_table checked the full span. The platform
+            // must map the advertised BAR. Mask unused vectors explicitly.
+            unsafe {
+                if v < 2 {
+                    for (i, val) in [msi_addr, 0, msi_data, 0].into_iter().enumerate() {
+                        core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 4 * i as u64), val);
+                    }
+                } else {
+                    core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 12), 1);
+                }
+            }
+        }
+        if !crate::pci::msix_unmask_function(&info.pci) {
+            return Err("ENA MSI-X function unmask refused");
+        }
+        MSIX_TABLE.store(u32::from(count), core::sync::atomic::Ordering::Relaxed);
+        crate::pci::enable_bus_master(&info.pci);
+''',
     'LLQ admission': '''let llq_tx = match mem_bar {
             Some(bar) if llq_on => nic
                 .admin(|id, ph| admin_create_sq_llq(id, ph, tx_cq_idx, depth))
@@ -364,6 +394,11 @@ def check(source):
 
 def mutants():
     yield '    pci: PciDevice,', '    pub pci: PciDevice,'
+    yield 'n >= 2)', 'n >= 1)'
+    yield 'n == count)', 'n <= count)'
+    yield '0..u64::from(count)', '0..2u64'
+    yield '(e + 12), 1);', '(e + 12), 0);'
+    yield 'if !crate::pci::msix_unmask_function(&info.pci)', 'if false'
     yield 'command != u32::MAX && command & 2 != 0', 'command & 2 != 0'
     yield 'if !endpoint_present(dev) {', 'if false {'
     yield 'if !endpoint_present(&info.pci) {', 'if false {'

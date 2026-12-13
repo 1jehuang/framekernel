@@ -124,7 +124,11 @@ pub(crate) fn enable_msix_masked_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) 
         let hdr = c.read(d.bus, d.dev, d.func, ptr);
         if hdr & 0xFF == 0x11 {
             ptr.checked_add(8)?; // header, table and PBA must fit conventional config space
-            c.write(d.bus, d.dev, d.func, ptr, msix_enable_masked(hdr));
+            let masked = msix_enable_masked(hdr);
+            c.write(d.bus, d.dev, d.func, ptr, masked);
+            if c.read(d.bus, d.dev, d.func, ptr) != masked {
+                return None;
+            }
             return Some(msix_table_size(hdr));
         }
         ptr = cap_next(hdr);
@@ -759,6 +763,27 @@ mod tests {
         assert_eq!(bar_base_with(&mut c, &dev, 0), None);
     }
 
+    #[test]
+    fn msix_enable_requires_matching_readback() {
+        struct Changed(Cfg, u32);
+        impl ConfigSpace for Changed {
+            fn read(&mut self, b: u8, d: u8, f: u8, off: u8) -> u32 {
+                self.0.read(b, d, f, off)
+            }
+            fn write(&mut self, b: u8, d: u8, f: u8, off: u8, val: u32) {
+                self.0.write(b, d, f, off, val ^ self.1);
+            }
+        }
+        for delta in [0, 1 << 31, 1 << 30, 1 << 16, 1] {
+            let mut cfg = Cfg([0; 64]);
+            cfg.0[1] = 1 << 20;
+            cfg.0[0x34 / 4] = 0x50;
+            cfg.0[0x50 / 4] = 0x0001_0011;
+            let result = enable_msix_masked_with(&mut Changed(cfg, delta), &PciDevice::EMPTY);
+            assert_eq!(result, (delta == 0).then_some(2));
+        }
+    }
+
     /// MSI-X table lookup (64-bit BAR 2 + offset) and function-unmask keep Enable.
     #[test]
     fn msix_table_and_function_unmask() {
@@ -1053,6 +1078,7 @@ mod proofs {
     /// Arbitrary device returning arbitrary capability dwords; records writes.
     struct Caps<const UNMASK: bool> {
         last_read: Option<(u8, u32)>,
+        last_write: Option<(u8, u32)>,
         writes: u32,
         bad_write: bool,
     }
@@ -1081,6 +1107,8 @@ mod proofs {
                         && val == v | 0xC000_0000 => {}
                 _ => self.bad_write = true,
             }
+            self.last_write = Some((off, val));
+            self.last_read = None;
         }
     }
 
@@ -1093,6 +1121,7 @@ mod proofs {
     fn prove_msix_enable_only_sets_enable_and_mask() {
         let mut c = Caps::<false> {
             last_read: None,
+            last_write: None,
             writes: 0,
             bad_write: false,
         };
@@ -1102,6 +1131,10 @@ mod proofs {
         if let Some(n) = r {
             assert!(n >= 1 && n <= 2048);
             assert_eq!(c.writes, 1);
+            assert_eq!(c.last_read, c.last_write);
+            let (_, observed) = c.last_read.unwrap();
+            assert_eq!(observed >> 30, 3);
+            assert_eq!(n, ((observed >> 16) & 2047) as u16 + 1);
         }
     }
 
@@ -1113,6 +1146,7 @@ mod proofs {
     fn prove_msix_unmask_preserves_enable() {
         let mut c = Caps::<true> {
             last_read: None,
+            last_write: None,
             writes: 0,
             bad_write: false,
         };

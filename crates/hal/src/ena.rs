@@ -1307,35 +1307,45 @@ impl Ena {
             return Err("ENA PCI endpoint changed since probe");
         }
         crate::iommu::attach(&info.pci)?;
-        MSIX_TABLE.store(
-            crate::pci::enable_msix_masked(&info.pci).map_or(0, |n| n as u32),
-            core::sync::atomic::Ordering::Relaxed,
-        );
+        let count = crate::pci::enable_msix_masked(&info.pci)
+            .filter(|&n| n >= 2)
+            .ok_or("ENA requires two masked MSI-X vectors")?;
+        let (table, _) = crate::pci::msix_table(&info.pci)
+            .filter(|&(_, n)| n == count)
+            .ok_or("ENA MSI-X table missing or changed")?;
         let dest = (crate::lapic::current_apic_id() & 0xff) as u8;
         with_interrupt_route(
             crate::iommu::msi_route(&info.pci, crate::lapic::DEVICE_IRQ_VECTOR, dest),
-            |addr, data| Self::init_routed(info, addr, data),
+            |addr, data| Self::init_routed(info, addr, data, table, count),
         )
     }
 
-    fn init_routed(info: &EnaInfo, msi_addr: u32, msi_data: u32) -> Result<Self, &'static str> {
-        crate::pci::enable_bus_master(&info.pci);
-        if let Some((table, n)) = crate::pci::msix_table(&info.pci) {
-            for v in 0..n.min(2) as u64 {
-                let e = table + 16 * v;
-                // SAFETY: `e` is entry `v` < table size inside the device's own
-                // MSI-X table BAR window (BIR/offset from its capability); MSI-X
-                // table entries are four aligned dwords.
-                unsafe {
+    fn init_routed(
+        info: &EnaInfo,
+        msi_addr: u32,
+        msi_data: u32,
+        table: u64,
+        count: u16,
+    ) -> Result<Self, &'static str> {
+        for v in 0..u64::from(count) {
+            let e = table + 16 * v;
+            // SAFETY: pci::msix_table checked the full span. The platform
+            // must map the advertised BAR. Mask unused vectors explicitly.
+            unsafe {
+                if v < 2 {
                     for (i, val) in [msi_addr, 0, msi_data, 0].into_iter().enumerate() {
                         core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 4 * i as u64), val);
                     }
+                } else {
+                    core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 12), 1);
                 }
             }
-            if !crate::pci::msix_unmask_function(&info.pci) {
-                return Err("ENA MSI-X function unmask refused");
-            }
         }
+        if !crate::pci::msix_unmask_function(&info.pci) {
+            return Err("ENA MSI-X function unmask refused");
+        }
+        MSIX_TABLE.store(u32::from(count), core::sync::atomic::Ordering::Relaxed);
+        crate::pci::enable_bus_master(&info.pci);
         let (tx_bufs, rx_bufs, [mmio_resp, aq, acq, aenq, tx_sq, tx_cq, rx_sq, rx_cq]) =
             stage_queues(
                 PhysFrame::placeholder,

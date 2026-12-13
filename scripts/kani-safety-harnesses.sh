@@ -16,6 +16,8 @@ KERNEL=(
   prove_spawn_attempt_conserves_every_path
 )
 HAL=(
+  prove_msix_enable_only_sets_enable_and_mask
+  prove_msix_unmask_preserves_enable
   prove_ena_endpoint_snapshot
   prove_ena_probe_rejects_non_ena_devices
   prove_seed_wipe_preserves_guards
