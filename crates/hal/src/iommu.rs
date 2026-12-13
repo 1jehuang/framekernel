@@ -1465,7 +1465,7 @@ mod hw {
         }
     }
 
-    fn amd_poll_faults(st: &State) -> usize {
+    fn amd_poll_faults(st: &State, expected: Option<u16>) -> usize {
         let mut n = 0;
         for u in st.amd.iter().flatten() {
             let mut head = r64(u.base, AMD_EVT_HEAD) & (RING_BYTES - 16);
@@ -1484,7 +1484,7 @@ mod hw {
                     code
                 );
                 head = (head + 16) % RING_BYTES;
-                n += 1;
+                n += plan::fault_matches(expected, sid) as usize;
             }
             w64(u.base, AMD_EVT_HEAD, head);
             w64(u.base, AMD_STATUS, 0b11);
@@ -1821,10 +1821,10 @@ mod hw {
         Some(crate::rng::rdtsc().wrapping_sub(t0))
     }
 
-    pub(super) fn poll_faults() -> usize {
+    pub(super) fn poll_faults(expected: Option<u16>) -> usize {
         let st = STATE.lock();
         if st.kind == Kind::Amd {
-            return amd_poll_faults(&st);
+            return amd_poll_faults(&st, expected);
         }
         let mut n = 0;
         for u in st.units.iter().flatten() {
@@ -1847,7 +1847,7 @@ mod hw {
                 );
                 // F is write-1-to-clear.
                 w32(u.base, off + 12, 1 << 31);
-                n += 1;
+                n += plan::fault_matches(expected, sid) as usize;
             }
             // Clear primary pending / overflow status.
             w32(u.base, REG_FSTS, r32(u.base, REG_FSTS));
@@ -2058,13 +2058,28 @@ pub fn bench_iotlb_flush() -> Option<u64> {
 /// Log and clear recorded DMA remapping faults; returns how many were pending.
 pub fn poll_faults() -> usize {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    return hw::poll_faults();
+    return hw::poll_faults(None);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     0
 }
 
+/// Drain all faults but count only this BDF. This does not identify an
+/// individual command, or imply that the event contains a valid IOVA.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn poll_faults_for(dev: &PciDevice) -> usize {
+    hw::poll_faults(Some(source_id(dev.bus, dev.dev, dev.func)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peer_fault_cannot_satisfy_probe() {
+        let target = super::source_id(0x80, 3, 1);
+        for observed in 0..=u16::MAX {
+            assert!(super::plan::fault_matches(None, observed));
+            assert_eq!(super::plan::fault_matches(Some(target), observed), target == observed);
+        }
+    }
     #[test]
     fn span_gate() {
         let g = |a: u64| a == 0x5000 || a == 0x6000;

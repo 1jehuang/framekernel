@@ -820,7 +820,7 @@ mod driver {
             let f = self.recover_probe_frame(f)?;
             // SAFETY: as above; the frame is still ours (not yet freed).
             let touched = unsafe { super::probe_changed(crate::phys::ptr::<u8>(f.addr())) };
-            let faults = crate::iommu::poll_faults();
+            let faults = crate::iommu::poll_faults_for(&self.dev);
             mm::dealloc_frame(f);
             if !(granted_ok && wrote) {
                 return Err("stale probe: granted Identify did not DMA");
@@ -854,7 +854,7 @@ mod driver {
             let stray = self.recover_probe_frame(stray)?;
             // SAFETY: `stray` is our exclusively owned 4 KiB frame.
             let touched = unsafe { super::probe_changed(crate::phys::ptr::<u8>(stray.addr())) };
-            let faults = crate::iommu::poll_faults();
+            let faults = crate::iommu::poll_faults_for(&self.dev);
             mm::dealloc_frame(stray);
             // The device may still report success (QEMU drops failed DMA
             // writes silently); what matters is that memory stayed untouched

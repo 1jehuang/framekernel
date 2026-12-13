@@ -34,6 +34,19 @@ pub const DTE_MODE_SHIFT: u64 = 9;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const DTE_BLOCKED: u64 = 0b11;
 
+/// A peer's pending event cannot serve as evidence for a device probe.
+/// Unfiltered diagnostic polling retains its original all-events count.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r <==> expected.is_none() || expected == Some(observed),
+))]
+pub fn fault_matches(expected: Option<u16>, observed: u16) -> bool {
+    match expected {
+        Some(requester) => requester == observed,
+        None => true,
+    }
+}
+
 /// Hardware rule: quadword 0 lets the DeviceID's DMA be translated.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
