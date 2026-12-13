@@ -113,7 +113,7 @@ proof fn holds_other(s: Seq<DmaPin>, t: Seq<DmaPin>, h: int, g: int, i: int, add
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub enum Pin {
-    /// Table full or count would wrap: nothing changed, do not map.
+    /// Deferred free, table full or count would wrap: nothing changed, do not map.
     Refused,
     /// One more mapping of an already pinned frame.
     Incremented,
@@ -171,7 +171,7 @@ pub fn find(pins: &[DmaPin], hw: usize, addr: u64) -> Option<usize> {
         match r {
             Pin::Refused => final(pins)@ == old(pins)@ && *final(hw) == *old(hw),
             Pin::Incremented => exists|i: int| 0 <= i < old(pins)@.len()
-                && live_for(old(pins)@, i, addr) && old(pins)@[i].count < u32::MAX
+                && live_for(old(pins)@, i, addr) && !old(pins)@[i].free_deferred && old(pins)@[i].count < u32::MAX
                 && final(pins)@ == old(pins)@.update(i, DmaPin {
                     count: (old(pins)@[i].count + 1) as u32, ..old(pins)@[i] })
                 && *final(hw) == *old(hw),
@@ -184,6 +184,10 @@ pub fn find(pins: &[DmaPin], hw: usize, addr: u64) -> Option<usize> {
 ))]
 pub fn pin(pins: &mut [DmaPin], hw: &mut usize, addr: u64) -> Pin {
     if let Some(i) = find(pins, *hw, addr) {
+        // Once the owner relinquishes the frame, only drain existing mappings.
+        if pins[i].free_deferred {
+            return Pin::Refused;
+        }
         if pins[i].count == u32::MAX {
             return Pin::Refused;
         }
@@ -422,6 +426,8 @@ pub fn find_b(pins: &[DmaPin], hw: usize, buckets: &[u16], addr: u64) -> Option<
         wf(final(pins)@, *final(hw) as int),
         bwf(final(pins)@, final(buckets)@, final(buckets)@.len() as usize),
         final(buckets)@.len() == old(buckets)@.len(),
+        holds(old(pins)@, addr).1 ==> r == Pin::Refused && *final(hw) == *old(hw)
+            && final(buckets)@ == old(buckets)@ && final(pins)@ == old(pins)@,
         r != Pin::Refused ==> pinned(final(pins)@, addr),
         r == Pin::Refused ==> final(pins)@ == old(pins)@,
         forall|a: u64| a != addr ==> (pinned(final(pins)@, a) <==> pinned(old(pins)@, a)),
@@ -436,7 +442,7 @@ pub fn pin_b(pins: &mut [DmaPin], hw: &mut usize, buckets: &mut [u16], addr: u64
         let s0 = old(pins)@; let nb = old(buckets)@.len() as usize;
         match r {
             Pin::Incremented => {
-                let i = choose|i: int| 0 <= i < s0.len() && live_for(s0, i, addr) && s0[i].count < u32::MAX
+                let i = choose|i: int| 0 <= i < s0.len() && live_for(s0, i, addr) && !s0[i].free_deferred && s0[i].count < u32::MAX
                     && pins@ == s0.update(i, DmaPin { count: (s0[i].count + 1) as u32, ..s0[i] });
                 holds_at(s0, *old(hw) as int, i, addr);
                 holds_at(pins@, *hw as int, i, addr);
@@ -590,4 +596,25 @@ pub fn defer_free_b(pins: &mut [DmaPin], hw: usize, buckets: &[u16], addr: u64) 
         }
     }
     r
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_frame_only_drains() {
+    let mut pins = [DmaPin::EMPTY; 2];
+    let mut buckets = [0u16; 1];
+    let mut hw = 0;
+    let addr = 0x1000;
+    assert_eq!(pin_b(&mut pins, &mut hw, &mut buckets, addr), Pin::Inserted(0));
+    assert_eq!(pin_b(&mut pins, &mut hw, &mut buckets, addr), Pin::Incremented);
+    assert!(defer_free_b(&mut pins, hw, &buckets, addr));
+    for left in [2, 1] {
+        assert_eq!(pin_b(&mut pins, &mut hw, &mut buckets, addr), Pin::Refused);
+        assert_eq!((hw, buckets, pins[0].count, pins[0].free_deferred), (1, [1], left, true));
+        let expected = if left == 2 { Unpin::Held } else { Unpin::Released { deferred: true } };
+        assert_eq!(unpin_b(&mut pins, hw, &mut buckets, addr), expected);
+    }
+    assert_eq!(buckets, [0]);
+    assert_eq!(pin_b(&mut pins, &mut hw, &mut buckets, 0x2000), Pin::Inserted(0));
+    assert!(!pins[0].free_deferred);
 }

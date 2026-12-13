@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/dma_pins.rs|crates/hal/src/dma_pins.rs|if pins[i].free_deferred {|if false {|DMA pin reopens a draining frame"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|s.ack[c as int] <= v),|true),|deferred release permits stale ACK overwrite"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|Step::Map(u, _) => u != t,|Step::Map(u, _) => !ordered \|\| u != t,|stale ACK trace allows parked owner remap"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|Step::Free(u) => u != t,|Step::Free(u) => true,|deferred owner may free during pending interval"
