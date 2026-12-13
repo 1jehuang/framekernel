@@ -108,3 +108,21 @@ for rewrite in 's/f.bdf == target/f.bdf != target/' 's/f.bdf == q.bdf/f.bdf != q
     grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "fault attribution: rejected $rewrite"
 done
+
+# Relative dword geometry only. The production adapter is pinned in verify-nvme-drop.py.
+fields=(active_fields unused_fields write_inside aligned fields_disjoint unused_misses_routes)
+audit=$( { cat RkProofs/MsixLayout.lean; printf '\n#print axioms MsixLayout.%s\n' "${fields[@]}"; } | lean -DwarningAsError=true --stdin )
+for field in "${fields[@]}"; do
+    axioms='propext, Quot.sound'
+    case $field in
+        unused_fields) axioms=propext ;;
+        write_inside) axioms='propext, Classical.choice, Quot.sound' ;;
+    esac
+    grep -Fx "'MsixLayout.$field' depends on axioms: [$axioms]" <<<"$audit"
+done
+if out=$(sed 's/:= 16 \* v +/:= 12 * v +/' RkProofs/MsixLayout.lean | lean --stdin 2>&1); then
+    echo 'MSI-X stride mutation survived' >&2
+    exit 1
+fi
+grep -q 'error: omega could not prove the goal' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'MSI-X layout rejected overlapping vector stride'

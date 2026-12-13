@@ -998,7 +998,13 @@ pub use driver::NvmeController;
 /// `false` if the function has no usable MSI-X table or no message route.
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 fn program_msix(dev: &PciDevice) -> bool {
-    if crate::pci::enable_msix_masked(dev).unwrap_or(0) < 2 {
+    let Some(count) = crate::pci::enable_msix_masked(dev).filter(|&n| n >= 2) else {
+        return false;
+    };
+    let Some((table, n)) = crate::pci::msix_table(dev) else {
+        return false;
+    };
+    if n != count {
         return false;
     }
     let dest = (crate::lapic::current_apic_id() & 0xff) as u8;
@@ -1006,22 +1012,11 @@ fn program_msix(dev: &PciDevice) -> bool {
     else {
         return false;
     };
-    let Some((table, n)) = crate::pci::msix_table(dev) else {
+    if !crate::pci::write_msix_pair(count, addr, data, |off, value| {
+        // SAFETY: the table lookup checked the span; BAR mapping is a platform premise.
+        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u32>(table + off), value) };
+    }) {
         return false;
-    };
-    if n < 2 {
-        return false;
-    }
-    for v in 0..2u64 {
-        let e = table + 16 * v;
-        // SAFETY: `e` is entry `v` < table size inside the device's own MSI-X
-        // table BAR window (BIR/offset from its capability); entries are four
-        // aligned dwords. Vector control 0 unmasks the entry.
-        unsafe {
-            for (i, val) in [addr, 0, data, 0].into_iter().enumerate() {
-                core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 4 * i as u64), val);
-            }
-        }
     }
     crate::pci::msix_unmask_function(dev)
 }

@@ -488,6 +488,30 @@ pub fn read_config(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     }
 }
 
+/// Both drivers route vectors 0 and 1. Never expose stale firmware routes
+/// when clearing Function Mask: set Vector Mask on every other entry.
+pub(crate) fn write_msix_pair(
+    count: u16,
+    addr: u32,
+    data: u32,
+    mut write: impl FnMut(u64, u32),
+) -> bool {
+    if !(2..=2048).contains(&count) {
+        return false;
+    }
+    for v in 0..u64::from(count) {
+        let entry = 16 * v;
+        if v < 2 {
+            for (i, val) in [addr, 0, data, 0].into_iter().enumerate() {
+                write(entry + 4 * i as u64, val);
+            }
+        } else {
+            write(entry + 12, 1);
+        }
+    }
+    true
+}
+
 /// MSI-X table physical address and entry count; reject spans outside the direct map.
 pub fn msix_table(d: &PciDevice) -> Option<(u64, u16)> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -763,6 +787,27 @@ mod tests {
         assert_eq!(bar_base_with(&mut c, &dev, 0), Some(0x1_0000_2000));
         c.0[3] = 2 << 16; // unsupported CardBus layout
         assert_eq!(bar_base_with(&mut c, &dev, 0), None);
+    }
+
+    #[test]
+    fn msix_pair_masks_every_unused_entry() {
+        for count in [0, 1, 2049, u16::MAX] {
+            assert!(!write_msix_pair(count, 1, 2, |_, _| panic!()));
+        }
+        for count in 2..=2048 {
+            let mut next = 0;
+            assert!(write_msix_pair(count, 17, 31, |offset, value| {
+                if next < 8 {
+                    assert_eq!(offset, next * 4);
+                    assert_eq!(value, [17, 0, 31, 0][next as usize % 4]);
+                } else {
+                    assert_eq!(offset, (next - 6) * 16 + 12);
+                    assert_eq!(value, 1);
+                }
+                next += 1;
+            }));
+            assert_eq!(next, u64::from(count) + 6);
+        }
     }
 
     #[test]

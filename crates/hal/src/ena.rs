@@ -1327,19 +1327,11 @@ impl Ena {
         table: u64,
         count: u16,
     ) -> Result<Self, &'static str> {
-        for v in 0..u64::from(count) {
-            let e = table + 16 * v;
-            // SAFETY: pci::msix_table checked the full span. The platform
-            // must map the advertised BAR. Mask unused vectors explicitly.
-            unsafe {
-                if v < 2 {
-                    for (i, val) in [msi_addr, 0, msi_data, 0].into_iter().enumerate() {
-                        core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 4 * i as u64), val);
-                    }
-                } else {
-                    core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 12), 1);
-                }
-            }
+        if !crate::pci::write_msix_pair(count, msi_addr, msi_data, |off, value| {
+            // SAFETY: the table lookup checked the span; BAR mapping is a platform premise.
+            unsafe { core::ptr::write_volatile(crate::phys::ptr::<u32>(table + off), value) };
+        }) {
+            return Err("ENA MSI-X vector programming refused");
         }
         if !crate::pci::msix_unmask_function(&info.pci) {
             return Err("ENA MSI-X function unmask refused");

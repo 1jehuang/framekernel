@@ -213,6 +213,12 @@ METHODS = {
 }
 
 
+def check_writer(pci):
+    writer = unique(list(items(pci)), 'fn write_msix_pair')
+    if hashlib.sha256('\0'.join(writer[0]).encode()).hexdigest() != 'e918ed54fed8423c859b1866c6e0578666900610042a7a156deeff8d218b20a0':
+        raise ValueError('review shared MSI-X layout and vector masking')
+
+
 def check(source):
     root = list(items(source))
     wrapper = unique(root, 'fn wait_disabled')
@@ -229,7 +235,10 @@ def check(source):
         (0..4096).any(|i| { unsafe { page.add(i).read_volatile() != 0 } })
     }'''):
         raise ValueError('expected full-page volatile NVMe probe observation')
-    checked = [wrapper, scan]
+    irq = unique(root, 'fn program_msix')
+    if hashlib.sha256('\0'.join(irq[0]).encode()).hexdigest() != '606efae24fd1921162e82f84f9520d2d679ba9c0a4f2c93839f2aaaea0b20480':
+        raise ValueError('review NVMe vector routing before function unmask')
+    checked = [wrapper, scan, irq]
     for name, expected_hash in METHODS.items():
         method = unique(methods, 'fn ' + name)
         if hashlib.sha256('\0'.join(method[0]).encode()).hexdigest() != expected_hash:
@@ -246,6 +255,10 @@ def check(source):
 
 
 def mutations():
+    yield 'if n != count', 'if n < 2'
+    yield 'write_msix_pair(count,', 'write_msix_pair(2,'
+    yield '(table + off), value)', '(table + off), 0)'
+    yield 'crate::pci::msix_unmask_function(dev)', 'true'
     for frame in ('f', 'stray'):
         yield f'poll_faults_for(&self.dev, {frame}.addr(), true)', 'poll_faults()'
     yield '(0..4096).any', '(0..4095).any'
@@ -316,6 +329,20 @@ if __name__ == '__main__':
     parser.add_argument('--selftest', action='store_true')
     args = parser.parse_args()
     try:
+        pci = SOURCE.with_name('pci.rs').read_text()
+        check_writer(pci)
+        if args.selftest:
+            for old, new in [('16 * v;', '12 * v;'), ('if v < 2 {', 'if v < 3 {'),
+                             ('write(entry + 12, 1)', 'write(entry + 12, 0)'),
+                             ('0..u64::from(count)', '0..2u64')]:
+                if pci.count(old) != 1:
+                    raise ValueError('stale MSI-X mutant: ' + old)
+                try:
+                    check_writer(pci.replace(old, new))
+                except ValueError:
+                    print('MSI-X writer rejected: ' + new)
+                else:
+                    raise ValueError('MSI-X mutant survived: ' + new)
         source = SOURCE.read_text()
         check(source)
         if args.selftest:
