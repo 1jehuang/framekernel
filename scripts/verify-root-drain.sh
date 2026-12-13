@@ -333,6 +333,17 @@ fi
 grep -Fq 'Tactic `decide` proved' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form rejected surviving pending walks and wrong-CPU drain'
 lake build RkProofs.TableDrain >/dev/null
+cow_guard=RkProofs/CowGuard.lean
+audit=$({ cat "$cow_guard"; echo '#print axioms CowGuard.retained'; echo '#print axioms CowGuard.replaced'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'CowGuard.retained' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+grep -Fx "'CowGuard.replaced' depends on axioms: [propext]" <<<"$audit"
+for m in 's/then 1 else 0/then 0 else 0/' 's/reg s.hw 0 5 = 1/reg s.hw 0 5 = 0/'; do
+    if out=$(sed "$m" "$cow_guard" | lake env lean --stdin 2>&1); then
+        echo "CoW guard mutant survived: $m" >&2; exit 1
+    fi
+    grep -Eq 'unsolved goals|type mismatch|Type mismatch|rfl.*failed' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Form CoW guard rejected $m"
+done
 recovery=RkProofs/TlbRecovery.lean
 audit=$({ cat "$recovery"; echo '#print axioms TlbRecovery.dirty_persists'; echo '#print axioms TlbRecovery.fresh_recovery_clears'; echo '#print axioms TlbRecovery.copy_requires_recovery'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'TlbRecovery.copy_requires_recovery' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
