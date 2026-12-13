@@ -76,7 +76,7 @@ boot() { # n vars
   : > "$RUN/boot$n.log"
   "$STALL_RUN" "${QEMU_STALL_SECS:-180}" "$RUN/boot$n.log" \
   timeout 300 qemu-system-x86_64 -machine q35,kernel-irqchip=split -device intel-iommu,aw-bits=48,intremap=on -enable-kvm -cpu host -smp 2 -m 1G \
-    -nographic -serial stdio -monitor none \
+    -nic user,model=e1000e,restrict=on -nographic -serial stdio -monitor none \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive if=pflash,format=raw,file="$RUN/$vars.fd" \
     -drive format=raw,file=fat:rw:"$ESP" \
@@ -87,7 +87,7 @@ boot() { # n vars
   grep -av '^[0-9a-f]\{64,\}$' "$RUN/boot$n.log" | grep -aE 'host key|XBOOT-(IMG|END|THAWED|LOCAL-THAWED|REJECTED)|acct\] snapshot|snap_xboot|PANIC|CHECK' | sed "s/^/[boot$n] /"
   [[ $rc -eq 33 ]] || { echo "boot $n: QEMU rc=$rc" >&2; tail -30 "$RUN/boot$n.log" >&2; exit 1; }
   python3 scripts/check-dma-ledger.py "$RUN/boot$n.log" --backend VT-d
-  grep -aFq 'interrupt remapping on (256 IRTEs, all blocked; compat format blocked)' "$RUN/boot$n.log"
+  python3 scripts/check-live-worker-boot.py xboot "$RUN/boot$n.log"
 }
 need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; exit 1; }; }
 

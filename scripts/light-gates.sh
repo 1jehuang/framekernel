@@ -19,6 +19,7 @@ run live-worker-input-tests python3 scripts/test-live-worker-inputs.py
 run live-worker-boot-tests python3 scripts/test-live-worker-boot.py
 run modelcheck-runner-tests python3 scripts/test-modelcheck-runner.py
 run worker-recovery-tests python3 scripts/test-worker-recovery.py
+run xboot-receiver-bytes python3 scripts/test-xboot-receiver-bytes.py
 run verify-hal-shells python3 scripts/verify-hal-shells.py
 run check-no-double-zero python3 scripts/check-no-double-zero.py
 run check-frame-mints bash scripts/check-frame-mints.sh

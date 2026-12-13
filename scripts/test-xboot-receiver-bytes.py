@@ -36,6 +36,51 @@ class ReceiverBytes(unittest.TestCase):
                 member.size = len(payload)
                 archive.addfile(member, io.BytesIO(payload))
 
+        self.write_disk(boot)
+
+    def write_disk(self, boot, lba=100):
+        data = (self.run_dir / f'rootfs{boot}.tar').read_bytes()
+        disk = self.run_dir / f'nvme{boot}.img'
+        disk.write_bytes(b'P' * (512 * lba) + data + b'S' * 512)
+        return disk
+
+    def test_disk_offset(self):
+        for lba in (99, 101):
+            with self.subTest(lba=lba):
+                self.write_disk(3, lba)
+                with self.assertRaisesRegex(ValueError, 'nvme3.img: .*mismatch'):
+                    check(self.run_dir)
+
+    def test_disk_payload_corruption(self):
+        for boot in range(2, 6):
+            with self.subTest(boot=boot):
+                disk = self.write_disk(boot)
+                with disk.open('r+b') as out:
+                    out.seek(512 * 101)  # first member after its header
+                    out.write(b'!')
+                with self.assertRaisesRegex(ValueError, f'nvme{boot}.img: .*mismatch'):
+                    check(self.run_dir)
+                self.write_disk(boot)
+
+    def test_disk_through_last_tar_byte(self):
+        tar = self.run_dir / 'rootfs5.tar'
+        with tar.open('ab') as out:
+            out.write(bytes(1 << 20))  # padding beyond the first comparison chunk
+        disk = self.write_disk(5)
+        end = 512 * 100 + tar.stat().st_size
+        with disk.open('r+b') as out:
+            out.truncate(end)
+        self.assertEqual(check(self.run_dir), self.digest)
+        with disk.open('r+b') as out:
+            out.seek(end - 1)
+            out.write(b'!')
+        with self.assertRaisesRegex(ValueError, 'nvme5.img: .*mismatch'):
+            check(self.run_dir)
+        with disk.open('r+b') as out:
+            out.truncate(end - 1)
+        with self.assertRaisesRegex(ValueError, 'nvme5.img: truncated'):
+            check(self.run_dir)
+
     def cli(self):
         return subprocess.run([sys.executable, CHECKER, self.run_dir],
                               capture_output=True, text=True)
@@ -128,6 +173,7 @@ class ReceiverBytes(unittest.TestCase):
                             for member, data in entries if ancestor_first else reversed(entries):
                                 archive.addfile(member, data)
                         if kind == tarfile.DIRTYPE:
+                            self.write_disk(2)
                             self.assertEqual(check(self.run_dir), self.digest)
                         else:
                             with self.assertRaisesRegex(ValueError, 'boot 2: non-directory receiver ancestor'):

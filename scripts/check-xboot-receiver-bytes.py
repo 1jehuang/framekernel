@@ -26,6 +26,15 @@ def check(run):
         path = run / f'rootfs{boot}.tar'
         try:
             check_archive(path, boot, expected)
+            image = run / f'nvme{boot}.img'
+            with path.open('rb') as src, image.open('rb') as disk:
+                disk.seek(100 * 512)  # run-qemu-xboot.sh: bs=512 seek=100
+                while chunk := src.read(1 << 20):
+                    actual = disk.read(len(chunk))
+                    if len(actual) != len(chunk):
+                        raise ValueError(f'{image.name}: truncated {path.name} at LBA 100')
+                    if actual != chunk:
+                        raise ValueError(f'{image.name}: {path.name} mismatch at LBA 100')
         except (tarfile.TarError, OSError, EOFError) as exc:
             raise ValueError(f'{path.name}: {exc}') from exc
     return expected

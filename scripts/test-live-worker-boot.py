@@ -45,6 +45,16 @@ class BootReceipt(unittest.TestCase):
                     with self.subTest(mode=mode, i=i, replacement=replacement):
                         self.check(mode, rows[:i] + replacement + rows[i+1:])
 
+    def test_recovery_is_not_protected_service_evidence(self):
+        rows = ['[rust-kernel] tenant memory quota: None', *PROTECTED[2:5],
+                '[rust-kernel] acceptance entering /bin/snap_xboot heap=65K']
+        self.check('xboot', rows, valid=True)
+        self.check('protected', rows)
+        self.check('xboot', PROTECTED)
+        self.check('xboot', rows[:2] + [rows[2].replace('fed90000', 'fed91000')] + rows[3:])
+        for i in range(len(rows)):
+            self.check('xboot', rows[:i] + rows[i+1:])
+
     def test_adjacent_swaps(self):
         for i in range(len(PROTECTED) - 1):
             with self.subTest(i=i):
