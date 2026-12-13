@@ -36,7 +36,7 @@ pub mod context;
 pub mod coresched;
 pub mod cost;
 pub mod cost_profile;
-#[cfg(kani)]
+#[cfg(any(kani, test))]
 mod cow_fork_race;
 pub mod cowref;
 pub mod cowref_step;

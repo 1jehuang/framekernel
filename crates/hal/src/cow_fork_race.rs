@@ -1,10 +1,9 @@
 //! Kani model: CoW write fault racing a concurrent fork (`paging::cow_fault`
 //! vs `clone_user_pml4`).
 //!
-//! `cow_fault` reads the frame's share count and decides with the production
-//! `cow_break_step` WITHOUT the page-table lock, then installs under
-//! `pt_share_hw::lock(root)` only if (a) `make_path_private` succeeds and
-//! (b) `leaf_slot(root, va)` is still the slot it read, then CASes the leaf.
+//! `cow_fault` observes a leaf and count under the root lock, then releases
+//! it before installation. Installation makes the path private, rewalks the
+//! current table, checks the word and rechecks sharing before in-place CAS.
 //! Fork holds the same lock for `share_tree`, which shares the leaf TABLE
 //! (not the frame refcount); `make_path_private` later copies a shared table
 //! and `cowref::share`s every frame in it.
@@ -77,62 +76,76 @@ impl World {
 }
 
 /// One CoW fault on `va`, with forks at nondeterministic points.
-/// `check_slot` / `unshare`: the two install-time guards (mutant switches).
-fn race(check_slot: bool, unshare: bool) {
+/// `check_share` / `unshare`: the two install-time guards (mutant switches).
+fn race(fork_at: [u8; 2], check_share: bool, unshare: bool) -> bool {
     let mut w = World {
         slot: [FRAME | FLAG_PRESENT | FLAG_USER | FLAG_COW | FLAG_COW_W, 0],
         sharers: [1, 0],
         root_table: 0,
         frame_refs: 1,
     };
-    let fork_at: [u8; 2] = [kani::any(), kani::any()];
-    let mut forks = |w: &mut World, at: u8| {
+    let forks = |w: &mut World, at: u8| {
         for f in fork_at {
             if f == at {
                 w.fork();
             }
         }
     };
-    // 0: before the fault's lockless read.
+    // 0: before the fault's guarded observation.
     forks(&mut w, 0);
-    let t = w.root_table; // `leaf_slot(root, va)` captured by the fault
+    let t = w.root_table;
     let e = w.slot[t];
     let shared = e & FLAG_COW != 0 && w.frame_refs > 1;
     let step = cow_break_step(e, shared);
-    // 1: between the lockless decision and the locked install.
+    // 1: between observation and the locked install.
     forks(&mut w, 1);
     if let CowStep::InPlace(ne) = step {
         // `install` (lock held).
         if unshare {
             w.make_path_private();
         }
-        let slot_same = w.root_table == t;
-        if (!check_slot || slot_same) && w.slot[t] == e {
-            w.slot[t] = ne;
+        let current = w.root_table;
+        if w.slot[current] == e && (!check_share || w.frame_refs == 1) {
+            w.slot[current] = ne;
         }
     }
-    // 2: after install.
+    // A later fork may re-protect a writable leaf, masking a transient error.
+    let immediately_safe = w.safe();
     forks(&mut w, 2);
-    assert!(w.safe());
+    immediately_safe && w.safe()
 }
 
-/// A fork landing anywhere in a CoW fault never leaves a writable leaf on a
-/// shared table or frame.
+#[cfg(test)]
+#[test]
+fn guarded_in_place_fork_schedules() {
+    // 3 represents a fork outside the modeled interval.
+    for a in 0..=3 {
+        for b in 0..=3 {
+            assert!(race([a, b], true, true));
+        }
+    }
+    // One intervening fork leaves the old word unchanged. A second fork
+    // after installation cannot excuse even transient writable sharing.
+    assert!(!race([1, 2], false, true));
+    assert!(!race([1, 2], true, false));
+}
+
+#[cfg(kani)]
 #[kani::proof]
 fn prove_cow_break_vs_fork_race() {
-    race(true, true);
+    assert!(race(kani::any(), true, true));
 }
 
-/// Mutant: install without re-checking `leaf_slot` identity.
+#[cfg(kani)]
 #[kani::proof]
 #[kani::should_panic]
-fn mutant_cow_install_skips_slot_check() {
-    race(false, true);
+fn mutant_cow_install_skips_share_recheck() {
+    assert!(race(kani::any(), false, true));
 }
 
-/// Mutant: install without `make_path_private` (CAS into the shared table).
+#[cfg(kani)]
 #[kani::proof]
 #[kani::should_panic]
 fn mutant_cow_install_skips_unshare() {
-    race(true, false);
+    assert!(race(kani::any(), true, false));
 }
