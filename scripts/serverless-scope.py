@@ -19,7 +19,20 @@ def check_contract(data):
 
 
 def git(*args):
-    return subprocess.check_output(['git', *args], cwd=ROOT)
+    return subprocess.check_output(['git', '--no-replace-objects', *args], cwd=ROOT)
+
+
+def clean_revision():
+    if git('rev-parse', '--show-prefix') != b'\n':
+        raise ValueError('scope requires its own candidate checkout')
+    # A clean porcelain status can hide edits to assume-unchanged (lowercase)
+    # or skip-worktree (S) entries. Require ordinary tracked files throughout.
+    entries = git('ls-files', '-v', '-z').split(b'\0')
+    if any(entry and not entry.startswith(b'H ') for entry in entries):
+        raise ValueError('use a clean candidate checkout without hidden index entries')
+    if git('status', '--porcelain', '--untracked-files=normal'):
+        raise ValueError('use a clean candidate checkout with evidence outside the tree')
+    return git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
 
 
 def digest(path):
@@ -36,13 +49,14 @@ def record(efi, rootfs, hardware, stage):
         raise ValueError('expected regular candidate files')
     if any(a.samefile(b) for i, a in enumerate(inputs) for b in inputs[:i]):
         raise ValueError('candidate files must be distinct')
-    rev = git('rev-parse', 'HEAD').decode().strip()
-    if git('status', '--porcelain', '--untracked-files=normal'):
-        raise ValueError('use a clean candidate checkout with evidence outside the tree')
+    rev = clean_revision()
     check_contract(git('show', f'{rev}:{CONTRACT}'))
+    efi_digest, rootfs_digest, hardware_digest = map(digest, inputs)
+    if clean_revision() != rev:
+        raise ValueError('candidate changed during scope measurement')
     return dict(candidate=rev, contract_revision=REV, contract_sha256=DIGEST,
-                efi_sha256=digest(efi), rootfs_sha256=digest(rootfs),
-                hardware_firmware_sha256=digest(hardware),
+                efi_sha256=efi_digest, rootfs_sha256=rootfs_digest,
+                hardware_firmware_sha256=hardware_digest,
                 intended_stage=stage, admission='closed')
 
 

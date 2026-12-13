@@ -1,6 +1,7 @@
 """Exercise scope pinning in an independent synthetic repository."""
 import json
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -51,6 +52,16 @@ class Scope(unittest.TestCase):
 
             run('prepare')
             run('check')
+            tracked = repo / '.gitignore'
+            pristine = tracked.read_bytes()
+            for flag in ('assume-unchanged', 'skip-worktree'):
+                subprocess.run(['git', 'update-index', '--' + flag, tracked.name], cwd=repo, check=True)
+                tracked.write_bytes(pristine + b'/another-rule\n')
+                self.assertEqual(subprocess.check_output(['git', 'status', '--porcelain'], cwd=repo), b'')
+                run('check', 'hidden index entries')
+                tracked.write_bytes(pristine)
+                subprocess.run(['git', 'update-index', '--no-' + flag, tracked.name], cwd=repo, check=True)
+            run('check')
             run('template')
             run('template', 'File exists')
             run('review', 'incomplete review')
@@ -75,7 +86,16 @@ class Scope(unittest.TestCase):
             rootfs.write_bytes(b'')
             run('check', 'empty input')
             rootfs.write_bytes(original)
-            subprocess.run(['git', 'commit', '--allow-empty', '-qm', 'next candidate'], cwd=repo, check=True)
+            scope = runpy.run_path(str(repo / 'scripts/serverless-scope.py'))
+            digest = scope["digest"]
+
+            def advance(path):
+                if path == rootfs:
+                    subprocess.run(['git', 'commit', '--allow-empty', '-qm', 'next candidate'], cwd=repo, check=True)
+                return digest(path)
+            scope['record'].__globals__['digest'] = advance
+            with self.assertRaisesRegex(ValueError, 'changed during scope measurement'):
+                scope['record'](efi, rootfs, hw, 'operator')
             run('check', 'differ')
             (repo / 'untracked').touch()
             run('check', 'clean candidate')
