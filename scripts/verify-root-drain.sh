@@ -32,7 +32,12 @@ for clause, count in (
     if lease.count(clause) != count:
         raise SystemExit('review lease ownership adapter: ' + clause)
 handshake = ' '.join(Path('crates/kernel/src/lease_handshake.rs').read_text().split())
+spin = ' '.join(Path('crates/hal/src/spinlock.rs').read_text().split())
 for text, clause in (
+    (spin, 'locked: AtomicBool::new(INIT_VALUE),'),
+    (spin, 'while self .locked .compare_exchange_weak( ACQUIRE_EXPECT, ACQUIRE_NEW, Ordering::Acquire, Ordering::Relaxed, ) .is_err()'),
+    (spin, "impl<T> Drop for SpinLockGuard<'_, T> { fn drop(&mut self) { self.lock.locked.store(RELEASE_VALUE, Ordering::Release); } }"),
+    (lease, 'static SLOT: [SpinLock<Option<Handback>>; NCPU] = [const { SpinLock::new(None) }; NCPU];'),
     (handshake, 'Plan::Deposit => { deposit(); self.pid.store(0, Ordering::Release); Merge::Slot'),
     (handshake, 'pub fn left(&self) { self.held.store(0, Ordering::Release); }'),
     (handshake, 'is_settled(self.held.load(Ordering::Acquire), pml4)'),
@@ -46,7 +51,7 @@ for text, clause in (
     if text.count(clause) != 1:
         raise SystemExit('review same-AP publication adapter: ' + clause)
 PY
-scripts/verify-verus.sh --roots crates/kernel/verus/root_drain.rs
+scripts/verify-verus.sh --roots crates/kernel/verus/root_drain.rs crates/hal/verus/spinlock_plan.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 migration=RkProofs/LeaseMigration.lean
@@ -65,9 +70,9 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.LeaseSlot RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+lake build RkProofs.LeaseSpin RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 audit=$(lake env lean --stdin <<'LEAN'
-import RkProofs.LeaseSlot
+import RkProofs.LeaseSpin
 import RkProofs.LeaseRemote
 import RkProofs.HandbackNative
 import RkProofs.FormMigration
@@ -75,6 +80,10 @@ import RkProofs.FormRecall
 #print axioms FormLang.Experiments.LeaseRecall.nativeRecall
 #print axioms LeaseTso.Remote.delayedTake
 #print axioms RkProofs.LeaseSlot.first_success_until_take
+#print axioms LeaseSpin.agreement
+#print axioms LeaseSpin.refusal
+#print axioms FormLang.Sys.Tso.Spin.split_cas_two_winners
+#print axioms FormLang.Sys.Tso.Spin.early_unlock_stale
 #print axioms LeaseTso.sample
 #print axioms RootDrain.reassigned
 #print axioms LeaseMigration.delayed_after_moves
@@ -83,6 +92,21 @@ import RkProofs.FormRecall
 #print axioms FormLang.Experiments.LeaseHandback.decoded
 LEAN
 )
+for theorem in LeaseSpin.agreement LeaseSpin.refusal FormLang.Sys.Tso.Spin.split_cas_two_winners FormLang.Sys.Tso.Spin.early_unlock_stale; do
+    case "$theorem" in
+        LeaseSpin.*) axioms='[propext, Classical.choice, Quot.sound]' ;;
+        *) axioms='[propext, Quot.sound]' ;;
+    esac
+    grep -Fx "'$theorem' depends on axioms: $axioms" <<<"$audit"
+done
+for rewrite in 's/q = .held ∧ v = s.value/q = .held ∧ v = v/' 's/load s i = load f i/s.hw.mem Y = load f i/'; do
+    if out=$(sed "$rewrite" RkProofs/LeaseSpin.lean | lake env lean --stdin 2>&1); then
+        echo "spinlock mutation survived: $rewrite" >&2
+        exit 1
+    fi
+    grep -iq 'type mismatch' <<<"$out" || { echo "$out"; exit 1; }
+    echo "SLOT spinlock rejected: $rewrite"
+done
 grep -Fx "'RkProofs.LeaseSlot.first_success_until_take' depends on axioms: [propext]" <<<"$audit"
 if out=$(sed 's/| some old => (false, some old)/| some old => (false, some image)/' RkProofs/LeaseSlot.lean | lake env lean --stdin 2>&1); then
     echo 'silent SLOT overwrite survived' >&2
