@@ -125,6 +125,7 @@ impl<S: PinStore> Pins<S> {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires old(self).wf(), !old(self).view().names().dom().contains(fresh),
         ensures final(self).wf(),
+            edit(old(self).view(), Op::Pin(*p, fresh), final(self).view()),
             final(self).view().ids().dom().contains(*p),
             final(self).view().ids()[*p] == r,
             final(self).view().names()[r] == *p,
@@ -166,6 +167,9 @@ impl<S: PinStore> Pins<S> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires old(self).wf(),
         ensures final(self).wf(),
+            edit(old(self).view(), Op::Forget(*p), final(self).view()),
+            old(self).view().ids().dom().contains(*p) ==>
+                !final(self).view().names().dom().contains(old(self).view().ids()[*p]),
             final(self).view().ids() == old(self).view().ids().remove(*p),
             final(self).view().names() == forgot(old(self).view(), *p),
     ))]
@@ -196,6 +200,9 @@ impl<S: PinStore> Pins<S> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires old(self).wf(), *from != *to,
         ensures final(self).wf(),
+            edit(old(self).view(), Op::Rename(*from, *to), final(self).view()),
+            old(self).view().ids().dom().contains(*to) ==>
+                !final(self).view().names().dom().contains(old(self).view().ids()[*to]),
             !final(self).view().ids().dom().contains(*from),
             old(self).view().ids().dom().contains(*from) ==> {
                 let id = old(self).view().ids()[*from];
@@ -258,6 +265,37 @@ pub(crate) open spec fn step_name<S: PinStore>(s: S, op: Op<S::K>, i: u64) -> Op
         Op::Rename(a, b) =>
             if s.ids().dom().contains(a) && s.ids()[a] == i { Some(b) }
             else if forgot(s, b).dom().contains(i) { Some(forgot(s, b)[i]) } else { None },
+    }
+}
+
+/// Pointwise history link discharged by each production mutator.
+pub(crate) open spec fn edit<S: PinStore>(s: S, op: Op<S::K>, t: S) -> bool {
+    inv(s) && forall|i: u64| #[trigger] step_name(s, op, i) ==
+        (if t.names().dom().contains(i) { Some(t.names()[i]) } else { None })
+}
+
+/// Once unlinked or overwritten, a stale dirfd stays unresolved across
+/// any number of edits, even if its old path is recreated. Non-reissue
+/// is a caller obligation, stronger than freshness among live pins.
+pub(crate) proof fn lemma_no_resurrection<S: PinStore>(
+    states: Seq<S>, ops: Seq<Op<S::K>>, stale: u64, end: int,
+)
+    requires
+        states.len() == ops.len() + 1,
+        0 <= end <= ops.len(),
+        !states[0].names().dom().contains(stale),
+        forall|j: int| 0 <= j < ops.len() ==> {
+            &&& edit(states[j], #[trigger] ops[j], states[j + 1])
+            &&& ops[j] is Pin ==> ops[j]->Pin_1 != stale
+        },
+    ensures !states[end].names().dom().contains(stale),
+    decreases end,
+{
+    if end > 0 {
+        lemma_no_resurrection(states, ops, stale, end - 1);
+        let s = states[end - 1];
+        let op = ops[end - 1];
+        assert(step_name(s, op, stale) == None);
     }
 }
 
