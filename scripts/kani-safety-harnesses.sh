@@ -16,6 +16,8 @@ KERNEL=(
   prove_spawn_attempt_conserves_every_path
 )
 HAL=(
+  prove_ena_endpoint_snapshot
+  prove_ena_probe_rejects_non_ena_devices
   prove_seed_wipe_preserves_guards
   idle_timer::cost_proofs::cost_bsp_idle_zero_ticks_deadline_met
   prove_cow_break_never_exposes_shared_frame

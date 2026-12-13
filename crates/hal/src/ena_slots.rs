@@ -389,3 +389,32 @@ pub(crate) fn llq_ring_base(bar: u64, off: u64) -> Option<u64> {
     }
     Some(bar + off)
 }
+
+/// Check a decoded PCI configuration snapshot. This does not establish BAR
+/// sizing, config-port serialization or mapping stability after the check.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r <==> (expected_id == observed_id && expected_class == observed_class
+        && endpoint && decoding && bar != 0 && bar % 16 == 0
+        && bar as int + ENA_DOORBELL_WINDOW as int <= 255 * 549755813888
+        && Some(bar) == observed_bar),
+))]
+pub(crate) fn endpoint_matches(
+    expected_id: u32,
+    observed_id: u32,
+    expected_class: u32,
+    observed_class: u32,
+    endpoint: bool,
+    decoding: bool,
+    bar: u64,
+    observed_bar: Option<u64>,
+) -> bool {
+    expected_id == observed_id
+        && expected_class == observed_class
+        && endpoint
+        && decoding
+        && bar != 0
+        && bar % 16 == 0
+        && bar <= 255 * 549_755_813_888u64 - ENA_DOORBELL_WINDOW as u64
+        && observed_bar == Some(bar)
+}

@@ -748,13 +748,10 @@ pub fn parse_dev_attr_mac(c: &AdminCompletion) -> [u8; 6] {
 /// Probed AWS ENA controller info.
 #[derive(Clone, Copy, Debug)]
 pub struct EnaInfo {
-    pub pci: PciDevice,
-    /// Informational copy of BAR0. Never used for MMIO: mutating it cannot
-    /// redirect device register writes.
+    // Use one immutable snapshot for MMIO, DMA and interrupt routing.
+    pci: PciDevice,
+    /// Informational only. Changing this copy never redirects register access.
     pub bar0: u64,
-    /// Private MMIO base captured by `probe`. Safe callers cannot construct an
-    /// `EnaInfo` or change this field, so every MMIO access goes to a probed BAR.
-    mmio: u64,
     pub version_major: u8,
     pub version_minor: u8,
     pub controller_version: u32,
@@ -807,9 +804,41 @@ fn mmio_write32(base: u64, offset: usize, val: u32) {
     let _ = (base, offset, val);
 }
 
-/// Probe an AWS ENA PCIe device from the enumerated PCI bus.
+impl EnaInfo {
+    pub fn pci(&self) -> &PciDevice {
+        &self.pci
+    }
+}
+
+fn endpoint_present(dev: &PciDevice) -> bool {
+    endpoint_with(dev, crate::pci::read_config, crate::pci::bar_base)
+}
+
+fn endpoint_with(
+    dev: &PciDevice,
+    mut read: impl FnMut(u8, u8, u8, u8) -> u32,
+    bar: impl FnOnce(&PciDevice, u8) -> Option<u64>,
+) -> bool {
+    // Reject out-of-range BDF components before mechanism #1 masks them.
+    if !dev.is_aws_ena() || dev.bar0 == 0 || dev.dev >= 32 || dev.func >= 8 {
+        return false;
+    }
+    let mut cfg = |reg| read(dev.bus, dev.dev, dev.func, reg);
+    slots::endpoint_matches(
+        (dev.device_id as u32) << 16 | dev.vendor_id as u32,
+        cfg(0),
+        (dev.class as u32) << 16 | (dev.subclass as u32) << 8 | dev.prog_if as u32,
+        cfg(8) >> 8,
+        cfg(12) & 0x007f_0000 == 0,
+        cfg(4) & 2 != 0,
+        dev.bar0,
+        bar(dev, 0),
+    )
+}
+
+/// Probe only after matching the caller's record against live configuration.
 pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
-    if !dev.is_aws_ena() || dev.bar0 == 0 {
+    if !endpoint_present(dev) {
         return None;
     }
     let ver = mmio_read32(dev.bar0, REG_VERSION);
@@ -818,7 +847,6 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
     Some(EnaInfo {
         pci: *dev,
         bar0: dev.bar0,
-        mmio: dev.bar0,
         version_major: ((ver >> 8) & 0xff) as u8,
         version_minor: (ver & 0xff) as u8,
         controller_version: ctrl_ver,
@@ -1274,6 +1302,9 @@ impl Ena {
     }
 
     fn init_admitted(info: &EnaInfo) -> Result<Self, &'static str> {
+        if !endpoint_present(&info.pci) {
+            return Err("ENA PCI endpoint changed since probe");
+        }
         crate::iommu::attach(&info.pci)?;
         MSIX_TABLE.store(
             crate::pci::enable_msix_masked(&info.pci).map_or(0, |n| n as u32),
@@ -1312,7 +1343,7 @@ impl Ena {
             )?;
         let depth = ENA_RING_DEPTH as u16;
         let mut nic = Self {
-            bar0: info.mmio,
+            bar0: info.pci.bar0,
             mac: [0; 6],
             aux_pages: AuxPages::empty(),
             mmio_resp,
@@ -2166,6 +2197,34 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_requires_exact_live_function_and_memory_bar() {
+        let dev = PciDevice {
+            bus: 241, dev: 31, func: 7, vendor_id: 0x1d0f, device_id: 0xec21,
+            class: 2, subclass: 1, prog_if: 3, bar0: 0x1_0000_0000,
+        };
+        let matches = |change: u8, mask: u32, base| endpoint_with(&dev, |b, d, f, reg| {
+            assert_eq!((b, d, f), (241, 31, 7));
+            let value = match reg {
+                0 => 0xec21_1d0f, 4 => 2, 8 => 0x0201_0304, 12 => 0x0080_0000,
+                _ => panic!(),
+            };
+            value ^ if change == reg { mask } else { 0 }
+        }, |record, index| {
+            assert_eq!((*record, index), (dev, 0));
+            base
+        });
+        assert!(matches(8, 255, Some(dev.bar0)));
+        for (reg, bit) in [(0, 1), (0, 1 << 16), (4, 2), (8, 256), (8, 1 << 24), (12, 1 << 16)] {
+            assert!(!matches(reg, bit, Some(dev.bar0)));
+        }
+        assert!(!matches(0, 0, None));
+        assert!(!matches(0, 0, Some(dev.bar0 + 4096)));
+        for bad in [PciDevice { dev: 32, ..dev }, PciDevice { func: 8, ..dev }] {
+            assert!(!endpoint_with(&bad, |_, _, _, _| panic!(), |_, _| panic!()));
+        }
+    }
+
+    #[test]
     fn llq_ring_never_crosses_window_or_direct_map() {
         let base = 0x8000_0000;
         let bytes = (ENA_RING_DEPTH * LLQ_ENTRY_SIZE) as u64;
@@ -2782,6 +2841,38 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// Check the production register selection and decoding against an
+    /// arbitrary snapshot. Actual PCI serialization remains a premise.
+    #[kani::proof]
+    fn prove_ena_endpoint_snapshot() {
+        let dev = PciDevice {
+            bus: kani::any(), dev: kani::any(), func: kani::any(),
+            vendor_id: kani::any(), device_id: kani::any(), class: kani::any(),
+            subclass: kani::any(), prog_if: kani::any(), bar0: kani::any(),
+        };
+        let id: u32 = kani::any();
+        let cmd: u32 = kani::any();
+        let class: u32 = kani::any();
+        let header: u32 = kani::any();
+        let base: Option<u64> = kani::any();
+        let valid = dev.dev < 32 && dev.func < 8 && dev.bar0 != 0 && dev.is_aws_ena();
+        let admitted = endpoint_with(&dev, |b, d, f, offset| {
+            assert!(valid && (b, d, f) == (dev.bus, dev.dev, dev.func));
+            match offset {
+                0 => id, 4 => cmd, 8 => class, 12 => header, _ => panic!(),
+            }
+        }, |record, index| {
+            assert!(valid && record == &dev && index == 0);
+            base
+        });
+        assert_eq!(admitted, valid
+            && id as u16 == dev.vendor_id && (id >> 16) as u16 == dev.device_id
+            && (class >> 24) as u8 == dev.class && (class >> 16) as u8 == dev.subclass
+            && (class >> 8) as u8 == dev.prog_if && ((header >> 16) as u8 & 127) == 0
+            && cmd & 2 != 0 && base == Some(dev.bar0) && dev.bar0 & 15 == 0
+            && dev.bar0 <= (255u64 << 39) - 0x4000);
+    }
 
     /// @proves_module:ena
     /// This checks the verdict, not the provenance of a device fault.

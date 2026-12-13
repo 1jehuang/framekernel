@@ -16,6 +16,70 @@ RINGS = ('aq', 'acq', 'aenq', 'tx_sq', 'tx_cq', 'rx_sq', 'rx_cq', 'mmio_resp')
 AUX = ('host', 'rss_get', 'rss_set', 'probe')
 
 CONTRACTS = {
+    'endpoint identity': '''pub struct EnaInfo {
+    pci: PciDevice,
+    pub bar0: u64,
+    pub version_major: u8,
+    pub version_minor: u8,
+    pub controller_version: u32,
+    pub caps: u32,
+}''',
+    'endpoint reads': '''fn endpoint_present(dev: &PciDevice) -> bool {
+    endpoint_with(dev, crate::pci::read_config, crate::pci::bar_base)
+}
+
+fn endpoint_with(
+    dev: &PciDevice,
+    mut read: impl FnMut(u8, u8, u8, u8) -> u32,
+    bar: impl FnOnce(&PciDevice, u8) -> Option<u64>,
+) -> bool {
+    if !dev.is_aws_ena() || dev.bar0 == 0 || dev.dev >= 32 || dev.func >= 8 {
+        return false;
+    }
+    let mut cfg = |reg| read(dev.bus, dev.dev, dev.func, reg);
+    slots::endpoint_matches(
+        (dev.device_id as u32) << 16 | dev.vendor_id as u32,
+        cfg(0),
+        (dev.class as u32) << 16 | (dev.subclass as u32) << 8 | dev.prog_if as u32,
+        cfg(8) >> 8,
+        cfg(12) & 0x007f_0000 == 0,
+        cfg(4) & 2 != 0,
+        dev.bar0,
+        bar(dev, 0),
+    )
+}
+
+pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
+    if !endpoint_present(dev) {
+        return None;
+    }
+    let ver = mmio_read32(dev.bar0, REG_VERSION);
+    let ctrl_ver = mmio_read32(dev.bar0, REG_CONTROLLER_VERSION);
+    let caps = mmio_read32(dev.bar0, REG_CAPS);
+    Some(EnaInfo {
+        pci: *dev,
+        bar0: dev.bar0,
+        version_major: ((ver >> 8) & 0xff) as u8,
+        version_minor: (ver & 0xff) as u8,
+        controller_version: ctrl_ver,
+        caps,
+    })
+}''',
+    'pre-attach': '''fn init_admitted(info: &EnaInfo) -> Result<Self, &'static str> {
+        if !endpoint_present(&info.pci) {
+            return Err("ENA PCI endpoint changed since probe");
+        }
+        crate::iommu::attach(&info.pci)?;
+        MSIX_TABLE.store(
+            crate::pci::enable_msix_masked(&info.pci).map_or(0, |n| n as u32),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        let dest = (crate::lapic::current_apic_id() & 0xff) as u8;
+        with_interrupt_route(
+            crate::iommu::msi_route(&info.pci, crate::lapic::DEVICE_IRQ_VECTOR, dest),
+            |addr, data| Self::init_routed(info, addr, data),
+        )
+    }''',
     'LLQ admission': '''let llq_tx = match mem_bar {
             Some(bar) if llq_on => nic
                 .admin(|id, ph| admin_create_sq_llq(id, ph, tx_cq_idx, depth))
@@ -285,6 +349,8 @@ def check(source):
     store = 'llq_write_entry(self.llq_base + (slot * LLQ_ENTRY_SIZE) as u64, &e);'
     if production.count(normalize(store)) != 2 or production.count('llq_base') != 7:
         raise ValueError('review ENA LLQ base use and store sites')
+    if production.count(normalize('bar0: info.pci.bar0,')) != 1 or 'info . bar0' in production:
+        raise ValueError('review ENA controller BAR provenance')
     for label, contract in CONTRACTS.items():
         if production.count(normalize(contract)) != 1:
             raise ValueError(f'{label}: expected one exact production contract in {ENA.name}')
@@ -296,6 +362,12 @@ def check(source):
 
 
 def mutants():
+    yield '    pci: PciDevice,', '    pub pci: PciDevice,'
+    yield 'if !endpoint_present(dev) {', 'if false {'
+    yield 'if !endpoint_present(&info.pci) {', 'if false {'
+    yield 'bar0: info.pci.bar0,', 'bar0: info.bar0,'
+    yield 'read(dev.bus, dev.dev, dev.func, reg)', 'read(dev.bus, dev.dev, 0, reg)'
+    yield 'bar(dev, 0),', 'bar(dev, 2),'
     yield 'slots::llq_ring_base(bar, off)', 'Some(bar + off)'
     yield 'let off = parse_create_sq_llq_offset(&c)', 'let off = 0'
     yield 'dst + 8 * i as u64', 'dst + 7 * i as u64'
