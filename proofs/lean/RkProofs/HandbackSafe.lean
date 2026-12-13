@@ -4,11 +4,11 @@ import FormLang.Backend.X64Proof
 namespace FormLang.Experiments.LeaseHandback
 open FormLang.Sys FormLang.Isa FormLang.Backend.X64
 
-private def allowed : Instr → Bool
+def allowed : Instr → Bool
   | .basic (.li _ 1) | .basic (.sub _ _ _) => true
   | _ => false
 
-private theorem liftSteps {C : List Instr} (E : Env) (ok : C.all allowed = true)
+theorem liftSteps {C : List Instr} (E : Env) (ok : C.all allowed = true)
     {pc s pc' t c} (path : Steps C pc s pc' t c) : ∃ n, SRun C E pc s pc' t c n := by
   induction path with
   | refl => exact ⟨0, .refl⟩

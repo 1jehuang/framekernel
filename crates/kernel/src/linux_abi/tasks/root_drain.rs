@@ -89,6 +89,15 @@ pub(super) fn destination(dock: Option<i64>, pid: i64, parked: bool) -> Destinat
     }
 }
 
+/// Recall remote siblings when a private waiter has no local successor.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (!nonprivate && runnable == 0 && leased > 0),
+))]
+pub(super) fn must_recall(nonprivate: bool, runnable: usize, leased: usize) -> bool {
+    !nonprivate && runnable == 0 && leased != 0
+}
+
 /// A lease completion must still belong to the same lifetime and thread.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

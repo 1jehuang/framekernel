@@ -1535,7 +1535,7 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     // private untimed wait could reach Legacy and return 0 without waking.
     // The caller holds the dock. Restore before the final word check so
     // writes from the recalled sibling are observed before parking.
-    if !nonpriv && proc.runnable.is_empty() && !proc.leased.is_empty() {
+    if root_drain::must_recall(nonpriv, proc.runnable.len(), proc.leased.len()) {
         let mut scheduler = SCHED.lock();
         let images = lease::reclaim(&mut scheduler, proc.task.pml4, proc.pid);
         lease::restore(proc, images);
