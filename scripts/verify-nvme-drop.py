@@ -6,6 +6,7 @@ or unconditional free cannot pass a call-order check. Review changes against
 the retirement model before updating these contracts.
 """
 import argparse
+import hashlib
 from pathlib import Path
 import re
 
@@ -201,6 +202,17 @@ def unique(spans, signature):
     return matches[0]
 
 
+# Full token pins also cover the part of init after enable (MDTS trim),
+# and every transient probe recovery before deallocation. Review the diff
+# for claim retention and timeout handling before changing any digest.
+METHODS = {
+    'init_with': 'dbb444fb3f7dba0e7a8afeabb7281492de08623a6f1ccef16d7d24649cb72fea',
+    'recover_probe_frame': '808af0e083628b86b390840f084b53497db63083085d332fb31baa1273fd6215',
+    'stale_dma_probe': '448952fe100f75be3bcdb6227221b99b45c6eb0fa94320ed39fbe9cb8be6d9d1',
+    'unmapped_dma_probe': 'f43e45de966e36f994fe5bf427472bfec48d6a33f109ba6543b0596eac9cd651',
+}
+
+
 def check(source):
     root = list(items(source))
     wrapper = unique(root, 'fn wait_disabled')
@@ -212,7 +224,12 @@ def check(source):
     prefix = tokens(INIT_PREFIX)
     if init[0][:len(prefix)] != prefix:
         raise ValueError('expected disable, queue programming and enable acknowledgement')
-    checked = [wrapper, init]
+    checked = [wrapper]
+    for name, expected_hash in METHODS.items():
+        method = unique(methods, 'fn ' + name)
+        if hashlib.sha256('\0'.join(method[0]).encode()).hexdigest() != expected_hash:
+            raise ValueError(f'review NVMe retirement method: {name}')
+        checked.append(method)
     for contract in CONTRACTS:
         expected = tokens(contract)
         prefix = expected[:4 if expected[0] == 'impl' else 2]
@@ -224,6 +241,15 @@ def check(source):
 
 
 def mutations():
+    yield 'me.bulk.drain(keep..)', 'me.bulk.drain(keep..keep)'
+    yield 'if me.claim.is_none()', 'if false'
+    yield 'core::mem::forget(me.claim.take());', 'drop(me.claim.take());'
+    yield 'self.retired_probe = Some(frame);', 'mm::dealloc_frame(frame);'
+    yield 'let f = self.recover_probe_frame(f)?;', ''
+    yield 'let stray = self.recover_probe_frame(stray)?;', ''
+    yield 'self.guard.outstanding = true;', 'self.guard.outstanding = false;'
+    yield 'if !crate::iommu::unmap_dma(&self.dev, &f)', 'if false'
+
     yield 'plan::wait_disabled(&mut status, limit)', 'true'
     yield 'plan::wait_disabled(&mut status, limit)', 'plan::wait_enabled(&mut status, limit)'
     yield 'super::wait_disabled(5_000_000', 'super::wait_disabled(0'

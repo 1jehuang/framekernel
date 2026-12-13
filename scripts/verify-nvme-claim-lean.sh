@@ -67,3 +67,11 @@ for rewrite in 's/ok \&\& complete/complete/' 's/else addr :: pins/else pins/'; 
     grep -q 'case cons.false' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "NVMe retirement: rejected $rewrite"
 done
+if out=$(sed 's/(false, xs.map Prod.fst)/(false, [])/' "$model" | lean --stdin 2>&1); then
+    echo 'NVMe lost reset discarded retained addresses' >&2
+    exit 1
+fi
+for branch in none some.pending some.fatal; do
+    grep -Fxq "case $branch" <<<"$out" || { echo "$out" >&2; exit 1; }
+done
+echo 'NVMe retirement: rejected forgetting frames without disable acknowledgement'

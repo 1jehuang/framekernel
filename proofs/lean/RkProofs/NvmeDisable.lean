@@ -100,4 +100,25 @@ theorem claim_release_iff (n : Nat) (samples : List Status) (xs : List (Nat × B
   cases poll n samples with
   | none => simp [finish, retainQuarantine]
   | some s => cases s <;> simp [finish, retainQuarantine, (exact_batch xs).1]
+
+/-- Even with repeated addresses, one failed occurrence suffices to keep a pin. -/
+theorem retained_mem_iff (n : Nat) (samples : List Status) (xs : List (Nat × Bool))
+    (addr : Nat) :
+    addr ∈ (finish (poll n samples) xs).2 ↔
+      ∃ ok, (addr, ok) ∈ xs ∧ (poll n samples ≠ some .disabled ∨ ok = false) := by
+  cases poll n samples with
+  | none => simp [finish, retainQuarantine, List.mem_map, Prod.exists]
+  | some s =>
+    cases s <;> simp [finish, retainQuarantine, (exact_batch xs).2, List.mem_map,
+      List.mem_filter, Prod.exists, and_assoc]
+
+theorem retained_nodup (n : Nat) (samples : List Status) (xs : List (Nat × Bool))
+    (distinct : (xs.map Prod.fst).Nodup) :
+    (finish (poll n samples) xs).2.Nodup := by
+  unfold finish
+  split
+  · exact distinct
+  · rw [(exact_batch xs).2]
+    exact distinct.sublist (List.filter_sublist.map Prod.fst)
+
 end RkProofs.NvmeDisable
