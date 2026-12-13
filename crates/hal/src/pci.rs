@@ -263,18 +263,19 @@ pub(crate) fn bar_base_with<C: ConfigSpace>(c: &mut C, d: &PciDevice, bir: u8) -
 }
 
 /// Clear the MSI-X Function Mask, keeping Enable set (per-vector masks then gate
-/// delivery). Only called after every table entry was programmed and masked.
+/// delivery). A failed readback does not imply the write was undone.
 pub(crate) fn msix_unmask_function_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> bool {
-    let Some((ptr, ..)) = msix_cap_with(c, d) else {
+    let Some((ptr, count, ..)) = msix_cap_with(c, d) else {
         return false;
     };
     let hdr = c.read(d.bus, d.dev, d.func, ptr);
     // Unmask must not implicitly enable a disabled or changed capability.
-    if hdr & 0xff != 0x11 || hdr & (1 << 31) == 0 {
+    if hdr & 0xff != 0x11 || hdr >> 30 != 3 || msix_table_size(hdr) != count {
         return false;
     }
-    c.write(d.bus, d.dev, d.func, ptr, hdr & !(1 << 30));
-    true
+    let unmasked = hdr & !(1 << 30);
+    c.write(d.bus, d.dev, d.func, ptr, unmasked);
+    c.read(d.bus, d.dev, d.func, ptr) == unmasked
 }
 
 /// Program memory BAR `idx` with decode off, then enable memory decode.
@@ -528,7 +529,8 @@ pub fn enable_msi(d: &PciDevice, addr: u32, data: u16) -> bool {
     }
 }
 
-/// Clear the MSI-X function mask (Enable stays set).
+/// Clear the MSI-X function mask (Enable stays set). True requires an exact
+/// header readback. False does not guarantee the function is still masked.
 pub fn msix_unmask_function(d: &PciDevice) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
@@ -781,6 +783,12 @@ mod tests {
             cfg.0[0x50 / 4] = 0x0001_0011;
             let result = enable_msix_masked_with(&mut Changed(cfg, delta), &PciDevice::EMPTY);
             assert_eq!(result, (delta == 0).then_some(2));
+            let mut masked = Cfg([0; 64]);
+            masked.0[1] = 1 << 20;
+            masked.0[0x34 / 4] = 0x50;
+            masked.0[0x50 / 4] = 0xc001_0011;
+            let ok = msix_unmask_function_with(&mut Changed(masked, delta), &PciDevice::EMPTY);
+            assert_eq!(ok, delta == 0);
         }
     }
 
@@ -1097,7 +1105,7 @@ mod proofs {
                         && o == off
                         && (0x40..=0xf4).contains(&off)
                         && v & 0xff == 0x11
-                        && v >> 31 == 1
+                        && v >> 30 == 3
                         && val == v & !(1 << 30) => {}
                 Some((o, v))
                     if !UNMASK
@@ -1139,8 +1147,8 @@ mod proofs {
     }
 
     /// @proves_module:pci
-    /// Even if every read returns a different value, refusal makes no writes.
-    /// Success clears only Function Mask on the enabled header just read.
+    /// Rejection before submission writes nothing. Once submitted, success
+    /// requires a matching readback even if every read changes independently.
     #[kani::proof]
     #[kani::unwind(50)]
     fn prove_msix_unmask_preserves_enable() {
@@ -1151,10 +1159,12 @@ mod proofs {
             bad_write: false,
         };
         let ok = msix_unmask_function_with(&mut c, &PciDevice::EMPTY);
-        assert_eq!(c.writes, u32::from(ok));
+        assert!(c.writes <= 1);
+        assert_eq!(ok, c.writes == 1 && c.last_read == c.last_write);
         assert!(!c.bad_write);
         kani::cover!(ok);
-        kani::cover!(!ok);
+        kani::cover!(!ok && c.writes == 0);
+        kani::cover!(!ok && c.writes == 1);
     }
 
     /// @proves_module:pci
