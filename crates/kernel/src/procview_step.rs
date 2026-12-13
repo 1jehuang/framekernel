@@ -32,3 +32,25 @@ pub fn mem_view(cur: u64, limit: u64, host: u64) -> (u64, u64) {
 pub fn stat_ticks(us: u64) -> u64 {
     us / 10_000 // 1_000_000 / USER_HZ
 }
+
+// Once both hosts can back the quota, migration cannot reveal excess host
+// capacity. Across a charge increase, reported free frames fall by exactly
+// the part of the increase below quota, even if either charge exceeds it.
+#[cfg(verus_keep_ghost)]
+verus! {
+fn quota_view_across_hosts(before: u64, after: u64, limit: u64, src: u64, dst: u64)
+    -> (views: ((u64, u64), (u64, u64)))
+    requires
+        limit <= src,
+        limit <= dst,
+        before <= after,
+    ensures
+        views.0.0 == views.1.0,
+        before == after ==> views.0 == views.1,
+        views.1.1 <= views.0.1,
+        views.0.1 - views.1.1 == if before >= limit { 0 }
+            else if after >= limit { limit - before } else { after - before },
+{
+    (mem_view(before, limit, src), mem_view(after, limit, dst))
+}
+}
