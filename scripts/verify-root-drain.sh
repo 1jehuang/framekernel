@@ -232,6 +232,20 @@ if out=$(sed 's/invalidate (invalidate stale 0) 1/invalidate (invalidate stale 0
 fi
 grep -iq 'decide.*proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form cache rejected skipped second stack page'
+lake build RkProofs.StackInvalidate >/dev/null
+# Source drift alarms, not proof that every CPU has acknowledged the flush.
+grep -Fxq '            InvpcidAll => invpcid(2, 0, 0),' ../../crates/hal/src/tlb.rs
+grep -Fxq '        exec(super::plan_all(caps()));' ../../crates/hal/src/tlb.rs
+grep -Fxq '        assert!(crate::tlb::flush_all_cpus(), "stack guard TLB shootdown");' ../../crates/hal/src/paging.rs
+flush_audit=$({ cat RkProofs/StackFlush.lean; for t in guardFault stackAccess; do echo "#print axioms StackAlias.$t"; done; } | lake env lean -DwarningAsError=true --stdin)
+for t in guardFault stackAccess; do
+    grep -Fx "'StackAlias.$t' depends on axioms: [propext, Quot.sound]" <<<"$flush_audit"
+done
+if out=$(sed 's/invpcid 2/invpcid 3/' RkProofs/StackFlush.lean | lake env lean --stdin 2>&1); then
+    echo 'global stack translations retained' >&2; exit 1
+fi
+grep -Fq 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form stack flush rejected non-global-only invalidation'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"

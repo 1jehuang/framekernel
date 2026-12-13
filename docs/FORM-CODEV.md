@@ -110,6 +110,11 @@ exhibits a stale global entry surviving a first-page-only or PCID-only
 flush. These are modeled sequences, not a claim the kernel executes those
 instructions at handback, nor evidence of remote shootdown completion.
 
+`StackAlias.afterAll` covers the local INVPCID type 2 operation selected
+by the HAL all-context plan on capable CPUs. After that operation the
+modeled access agrees with a cold walk, including faults for absent guards.
+The CR4.PGE fallback and cross-CPU completion are not covered here.
+
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,
 not just the parked-map key, alongside CPU and TID. The four-vCPU guest
 exercised the shadow comparison. A failed record search is still a fail-stop
