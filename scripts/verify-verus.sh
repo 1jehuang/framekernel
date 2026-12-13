@@ -57,6 +57,11 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|valid(s, xs, kernel) && run(s, xs).cached.contains(r)|valid(s, xs, kernel) && true|scan claims reentry without a final cached root"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|0 <= k < b < l < xs.len()|0 <= b < k < l < xs.len()|scan credits note preceding retirement"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|s.cur != r, s.last != r, valid(step(s, e), xs, kernel),|s.cur != r, valid(step(s, e), xs, kernel),|retirement ignores a prepared root load"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|s.cur != r, s.last != r, valid(step(s, e), xs, kernel),|s.last != r, valid(step(s, e), xs, kernel),|retirement ignores still-current root"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|run(t, xs.take(l)).pc == Pc::Done(r)|run(t, xs.take(l)).pc == Pc::Idle|recache credits an unprepared load"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|&&& p.cached.contains(r)|&&& s.cached.contains(r)|mid-prune scan credits a pre-flush cache entry"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|&&& !p.ovf|&&& true|mid-prune scan ignores overflow"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|0 < d < k && (#[trigger] events[d] is Load|0 < d < k && (#[trigger] events[d] is Publish|mid-prune scan mistakes publication for a root switch"

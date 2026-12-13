@@ -246,3 +246,14 @@ are not snapshots: this does not establish stable membership while CPUs
 migrate between roots. The source gate checks the actual CPU indices, root,
 user scope and SeqCst loads; a host test checks lazy evaluation order across
 all 32 Boolean combinations.
+
+`rootset_note::lemma_scan_reentry` uses one owner history for a remote
+negative scan and later root-cache membership. If a tenant root was cached
+at the initial overflow check (an event boundary) and again at the end,
+there must have been a retiring prune, a new `Begin` for that root and a
+`Load`, in that order. The root is advertised but not cached immediately
+before the witnessed load. Slot observations may overlap partial prune
+writes. For an overflow read inside a prune, `lemma_mid_prune_overflow`
+separately supplies a later retirement index to `lemma_recache_in_trace`.
+This is root-level bookkeeping: it does not say that a new hardware walk
+observes the new PTE or rule out an older walk completing after the flush.

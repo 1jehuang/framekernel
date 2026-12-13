@@ -575,4 +575,176 @@ pub proof fn lemma_mid_prune_overflow(kernel: u64, boot: u64, before: Seq<Ev>,
     assert(events.take(d) =~= pre.take(d));
 }
 
+/// Follow the first re-entry after retirement. A note alone is not a
+/// refill, and neither a KPTI partner switch nor a raw kernel load can
+/// reintroduce a missing tenant. The witness is advertised *before* Load.
+proof fn lemma_refill_origin(s: Cpu, xs: Seq<Ev>, kernel: u64, r: u64)
+    requires inv(s, kernel), valid(s, xs, kernel), tracked(r, kernel),
+        !s.cached.contains(r), s.last != r,
+    ensures
+        inv(run(s, xs), kernel),
+        run(s, xs).last == r ==> exists|b: int| 0 <= b < xs.len() && #[trigger] xs[b] == Ev::Begin(r),
+        run(s, xs).cached.contains(r) ==> exists|b: int, l: int| 0 <= b < l < xs.len()
+            && #[trigger] xs[b] == Ev::Begin(r) && #[trigger] xs[l] is Load
+            && run(s, xs.take(l)).pc == Pc::Done(r) && adv(run(s, xs.take(l)), r)
+            && !run(s, xs.take(l)).cached.contains(r),
+    decreases xs.len(),
+{
+    if xs.len() == 0 { return; }
+    let pre = xs.drop_last();
+    let t = run(s, pre);
+    let e = xs.last();
+    let i = xs.len() - 1;
+    lemma_refill_origin(s, pre, kernel, r);
+    lemma_step(t, e, kernel);
+    assert(xs.take(i) =~= pre);
+    assert(xs[i] == e);
+    if t.last == r {
+        let b = choose|b: int| 0 <= b < pre.len() && #[trigger] pre[b] == Ev::Begin(r);
+        assert(xs[b] == Ev::Begin(r));
+    } else if step(t, e).last == r {
+        assert(xs[i] == Ev::Begin(r));
+    }
+    if t.cached.contains(r) {
+        let (b,l) = choose|b: int, l: int| 0 <= b < l < pre.len()
+            && #[trigger] pre[b] == Ev::Begin(r) && #[trigger] pre[l] is Load
+            && run(s, pre.take(l)).pc == Pc::Done(r) && adv(run(s, pre.take(l)), r)
+            && !run(s, pre.take(l)).cached.contains(r);
+        assert(xs[b] == pre[b] && xs[l] == pre[l]);
+        assert(xs.take(l) =~= pre.take(l));
+    } else if step(t, e).cached.contains(r) {
+        assert(e is Load);
+        assert(t.pc == Pc::Done(r));
+        assert(adv(t, r));
+        let b = choose|b: int| 0 <= b < pre.len() && #[trigger] pre[b] == Ev::Begin(r);
+        assert(xs[b] == Ev::Begin(r));
+    }
+}
+
+pub proof fn lemma_recache_after_prune(s: Cpu, e: Ev, xs: Seq<Ev>, kernel: u64, r: u64)
+    requires inv(s, kernel), tracked(r, kernel), e is Prune, enabled(s, e, kernel),
+        s.cur != r, s.last != r, valid(step(s, e), xs, kernel),
+    ensures ({
+        let t = step(s, e);
+        !t.cached.contains(r) && (run(t, xs).cached.contains(r) ==>
+            exists|b: int, l: int| 0 <= b < l < xs.len()
+                && #[trigger] xs[b] == Ev::Begin(r) && #[trigger] xs[l] is Load
+                && run(t, xs.take(l)).pc == Pc::Done(r) && adv(run(t, xs.take(l)), r)
+                && !run(t, xs.take(l)).cached.contains(r))
+    }),
+{
+    lemma_step(s, e, kernel);
+    lemma_refill_origin(step(s, e), xs, kernel, r);
+}
+
+/// Split at the retirement event itself, without a separately supplied
+/// suffix or an assumed invariant at the cut.
+proof fn lemma_trace_cut(s: Cpu, xs: Seq<Ev>, k: int, kernel: u64)
+    requires inv(s, kernel), valid(s, xs, kernel), 0 <= k < xs.len(),
+    ensures ({
+        let t = run(s, xs.take(k));
+        let u = step(t, xs[k]);
+        &&& valid(s, xs.take(k), kernel)
+        &&& inv(t, kernel)
+        &&& enabled(t, xs[k], kernel)
+        &&& valid(u, xs.skip(k+1), kernel)
+        &&& run(u, xs.skip(k+1)) == run(s, xs)
+    }),
+    decreases xs.len(),
+{
+    let pre = xs.drop_last();
+    if k == pre.len() {
+        assert(xs.take(k) =~= pre);
+        let tail = xs.skip(k+1);
+        assert(tail.len() == 0);
+        lemma_run_invariant(s, pre, kernel);
+    } else {
+        lemma_trace_cut(s, pre, k, kernel);
+        assert(xs.take(k) =~= pre.take(k));
+        assert(xs.skip(k+1).drop_last() =~= pre.skip(k+1));
+        assert(xs.skip(k+1).last() == xs.last());
+    }
+}
+
+proof fn lemma_run_invariant(s: Cpu, xs: Seq<Ev>, kernel: u64)
+    requires inv(s, kernel), valid(s, xs, kernel),
+    ensures inv(run(s, xs), kernel),
+    decreases xs.len(),
+{
+    if xs.len() > 0 {
+        lemma_run_invariant(s, xs.drop_last(), kernel);
+        lemma_step(run(s, xs.drop_last()), xs.last(), kernel);
+    }
+}
+
+/// Apply at any retirement witness from a negative scan. If the root is
+/// cached at the end, a new note and load follow that very retirement.
+pub proof fn lemma_recache_in_trace(s: Cpu, xs: Seq<Ev>, k: int, kernel: u64, r: u64)
+    requires inv(s, kernel), valid(s, xs, kernel), tracked(r, kernel),
+        0 <= k < xs.len(), xs[k] is Prune,
+        run(s, xs.take(k)).cur != r, run(s, xs.take(k)).last != r,
+        run(s, xs).cached.contains(r),
+    ensures exists|b: int, l: int| k < b < l < xs.len()
+        && #[trigger] xs[b] == Ev::Begin(r) && #[trigger] xs[l] is Load
+        && run(s, xs.take(l)).pc == Pc::Done(r) && adv(run(s, xs.take(l)), r)
+        && !run(s, xs.take(l)).cached.contains(r),
+{
+    lemma_trace_cut(s, xs, k, kernel);
+    let t = run(s, xs.take(k));
+    let u = step(t, xs[k]);
+    let tail = xs.skip(k+1);
+    lemma_recache_after_prune(t, xs[k], tail, kernel, r);
+    let (b,l) = choose|b: int, l: int| 0 <= b < l < tail.len()
+        && #[trigger] tail[b] == Ev::Begin(r) && #[trigger] tail[l] is Load
+        && run(u, tail.take(l)).pc == Pc::Done(r) && adv(run(u, tail.take(l)), r)
+        && !run(u, tail.take(l)).cached.contains(r);
+    let j = k + 1 + l;
+    assert(xs[k+1+b] == Ev::Begin(r));
+    assert(xs[j] is Load);
+    lemma_trace_cut(s, xs, j, kernel);
+    assert(xs.take(j).take(k) =~= xs.take(k));
+    assert(xs.take(j).skip(k+1) =~= tail.take(l));
+    lemma_trace_cut(s, xs.take(j), k, kernel);
+    assert(run(s, xs.take(j)) == run(u, tail.take(l)));
+}
+
+/// If the target was cached both at overflow sampling and at the end of
+/// a negative scan history, it did not survive continuously. A retiring
+/// prune precedes a fresh note and load on the same owner timeline.
+pub proof fn lemma_scan_reentry(kernel: u64, boot: u64, before: Seq<Ev>, xs: Seq<Ev>,
+    cut: spec_fn(int) -> int, writes: spec_fn(int) -> Option<nat>, r: u64)
+    requires
+        valid(init_ap(kernel, boot), before, kernel), tracked(r, kernel), r != boot,
+        ({
+            let s = run(init_ap(kernel, boot), before);
+            &&& s.cached.contains(r) && !s.ovf
+            &&& valid(s, xs, kernel) && run(s, xs).cached.contains(r)
+            &&& forall|i: int| 0 <= i < SLOTS ==> {
+                let n = #[trigger] cut(i);
+                &&& 0 <= n <= xs.len()
+                &&& observed_miss(s, xs, n, writes(i), i, r, kernel)
+            }
+        }),
+    ensures ({
+        let s = run(init_ap(kernel, boot), before);
+        exists|j: int, k: int, b: int, l: int| 0 <= j < SLOTS && s.slots[j] == r
+            && 0 <= k < b < l < xs.len() && k <= #[trigger] cut(j)
+            && #[trigger] xs[k] is Prune && #[trigger] xs[b] == Ev::Begin(r) && #[trigger] xs[l] is Load
+            && adv(run(s, xs.take(l)), r) && !run(s, xs.take(l)).cached.contains(r)
+    }),
+{
+    lemma_cached_roots_advertised(kernel, boot, before);
+    let s = run(init_ap(kernel, boot), before);
+    assert forall|i: int| 0 <= i < SLOTS implies valid(s, xs.take(#[trigger] cut(i)), kernel) by {
+        if cut(i) < xs.len() { lemma_trace_cut(s, xs, cut(i), kernel); }
+        else { assert(xs.take(cut(i)) =~= xs); }
+    }
+    lemma_split_scan(kernel, boot, before, xs, cut, writes, r);
+    let (j,k) = choose|j: int, k: int| 0 <= j < SLOTS && s.slots[j] == r && 0 <= k < xs.len()
+        && (k < #[trigger] cut(j) || (k == cut(j) && writes(j) is Some && j < writes(j)->Some_0))
+        && #[trigger] xs[k] is Prune
+        && run(s, xs.take(k)).cur != r && run(s, xs.take(k)).last != r;
+    lemma_recache_in_trace(s, xs, k, kernel, r);
+}
+
 } // verus!
