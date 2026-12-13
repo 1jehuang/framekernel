@@ -31,6 +31,8 @@ for clause, count in (
 ):
     if lease.count(clause) != count:
         raise SystemExit('review lease ownership adapter: ' + clause)
+if lease.count('_merge_guard') != 1 or lease.count('MERGING') != 2:
+    raise SystemExit('review merge guard lifetime')
 handshake = ' '.join(Path('crates/kernel/src/lease_handshake.rs').read_text().split())
 spin = ' '.join(Path('crates/hal/src/spinlock.rs').read_text().split())
 for text, clause in (
@@ -47,7 +49,7 @@ for text, clause in (
     (handshake, 'self.held.store(pml4, Ordering::Release); self.pid.store(pid, Ordering::Release);'),
     (handshake, 'pub fn leased(&self) -> u64 { self.pid.load(Ordering::Acquire) }'),
     (lease, 'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);'),
-    (lease, 'let pid = at(&LEASE, cpu).leased() as i64; if pid == 0 { return false; } let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed); let epoch = at(&EPOCH, cpu).load(Ordering::Relaxed); let tid = at(&TID, cpu).load(Ordering::Relaxed);'),
+    (lease, 'let Some(lease) = LEASE.get(cpu) else { return false; }; if lease.leased() == 0 { return false; } let _merge_guard = MERGING[cpu].try_lock().expect("nested AP lease handback"); let pid = lease.leased() as i64; if pid == 0 { return false; } let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed); let epoch = at(&EPOCH, cpu).load(Ordering::Relaxed); let tid = at(&TID, cpu).load(Ordering::Relaxed);'),
 ):
     if text.count(clause) != 1:
         raise SystemExit('review same-AP publication adapter: ' + clause)
@@ -71,8 +73,9 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+lake build RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 audit=$(lake env lean --stdin <<'LEAN'
+import RkProofs.LeaseReentry
 import RkProofs.LeaseSplit
 import RkProofs.LeaseRemote
 import RkProofs.HandbackNative
@@ -84,6 +87,7 @@ import RkProofs.FormRecall
 #print axioms RkProofs.LeaseCycle.guardedDeposit
 #print axioms RkProofs.LeaseSplit.beforeDeposit
 #print axioms RkProofs.LeaseSplit.pendingPid
+#print axioms LeaseReentry.refused
 #print axioms LeaseSpin.agreement
 #print axioms LeaseSpin.refusal
 #print axioms FormLang.Sys.Tso.Spin.split_cas_two_winners
@@ -111,9 +115,15 @@ if out=$(sed 's/decide (c.phase = .publishing ∨ c.phase = .running)/pidLive c.
 fi
 grep -q 'case deposit' <<<"$out" || { echo "$out"; exit 1; }
 echo 'Lease split rejected PID-only linearization'
-for theorem in LeaseSpin.agreement LeaseSpin.refusal FormLang.Sys.Tso.Spin.split_cas_two_winners FormLang.Sys.Tso.Spin.early_unlock_stale; do
+if out=$(sed 's/expectFree : r e = 0/expectFree : r e = 1/g' RkProofs/LeaseReentry.lean | lake env lean --stdin 2>&1); then
+    echo 'nested acquisition of busy lock survived' >&2
+    exit 1
+fi
+grep -q 'case nil' <<<"$out" || { echo "$out"; exit 1; }
+echo 'Form rejected nested CAS expecting a busy lock'
+for theorem in LeaseReentry.refused LeaseSpin.agreement LeaseSpin.refusal FormLang.Sys.Tso.Spin.split_cas_two_winners FormLang.Sys.Tso.Spin.early_unlock_stale; do
     case "$theorem" in
-        LeaseSpin.*) axioms='[propext, Classical.choice, Quot.sound]' ;;
+        LeaseReentry.*|LeaseSpin.*) axioms='[propext, Classical.choice, Quot.sound]' ;;
         *) axioms='[propext, Quot.sound]' ;;
     esac
     grep -Fx "'$theorem' depends on axioms: $axioms" <<<"$audit"

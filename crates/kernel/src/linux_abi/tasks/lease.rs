@@ -54,6 +54,10 @@ static RECALL: [AtomicBool; NCPU] = [const { AtomicBool::new(false) }; NCPU];
 static MERGED_IN_TRAP: [AtomicBool; NCPU] = [const { AtomicBool::new(false) }; NCPU];
 /// Per CPU: the leased process's `CLOCK_MONOTONIC` lag (frozen time).
 static MONO_LAG: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
+/// Separate from SLOT: a nested trap must never spin on its interrupted
+/// merge, including the interval after deposit but before PID clear.
+static MERGING: [SpinLock<()>; NCPU] = [const { SpinLock::new(()) }; NCPU];
+
 /// A handed-back lease image for `reclaim`.
 #[derive(Clone, Copy)]
 pub(super) struct Handback {
@@ -234,7 +238,16 @@ fn merge(cpu: usize, regs: UserRegs) -> bool {
 /// so a `reclaim` (which holds `SCHED` and maybe the owner's dock) is
 /// always answered through `SLOT` instead of waiting on those locks.
 fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
-    let pid = at(&LEASE, cpu).leased() as i64;
+    // Fatal hooks also run on CPUs without leases. Never map an out-of-range
+    // CPU onto another CPU's merge flag. Re-read PID after acquiring.
+    let Some(lease) = LEASE.get(cpu) else {
+        return false;
+    };
+    if lease.leased() == 0 {
+        return false;
+    }
+    let _merge_guard = MERGING[cpu].try_lock().expect("nested AP lease handback");
+    let pid = lease.leased() as i64;
     if pid == 0 {
         return false;
     }
@@ -831,4 +844,15 @@ fn private_wait_without_recovered_sibling_cannot_claim_wake() {
         matches!(futex_wait(&mut p, &args), FutexWait::Act(SyscallAction::Return(e)) if e == -EAGAIN)
     );
     assert_eq!(p.leased.len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn nested_merge_cannot_enter_until_guard_drops() {
+    let gate = SpinLock::new(());
+    let outer = gate.try_lock().unwrap();
+    assert!(gate.try_lock().is_none());
+    assert!(gate.try_lock().is_none());
+    drop(outer);
+    assert!(gate.try_lock().is_some());
 }
