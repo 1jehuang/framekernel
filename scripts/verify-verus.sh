@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|record_pid == pid && record_cpu == cpu|record_cpu == cpu|lease restore ignores process identity"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|states.last() == old(pins)@,|true,|deferred history ends at unrelated pin snapshot"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|refine_deferred_retry(revoked, addr, pins, hw, buckets,|refine_deferred_retry(true, addr, pins, hw, buckets,|history unpins despite failed invalidation"
   "crates/hal/verus/dma_pins.rs|crates/hal/src/dma_pins.rs|if ops[0].0 == a && ops[0].1 is Some|if ops[0].1 is Some|peer unpin advances deferred owner countdown"

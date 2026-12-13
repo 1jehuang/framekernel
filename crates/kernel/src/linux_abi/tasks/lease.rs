@@ -299,7 +299,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
                 // Parked: hand back here. Gone (exited): the thread died
                 // with its process.
                 if let Some(p) = s.parked.get_mut(&pid) {
-                    put_back(&mut p.proc, cpu, tid, regs, sig);
+                    put_back(&mut p.proc, pid, cpu, tid, regs, sig);
                 }
                 finish_return(&mut s.rq, cpu, pid, tid, parked, now_ns());
                 return true;
@@ -328,7 +328,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
             Destination::Retry => return false,
         };
         let Some(target) = target else { return false };
-        put_back(target, cpu, tid, regs, sig);
+        put_back(target, pid, cpu, tid, regs, sig);
         if dest == Destination::Dock {
             s.rq.note_handback(pid);
         }
@@ -486,6 +486,17 @@ fn retire_handback(life: &RootLifetime, rq: &mut RunQueue, cpu: usize, h: &Handb
 
 #[cfg(test)]
 #[test]
+fn same_cpu_and_tid_do_not_authorize_a_peer_restore() {
+    use super::root_drain::matches_record;
+    for pid in [1i64, 7, i64::MAX] {
+        assert!(matches_record(pid, 1, 41, pid, 1, 41));
+        assert!(!matches_record(pid, 1, 41, pid ^ i64::MIN, 1, 41));
+        assert!(!matches_record(pid, 1, 41, pid - 1, 1, 41));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn handback_preserves_all_other_leases() {
     for chosen in 1..=4 {
         let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
@@ -509,7 +520,8 @@ fn handback_preserves_all_other_leases() {
         let mut regs = UserRegs::default();
         regs.rax = 99;
         let tid = 10 + chosen as u64;
-        put_back(&mut p, chosen, tid, Some(regs), 0x100);
+        let pid = p.pid;
+        put_back(&mut p, pid, chosen, tid, Some(regs), 0x100);
         assert_eq!(p.runnable.len(), 1);
         let t = p.runnable.front().unwrap();
         assert_eq!((t.tid, t.regs.rax, t.sig_pending), (tid, 99, tid | 0x100));
@@ -629,15 +641,15 @@ pub(super) fn recall_parked(s: &mut SpinLockGuard<'static, Sched>, pid: i64) -> 
 /// filters by this borrow's PID before retiring each runqueue claim.
 fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext) {
     for h in reclaim(life, rq, p.task.pml4, p.pid) {
-        put_back(p, h.cpu, h.tid, h.regs, h.sig);
+        put_back(p, h.pid, h.cpu, h.tid, h.regs, h.sig);
     }
 }
 
-fn put_back(p: &mut ProcessContext, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) {
+fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) {
     let i = p
         .leased
         .iter()
-        .position(|e| super::root_drain::matches_record(e.0, e.1.tid, cpu, tid))
+        .position(|e| super::root_drain::matches_record(p.pid, e.0, e.1.tid, pid, cpu, tid))
         .expect("missing lease record");
     let (_, mut t) = p.leased.swap_remove(i);
     if let Some(r) = regs {

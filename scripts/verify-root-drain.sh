@@ -63,9 +63,10 @@ for old, new in (
         raise SystemExit('handback confinement mutant not rejected: ' + new)
 print('Handback confinement: rejected 6 adapter mutations')
 for clause, count in (
-    ('super::root_drain::matches_record(e.0, e.1.tid, cpu, tid)', 1),
-    ('fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext) { for h in reclaim(life, rq, p.task.pml4, p.pid) { put_back(p, h.cpu, h.tid, h.regs, h.sig); } }', 1),
-    ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, cpu, tid, regs, sig); if dest == Destination::Dock { s.rq.note_handback(pid); } finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());', 1),
+    ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig); }', 1),
+    ('super::root_drain::matches_record(p.pid, e.0, e.1.tid, pid, cpu, tid)', 1),
+    ('fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext) { for h in reclaim(life, rq, p.task.pml4, p.pid) { put_back(p, h.pid, h.cpu, h.tid, h.regs, h.sig); } }', 1),
+    ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, pid, cpu, tid, regs, sig); if dest == Destination::Dock { s.rq.note_handback(pid); } finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());', 1),
     ('finish_return(&mut s.rq, cpu, pid, tid, parked, now_ns());', 1),
     ('rq.release_on(cpu, now); rq.remove((pid, tid)); if parked && rq.is_blocked((pid, 0)) { rq.enqueue((pid, 0)); }', 1),
     ('match scan_owner(&s, c) { Some(pid) => (pid, s.life.lease_epoch),', 1),

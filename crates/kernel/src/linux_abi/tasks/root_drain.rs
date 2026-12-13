@@ -230,13 +230,13 @@ fn only_idle_ap_can_start_a_lease() {
     }
 }
 
-/// A returned image belongs to the exact CPU/thread pair leased by this process.
+/// A returned image belongs to the exact process, CPU and thread.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == ((record_cpu, record_tid) == (cpu, tid)),
+    ensures r == ((record_pid, record_cpu, record_tid) == (pid, cpu, tid)),
 ))]
-pub(super) fn matches_record(record_cpu: usize, record_tid: u64, cpu: usize, tid: u64) -> bool {
-    record_cpu == cpu && record_tid == tid
+pub(super) fn matches_record(record_pid: i64, record_cpu: usize, record_tid: u64, pid: i64, cpu: usize, tid: u64) -> bool {
+    record_pid == pid && record_cpu == cpu && record_tid == tid
 }
 
 /// A process cannot lend the same thread twice or have two records on one AP.
