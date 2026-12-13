@@ -331,11 +331,31 @@ mod reseed_proofs {
         assert_eq!(rng.remaining, 0);
     }
 
-    /// Four operations on three generators. Count fresh word draws since
-    /// each copy, not entropy quality or successful DRBG instantiation.
-    /// Include the 48-byte seed wipe on failure plus the loop exit check.
+    // The HAL proof checks the full seed slice and both canaries. Here
+    // summarize that postcondition only for the seed temporary. An unexpected
+    // wipe width is a failure, not an assumption about reachable paths.
+    fn summarize_seed_wipe(bytes: &mut [u8]) {
+        assert_eq!(bytes.len(), 48);
+        bytes.copy_from_slice(&[0; 48]);
+    }
+
+    /// Compare the summary with the actual volatile loop on arbitrary
+    /// seed storage. Only the post-state is modeled, not compiler fences.
     #[kani::proof]
     #[kani::unwind(49)]
+    fn prove_seed_wipe_summary_exact() {
+        let mut actual: [u8; 48] = kani::any();
+        let mut modeled = actual;
+        hal::rng::wipe_bytes(&mut actual);
+        summarize_seed_wipe(&mut modeled);
+        assert_eq!(actual, modeled);
+    }
+
+    /// Four operations on three generators. Count fresh word draws since
+    /// each copy, not entropy quality or successful DRBG instantiation.
+    #[kani::proof]
+    #[kani::stub(hal::rng::wipe_bytes, summarize_seed_wipe)]
+    #[kani::unwind(5)]
     fn prove_every_generator_reseeded_after_copy() {
         let mut pool = [
             SandboxRng::from_hardware(),

@@ -7,6 +7,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
 KERNEL=(
   prove_at_random_is_drawn_entropy
+  prove_seed_wipe_summary_exact
   prove_every_generator_reseeded_after_copy
   prove_partial_seed_revokes_output
   prove_import_boottime_never_regresses

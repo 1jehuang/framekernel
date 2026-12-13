@@ -4,6 +4,9 @@ import re
 import sys
 from pathlib import Path
 
+RESEED = 'rng::reseed_proofs::prove_every_generator_reseeded_after_copy'
+EQUIV = 'rng::reseed_proofs::prove_seed_wipe_summary_exact'
+WIPE = 'hal :: rng :: wipe_bytes -> summarize_seed_wipe'
 CONTROLS = {
     'cow_fork_race::mutant_cow_install_skips_unshare': 'race(kani::any(), true, false)',
     'cow_fork_race::mutant_cow_install_skips_share_recheck': 'race(kani::any(), false, true)',
@@ -15,7 +18,12 @@ def check(text, expected):
     if not remaining or len(remaining) != len(expected):
         raise ValueError('empty or duplicate harness request')
     blocks = re.split(r'^Checking harness (\S+)\.\.\.$', text, flags=re.M)
+    if RESEED in blocks[1::2] and EQUIV not in blocks[1::2]:
+        raise ValueError('missing independent seed wipe proof')
     for name, block in zip(blocks[1::2], blocks[2::2]):
+        stubs = re.findall(r'^\s*- Stub: (.*)$', block, re.M)
+        if stubs != ([WIPE] if name == RESEED else []):
+            raise ValueError(f'unexpected substitutions: {name}')
         matches = [h for h in remaining if name == h or name.endswith('::' + h)]
         if len(matches) != 1:
             raise ValueError(f'unexpected or ambiguous harness: {name}')
@@ -46,6 +54,16 @@ def selftest():
     expected = ['good', name]
     text = positive + negative
     check(text, expected)
+    caller = positive.replace('demo::good...', f'{RESEED}...\n  - Stub: {WIPE}')
+    proof = positive.replace('demo::good', EQUIV)
+    check(caller + proof, [RESEED, EQUIV])
+    for bad, names in [(caller, [RESEED]), (caller.replace(WIPE, 'other') + proof, [RESEED, EQUIV]),
+                       (caller + proof + f'  - Stub: {WIPE}\n', [RESEED, EQUIV])]:
+        try:
+            check(bad, names)
+        except ValueError:
+            continue
+        raise ValueError('accepted unverified seed wipe substitution')
     for bad in (positive, negative, text + positive, text.replace(assertion, 'unrelated'),
                 text.replace('1 of', '2 of'), text.replace('0 of 7', '0 of 0'),
                 text.replace('7 failed\n', '7 failed (7 unreachable)\n'), text.replace('SUCCESSFUL', 'FAILED'),
