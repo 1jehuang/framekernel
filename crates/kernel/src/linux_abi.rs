@@ -7424,8 +7424,8 @@ static CONSOLE_CAPTURE: [SpinLock<Option<Vec<u8>>>; mm::CHARGE_DOMAINS] =
     [const { SpinLock::new(None) }; mm::CHARGE_DOMAINS];
 const CONSOLE_CAPTURE_MAX: usize = 64 * 1024;
 
-fn capture_slot() -> &'static SpinLock<Option<Vec<u8>>> {
-    &CONSOLE_CAPTURE[mm::current_domain() as usize]
+fn capture_slot() -> Option<&'static SpinLock<Option<Vec<u8>>>> {
+    CONSOLE_CAPTURE.get(mm::current_domain() as usize)
 }
 
 /// Drop old bytes before appending: a large write must not grow the
@@ -7433,11 +7433,15 @@ fn capture_slot() -> &'static SpinLock<Option<Vec<u8>>> {
 fn append_capture(buf: &mut Vec<u8>, src: &[u8]) {
     let (old, skip) = capture_plan::discard(buf.len(), src.len(), CONSOLE_CAPTURE_MAX);
     buf.drain(..old);
-    buf.extend_from_slice(&src[skip..]);
+    if let Some(suffix) = src.get(skip..) {
+        buf.extend_from_slice(suffix);
+    }
 }
 
 fn console_capture(src: &[u8]) -> bool {
-    let mut cap = capture_slot().lock();
+    // An invalid domain must not redirect tenant output to the UART.
+    let Some(slot) = capture_slot() else { return true };
+    let mut cap = slot.lock();
     let Some(buf) = cap.as_mut() else {
         return false;
     };
@@ -7446,11 +7450,13 @@ fn console_capture(src: &[u8]) -> bool {
 }
 
 pub fn console_capture_begin() {
-    *capture_slot().lock() = Some(Vec::with_capacity(CONSOLE_CAPTURE_MAX));
+    if let Some(slot) = capture_slot() {
+        *slot.lock() = Some(Vec::with_capacity(CONSOLE_CAPTURE_MAX));
+    }
 }
 
 pub fn console_capture_end() -> Vec<u8> {
-    capture_slot().lock().take().unwrap_or_default()
+    capture_slot().and_then(|slot| slot.lock().take()).unwrap_or_default()
 }
 
 #[test]

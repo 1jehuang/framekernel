@@ -251,13 +251,13 @@ fn merge(cpu: usize, regs: UserRegs) -> bool {
 fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
     // Fatal hooks also run on CPUs without leases. Never map an out-of-range
     // CPU onto another CPU's merge flag. Re-read PID after acquiring.
-    let Some(lease) = LEASE.get(cpu) else {
+    let Some((lease, merging)) = LEASE.get(cpu).zip(MERGING.get(cpu)) else {
         return false;
     };
     if lease.leased() == 0 {
         return false;
     }
-    let _merge_guard = MERGING[cpu].try_lock().expect("nested AP lease handback");
+    let _merge_guard = merging.try_lock().expect("nested AP lease handback");
     let pid = lease.leased() as i64;
     if pid == 0 {
         return false;

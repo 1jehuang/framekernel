@@ -91,7 +91,7 @@ for text, clause in (
     (handshake, 'self.held.store(pml4, Ordering::Release); self.pid.store(pid, Ordering::Release);'),
     (handshake, 'pub fn leased(&self) -> u64 { self.pid.load(Ordering::Acquire) }'),
     (lease, 'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);'),
-    (lease, 'let Some(lease) = LEASE.get(cpu) else { return false; }; if lease.leased() == 0 { return false; } let _merge_guard = MERGING[cpu].try_lock().expect("nested AP lease handback"); let pid = lease.leased() as i64; if pid == 0 { return false; } let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed); let epoch = at(&EPOCH, cpu).load(Ordering::Relaxed); let tid = at(&TID, cpu).load(Ordering::Relaxed);'),
+    (lease, 'let Some((lease, merging)) = LEASE.get(cpu).zip(MERGING.get(cpu)) else { return false; }; if lease.leased() == 0 { return false; } let _merge_guard = merging.try_lock().expect("nested AP lease handback"); let pid = lease.leased() as i64; if pid == 0 { return false; } let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed); let epoch = at(&EPOCH, cpu).load(Ordering::Relaxed); let tid = at(&TID, cpu).load(Ordering::Relaxed);'),
 ):
     if text.count(clause) != 1:
         raise SystemExit('review same-AP publication adapter: ' + clause)
