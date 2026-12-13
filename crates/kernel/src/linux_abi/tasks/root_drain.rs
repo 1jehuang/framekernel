@@ -412,3 +412,68 @@ fn admission_needs_both_free_cpu_and_free_thread() {
     assert!(!distinct_record(1, 7, 2, 7));
     assert!(distinct_record(1, 7, 2, 8));
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// One serialized owner lifetime, no external edits. Track the entire image,
+// not just its TID, even if removing a peer moves the tail into its hole.
+spec fn saved<T: Record>(xs: Seq<(usize, T)>, cpu: usize, image: T) -> bool {
+    (exists|i:int| 0 <= i < xs.len() && #[trigger] xs[i] == (cpu, image)) &&
+    (forall|i:int| 0 <= i < xs.len() && (#[trigger] xs[i]).0 == cpu ==> xs[i].1 == image)
+}
+
+proof fn peer_swap<T: Record>(a: Seq<(usize,T)>, b: Seq<(usize,T)>, k: int, cpu: usize, image: T)
+    requires saved(a, cpu, image), 0 <= k < a.len(), a[k].0 != cpu,
+        b.len() + 1 == a.len(),
+        forall|j:int| 0 <= j < b.len() ==> #[trigger] b[j] == if j == k { a.last() } else { a[j] },
+    ensures saved(b, cpu, image),
+{
+    let i = choose|i:int| 0 <= i < a.len() && #[trigger] a[i] == (cpu, image);
+    let dst = if i == b.len() { k } else { i };
+    assert(0 <= dst < b.len());
+    assert(b[dst] == (cpu, image));
+    assert forall|j:int| 0 <= j < b.len() && (#[trigger] b[j]).0 == cpu implies b[j].1 == image by {
+        if j == k { assert(b[j] == a[b.len() as int]); }
+    }
+}
+
+fn restore_after_peers<T: Record>(mut xs: Vec<(usize,T)>, pid: i64, cpu: usize, image: T,
+    peers: &[(usize,u64)]) -> (r: Option<T>)
+    requires forall|j:int| 0 <= j < peers@.len() ==> (#[trigger] peers@[j]).0 != cpu,
+    ensures r == if forall|j:int| 0 <= j < xs@.len() ==>
+        (#[trigger] xs@[j]).0 != cpu && xs@[j].1.id() != image.id() { Some(image) } else { None },
+{
+    let tid = image.saved_tid();
+    if !can_lend(xs.as_slice(), cpu, tid) { return None; }
+    let ghost original = image;
+    let ghost end = xs@.len();
+    append_record(&mut xs, cpu, image);
+    assert(xs@[end as int] == (cpu, original));
+    let mut n = 0usize;
+    while n < peers.len()
+        invariant n <= peers@.len(), saved(xs@, cpu, original), tid == original.id(),
+            forall|j:int| 0 <= j < peers@.len() ==> (#[trigger] peers@[j]).0 != cpu,
+        decreases peers@.len() - n,
+    {
+        let (other, thread) = peers[n];
+        let ghost before = xs@;
+        if let Some(t) = take_record(&mut xs, pid, pid, other, thread) {
+            proof {
+                let k = choose|k:int| 0 <= k < before.len() && #[trigger] before[k] == (other,t) &&
+                    (forall|j:int| 0 <= j < xs@.len() ==> #[trigger] xs@[j] ==
+                        if j == k { before.last() } else { before[j] });
+                peer_swap(before, xs@, k, cpu, original);
+            }
+        }
+        n += 1;
+    }
+    let ghost before = xs@;
+    let result = take_record(&mut xs, pid, pid, cpu, tid);
+    proof {
+        let i = choose|i:int| 0 <= i < before.len() && #[trigger] before[i] == (cpu, original);
+        assert(before[i].1.id() == tid);
+        assert(result.is_some());
+    }
+    result
+}
+}

@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|append_record(&mut xs, cpu, image);|append_record(&mut xs, 0, image);|lease history publishes on the wrong CPU"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|take_record(&mut xs, pid, pid, other, thread)|take_record(&mut xs, pid, pid, cpu, thread)|lease peer consumes tracked image"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|let result = take_record(&mut xs, pid, pid, cpu, tid);|let result = take_record(&mut xs, pid, 0, cpu, tid);|lease history restores to unrelated PID"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|while n < xs.len() {|while n < xs.len() / 2 {|lease admission skips tail collision"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|distinct_record(e.0, e.1.saved_tid(), cpu, tid)|distinct_record(e.0, e.1.saved_tid(), cpu, 0)|lease admission checks thread zero"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|xs.push((cpu, image));|xs.push((0, image));|lease append substitutes CPU zero"
