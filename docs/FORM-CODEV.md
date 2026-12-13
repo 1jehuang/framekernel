@@ -257,3 +257,14 @@ writes. For an overflow read inside a prune, `lemma_mid_prune_overflow`
 separately supplies a later retirement index to `lemma_recache_in_trace`.
 This is root-level bookkeeping: it does not say that a new hardware walk
 observes the new PTE or rule out an older walk completing after the flush.
+
+`DelayedFill.lean` mirrors the local Form experiment at `c31068b` without
+changing the dependency pin. It splits TLB insertion from walk evaluation
+and proves that immediate insertion produces the `xmiss` TLB. It does not
+split individual PTE reads or delay A/D writes. `StackDelayed.lateGlobal`
+(theorem `StackAlias.Publish.lateGlobal`) demonstrates that unchecked late
+insertion restores a writable global mapping after removal and a full flush.
+`ackCancels` proves that this insertion is inert under an explicit assumption:
+completion on the issuing CPU checks a nonwrapping local invalidation epoch.
+This ghost clock specifies cancellation, not a hardware implementation or
+a kernel counter. The experiment does not establish the assumption on x86.

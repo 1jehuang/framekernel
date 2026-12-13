@@ -289,6 +289,19 @@ for m in 's/some (.invalidate c)/some (.invalidate 0)/' 's/| .silent => none/| .
     grep -Fq 'Tactic `decide` proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Form ACK projection rejected $m"
 done
+lake build RkProofs.StackAck RkProofs.DelayedFill RkProofs.WalkEpoch >/dev/null
+late=RkProofs/StackDelayed.lean
+audit=$({ cat "$late"; echo '#print axioms StackAlias.Publish.ackCancels'; echo '#print axioms StackAlias.Publish.lateGlobal'; echo '#print axioms DelayedFill.issued'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'StackAlias.Publish.ackCancels' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+grep -Fx "'StackAlias.Publish.lateGlobal' depends on axioms: [propext]" <<<"$audit"
+grep -Fx "'DelayedFill.issued' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+for pair in 'WalkEpoch:s/s i + 1/s i + 0/' 'DelayedFill:s/now = p.epoch/now ≠ p.epoch/' 'StackDelayed:s/complete removed 1 p/complete removed 0 p/'; do
+    if out=$(sed "${pair#*:}" "RkProofs/${pair%%:*}.lean" | lake env lean --stdin 2>&1); then
+        echo "delayed fill mutant survived: $pair" >&2; exit 1
+    fi
+    grep -Eq 'unsolved goals|Tactic `decide` proved' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Form delayed fill rejected $pair"
+done
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"
