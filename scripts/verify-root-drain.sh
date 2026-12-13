@@ -20,7 +20,7 @@ for clause, count in (
     ('match scan_owner(&s, c) { Some(pid) => (pid, s.life.lease_epoch),', 1),
     ('let domain = admitting_domain(s)?; if !super::root_drain::scan_valid(s.life.lease_epoch, epoch, scan_owner(s, cpu), pid) { return None; } Some(domain)', 1),
     ('let mut s = SCHED.lock(); let domain = revalidate(&s, c, epoch, pid)?; static NEXT: AtomicU64 = AtomicU64::new(1); let serial = reserve(&NEXT)?; let t = p.runnable.remove(i)?; at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);', 1),
-    ('let active = s.life.lease_epoch; let current = s.rq.current_on(cpu); let assigned = at(&ASSIGN, cpu).load(Ordering::Relaxed); let fresh = verdict(assigned, serial, current, pid, tid); let allowed = verdict(active, epoch, current, pid, tid); if let Some((owner, thread)) = current { hal::form_handback::check( [ assigned, serial, pid_word(owner), pid_word(pid), thread, tid, ], fresh, ); hal::form_handback::check( [active, epoch, pid_word(owner), pid_word(pid), thread, tid], allowed, ); } allowed && fresh', 1),
+    ('let active = s.life.lease_epoch; let current = s.rq.current_on(cpu); let assigned = at(&ASSIGN, cpu).load(Ordering::Relaxed); let fresh = verdict(assigned, serial, current, pid, tid); let allowed = verdict(active, epoch, current, pid, tid); if let Some((owner, thread)) = current { hal::form_handback::check_pair( [active, epoch, pid_word(owner), pid_word(pid), thread, tid], allowed, [ assigned, serial, pid_word(owner), pid_word(pid), thread, tid, ], fresh, ); } allowed && fresh', 1),
     ('let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed);', 1),
     ('Some(Handback { serial, epoch, pid, tid, regs, sig, })', 1),
     ('next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) .ok()', 1),

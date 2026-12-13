@@ -8,10 +8,11 @@ unsafe extern "sysv64" {
 }
 
 #[inline]
-pub fn check(words: [u64; 6], expected: bool) {
-    compare(words, expected);
+pub fn check_pair(root: [u64; 6], allowed: bool, assignment: [u64; 6], fresh: bool) {
+    compare(root, allowed);
+    compare(assignment, fresh);
     #[cfg(form_leaf_linked)]
-    if expected {
+    if allowed && fresh {
         use core::sync::atomic::{AtomicBool, Ordering};
         static REPORTED: AtomicBool = AtomicBool::new(false);
         if !REPORTED.load(Ordering::Relaxed) && !REPORTED.swap(true, Ordering::Relaxed) {

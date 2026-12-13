@@ -381,7 +381,9 @@ fn owns_completion(s: &Sched, serial: u64, epoch: u64, cpu: usize, pid: i64, tid
     let fresh = verdict(assigned, serial, current, pid, tid);
     let allowed = verdict(active, epoch, current, pid, tid);
     if let Some((owner, thread)) = current {
-        hal::form_handback::check(
+        hal::form_handback::check_pair(
+            [active, epoch, pid_word(owner), pid_word(pid), thread, tid],
+            allowed,
             [
                 assigned,
                 serial,
@@ -391,10 +393,6 @@ fn owns_completion(s: &Sched, serial: u64, epoch: u64, cpu: usize, pid: i64, tid
                 tid,
             ],
             fresh,
-        );
-        hal::form_handback::check(
-            [active, epoch, pid_word(owner), pid_word(pid), thread, tid],
-            allowed,
         );
     }
     allowed && fresh
