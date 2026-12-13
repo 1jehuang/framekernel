@@ -102,6 +102,14 @@ slot-indexed table view and a fixed physical data snapshot; it does not
 establish the live table contents or cached translations. Actual PTE backing,
 low identity stacks, intervening writes and register provenance remain open.
 
+The Form experiment `PagedAlias` bypasses the unconditional high-address
+shortcut in `xlate` to exercise explicit paging. `StackAlias.afterPair`
+proves first-access translation from arbitrary local cache contents after
+INVLPG on both endpoints, assuming the same PTE conditions. `splitPage`
+exhibits a stale global entry surviving a first-page-only or PCID-only
+flush. These are modeled sequences, not a claim the kernel executes those
+instructions at handback, nor evidence of remote shootdown completion.
+
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,
 not just the parked-map key, alongside CPU and TID. The four-vCPU guest
 exercised the shadow comparison. A failed record search is still a fail-stop

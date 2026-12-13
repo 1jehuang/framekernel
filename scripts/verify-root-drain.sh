@@ -222,6 +222,16 @@ for change in 's/0x11003/0x11007/' 's/0x11003/0x11001/' 's/l.frame + va % 4096/l
     grep -Fq 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Form stack walk rejected $change"
 done
+lake build RkProofs.StackWalk RkProofs.PagedAlias >/dev/null
+lake env lean -DwarningAsError=true RkProofs/PagedAlias.lean
+cache_audit=$({ cat RkProofs/StackInvalidate.lean; echo '#print axioms StackAlias.afterPair'; echo '#print axioms StackAlias.splitPage'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'StackAlias.afterPair' depends on axioms: [propext, Quot.sound]" <<<"$cache_audit"
+grep -Fx "'StackAlias.splitPage' depends on axioms: [propext]" <<<"$cache_audit"
+if out=$(sed 's/invalidate (invalidate stale 0) 1/invalidate (invalidate stale 0) 0/' RkProofs/StackInvalidate.lean | lake env lean --stdin 2>&1); then
+    echo 'repeated first-page invalidation survived' >&2; exit 1
+fi
+grep -iq 'decide.*proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form cache rejected skipped second stack page'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"
