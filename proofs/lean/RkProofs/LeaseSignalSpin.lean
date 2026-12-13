@@ -66,11 +66,12 @@ open FormLang.Sys.Tso FormLang.Sys.Tso.Spin LeaseSpin
 
 open FormLang.Isa (upd)
 private def initial : State :=
-  start [([.cmpxchg 2 0 0 1, .basic (.st 1 1)], id)] (fun _ => 0)
+  start [([.cmpxchg 2 0 0 1, .basic (.st 1 1), .basic (.st 0 0)], id),
+    ([.cmpxchg 2 0 0 1, .cmpxchg 2 0 0 1, .basic (.ld 3 1)], id)] (fun _ => 0)
 private def locked : State :=
-  advance initial 0 ⟨[.basic (.st 1 1)], upd id 2 0, []⟩ (upd initial.hw.mem X 1) .held 0
+  advance initial 0 ⟨[.basic (.st 1 1), .basic (.st 0 0)], upd id 2 0, []⟩ (upd initial.hw.mem X 1) .held 0
 private def issued : State :=
-  advance locked 0 ⟨[], upd id 2 0, [(Y,1)]⟩ locked.hw.mem .held 1
+  advance locked 0 ⟨[.basic (.st 0 0)], upd id 2 0, [(Y,1)]⟩ locked.hw.mem .held 1
 private def sample (n : Nat) : Pair :=
   (⟨(), (), 0, 0⟩, ⟨(), (), BitVec.ofNat 64 n, 0⟩)
 
@@ -86,4 +87,42 @@ theorem buffered_post : Inv initial ∧ Trace sample initial issued [] [.post 1]
   apply Trace.commit (a := []) (b := [.post 1]) acquired (i := 0) rfl (.done _) (by decide)
   · exact Act.write (a := 1) (s := 1) (r := upd id 2 0) (b := []) rfl
   · rfl
+private def released :=
+  advance issued 0 ⟨[], upd id 2 0, [(Y,1),(X,0)]⟩ issued.hw.mem .idle 1
+private def lost :=
+  advance released 1 ⟨[.cmpxchg 2 0 0 1, .basic (.ld 3 1)], upd id 2 1, []⟩ released.hw.mem .idle 1
+private def posted :=
+  advance lost 0 ⟨[], upd id 2 0, [(X,0)]⟩ (upd lost.hw.mem Y 1) .idle 1
+private def free :=
+  advance posted 0 ⟨[], upd id 2 0, []⟩ (upd posted.hw.mem X 0) .idle 1
+private def won :=
+  advance free 1 ⟨[.basic (.ld 3 1)], upd (upd id 2 1) 2 0, []⟩ (upd free.hw.mem X 1) .held 1
+private def observed :=
+  advance won 1 ⟨[], upd (upd (upd id 2 1) 2 0) 3 (load won 1), []⟩ won.hw.mem .held 1
+
+/-- A competing CAS loses while release is buffered. FIFO drains the post
+    first; after retry the peer's actual load instruction sees the bit. -/
+theorem peer_retry : Trace sample initial observed [] [.post 1] ∧
+    lost.pc 1 = .idle ∧ posted.hw.mem X = 1 ∧ posted.hw.mem Y = 1 ∧
+    observed.pc 1 = .held ∧ ready (sample (observed.hw.ths[1].regs 3)) 0 = 1 := by
+  have a : Move issued released := by
+    apply Move.cpu (i := 0) (by decide)
+    exact Act.release (r := upd id 2 0) (a := 0) (s := 0) (b := [(Y,1)]) (by decide) rfl rfl
+  have b : Move released lost := by
+    apply Move.cpu (i := 1) (by decide)
+    exact Act.cas (r := id) (d := 2) (a := 0) (e := 0) (n := 1) (q := .idle) (by decide) rfl rfl rfl
+  have c : Move lost posted := by
+    apply Move.cpu (i := 0) (by decide)
+    exact Act.flush (a := Y) (w := 1)
+  have d : Move posted free := by
+    apply Move.cpu (i := 0) (by decide)
+    exact Act.flush (a := X) (w := 0)
+  have e : Move free won := by
+    apply Move.cpu (i := 1) (by decide)
+    exact Act.cas (r := upd id 2 1) (d := 2) (a := 0) (e := 0) (n := 1) (q := .idle) (by decide) rfl rfl rfl
+  have f : Move won observed := by
+    apply Move.cpu (i := 1) (by decide)
+    exact Act.read (r := upd (upd id 2 1) 2 0) (a := 1) (d := 3) (b := []) rfl
+  refine ⟨?_, rfl, rfl, rfl, rfl, by decide⟩
+  exact ((((((buffered_post.2.1.unchanged a rfl).unchanged b rfl).unchanged c rfl).unchanged d rfl).unchanged e rfl).unchanged f rfl)
 end LeaseSignalSpin

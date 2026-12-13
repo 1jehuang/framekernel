@@ -257,9 +257,10 @@ grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
 lake build RkProofs.LeaseSignalSpin
 spin=RkProofs/LeaseSignalSpin.lean
-axioms=$({ cat "$spin"; printf '\n#print axioms LeaseSignalSpin.%s\n' visible buffered_post; } | lake env lean -DwarningAsError=true --stdin)
+axioms=$({ cat "$spin"; printf '\n#print axioms LeaseSignalSpin.%s\n' visible buffered_post peer_retry; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseSignalSpin.visible' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$axioms"
 grep -Fx "'LeaseSignalSpin.buffered_post' depends on axioms: [propext, Quot.sound]" <<<"$axioms"
+grep -Fx "'LeaseSignalSpin.peer_retry' depends on axioms: [propext, Quot.sound]" <<<"$axioms"
 while IFS=':' read -r mutation signature; do
     if out=$(sed "$mutation" "$spin" | lake env lean --stdin 2>&1); then
         echo "Form signal mutant survived: $mutation" >&2; exit 1
@@ -271,6 +272,8 @@ s/(ps ++ a)/(ps ++ b)/:unsolved goals
 s/load t i/load t 0/:Tactic `rewrite` failed
 s/p.2.pending ||| fault/p.2.pending ||| p.1.pending/:unsolved goals
 s/sample (load issued 0)/sample (issued.hw.mem Y)/:Tactic `decide` proved that the proposition
+s/observed.hw.ths\[1\].regs 3/observed.hw.ths[1].regs 2/:Tactic `decide` proved that the proposition
+s/upd lost.hw.mem Y 1/upd lost.hw.mem X 0/:Type mismatch
 SIGNAL_SPIN
 lake build RkProofs.LeaseClaimSpin RkProofs.LeaseRecordSpin RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 claim=RkProofs/LeaseClaimSpin.lean
