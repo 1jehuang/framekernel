@@ -74,6 +74,10 @@ ALLOWED = {
 
 # Required bodies: (file, impl-or-None, fn, [regexes that must all match]).
 BODIES = [
+    (TLB, None, "publish_then_flush", [r"^\s*extend_scan\(\);\s*publish\(\);\s*flush\(\);\s*$"]),
+    (TLB, None, "register_cpu", [r"publish_then_flush\(\s*\|\| \{\s*NCPUS\.fetch_max\(index as u32 \+ 1, Ordering::SeqCst\);\s*\},\s*\|\| ONLINE\[index\]\.store\(true, Ordering::SeqCst\),"]),
+    (TLB, None, "flush_all_cpus", [r"^\s*flush_all_cpus_scoped\(false\)\s*$"]),
+    (TLB, None, "flush_all_cpus_scoped", [r"hw::flush_all\(\);\s*flush_page_targets\(0, user_only, 0, Kind::Full\)\s*$"]),
     (TLB, None, "register_cpu", [r"hw::irq_off\(\|\| \{\s*hw::flush_all\(\);\s*prune_roots\(index\);\s*\}\);"]),
     (PROTO, None, "prune", [
         r"\A\s*let last = s\.last\(\);\s*let mut snap = \[0u64; SLOTS\];\s*let mut i = 0;\s*"
@@ -93,7 +97,7 @@ BODIES = [
       r"\|\| rootset::holds\(&CpuRoots\(cpu\), self\.root\),\s*\)\s*\Z"]),
     (TLB, "impl Initiator for X86", "publish", [r"^\s*GEN\.publish\(generation\);\s*$"]),
     (TLB, "impl Initiator for X86", "acked", [r"^\s*GEN\.acked\(cpu\)\s*$"]),
-    (TLB, "impl Initiator for X86", "cpus", [r"NCPUS\.load"]),
+    (TLB, "impl Initiator for X86", "cpus", [r"^\s*NCPUS\.load\(Ordering::SeqCst\) as usize\s*$"]),
     (TLB, "impl Initiator for X86", "self_index", [r"^\s*self\.me\s*$"]),
     (TLB, "impl Initiator for X86", "send_ipi", [r"APIC_ID\[cpu\]\.load", r"0x4000 \| TLB_VECTOR as u32"]),
     (TLB, "impl Initiator for X86", "local_flush", [r"plan_local\(hw::caps\(\), va, hw::current_pcid\(\)\)", r"hw::exec\(op\)"]),
@@ -245,6 +249,9 @@ MUTANTS = [
     ("flush_page_targets calls an unproved single round",
      TLB, "let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);",
      "let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);\n    let ok = ok || shootdown(&mut generation, &mut a, va, SPINS);"),
+    ("all CPU flush filters user CPUs", TLB, "    flush_all_cpus_scoped(false)\n", "    flush_all_cpus_scoped(true)\n"),
+    ("scan reads relaxed bound", TLB, "NCPUS.load(Ordering::SeqCst) as usize", "NCPUS.load(Ordering::Relaxed) as usize"),
+    ("enrollment extends scan too late", TLB, "    extend_scan();\n    publish();", "    publish();\n    extend_scan();"),
     ("target user observation loses SC", TLB, "|| USER_CPU[cpu].load(Ordering::SeqCst),", "|| USER_CPU[cpu].load(Ordering::Acquire),"),
     ("target substitutes root zero", TLB, "            self.root,\n            || rootset::holds", "            0,\n            || rootset::holds"),
     ("is_target ignores the root set (mm active set)",

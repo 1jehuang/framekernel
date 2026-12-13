@@ -291,3 +291,15 @@ and a full invalidation finishes or cancels pending references (including
 A/D writes) as well as clearing cached routes. This is a sufficient hardware
 contract, not a proof that hardware or the production coverage predicate
 satisfies it. The Rust queue proof separately enforces the release gate.
+
+`TableCoverage.lean` specializes the drain theorem to unrestricted table
+shootdowns. Both whole-tree and deferred table release use `flush_all_cpus()`;
+leaf-only requests keep their narrower scopes. Enrollment extends the scan
+bound and publishes ONLINE with SeqCst operations, and the initiator reads
+both with SeqCst. `Enrollment.reuse` derives coverage for already registered
+CPUs despite independently sampled bounds and bits, assuming no offlining
+or slot reuse. CPUs with old cached routes or pending references must have
+registered before detachment. Later joiners must initially be safe. Actual
+hardware drain, no reattachment, and projection of successful acknowledgements
+onto the responder trace remain premises. Wider broadcasts can increase
+latency; timeout still prevents table release.

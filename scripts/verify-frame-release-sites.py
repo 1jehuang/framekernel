@@ -230,7 +230,7 @@ def check_premises(src, spans):
         errs.append("RootAt adapter for tlb_retire::LeafRetire missing")
     else:
         body = src[m.end():brace_end(src, m.end() - 1)]
-        if not re.search(r"fn shootdown\(&mut self\) -> bool \{\s*crate::tlb::flush_all_cpus_scoped\(self\.user_root\)\s*\}", body):
+        if not re.search(r"fn shootdown\(&mut self\) -> bool \{\s*crate::tlb::flush_all_cpus\(\)\s*\}", body):
             errs.append("RootAt::shootdown is not exactly the all-CPU flush")
         cl = re.search(r"fn clear\(&mut self\)[^{]*\{(.*?)Ok\(self\.root\)", body, re.S)
         if not cl or "self.root == read_cr3()" not in cl.group(1) or "SERIAL_CHILD.load(Ordering::Acquire) == self.root" not in cl.group(1) or "return Err(" not in cl.group(1):
@@ -259,7 +259,7 @@ def check_premises(src, spans):
         }""",
         "drain_retired": """let (list, n) = crate::tlb_retire::take_pending(&mut RETIRE.lock());
             if n == 0 { return; }
-            let ack = crate::tlb::flush_all_cpus_scoped(true);
+            let ack = crate::tlb::flush_all_cpus();
             if let Some(batch) = crate::tlb_retire::release_batch(&list, n, ack) {
                 for &(t, level) in batch { destroy(&mut Hardware, t, level); }
             } else { LEAKED.fetch_add(n as u64, Ordering::Relaxed); }""",
@@ -383,13 +383,14 @@ MUTANTS = [
     ("stale ticket drawn before the clear",
      "            return None;\n        }\n        let e = {\n            let _g = pt_share_hw::private_path(root, vaddr).ok()?;\n            walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?\n        };\n        Some(super::StaleLeaf {\n            entry: e,\n            root,\n            seq: super::stale_tick(),",
      "            return None;\n        }\n        let t = super::stale_tick();\n        let e = {\n            let _g = pt_share_hw::private_path(root, vaddr).ok()?;\n            walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?\n        };\n        Some(super::StaleLeaf {\n            entry: e,\n            root,\n            seq: t,"),
+    ("table drain filters kernel-only CPUs", "let ack = crate::tlb::flush_all_cpus();", "let ack = crate::tlb::flush_all_cpus_scoped(true);"),
     ("defer_retire loses table level", "enqueue_table(&mut RETIRE.lock(), table, level)", "enqueue_table(&mut RETIRE.lock(), table, 1)"),
     ("drain_retired fabricates successful ack", "release_batch(&list, n, ack)", "release_batch(&list, n, true)"),
     ("drain_retired frees the live queue, not its snapshot",
      "                for &(t, level) in batch {",
      "                for &(t, level) in &RETIRE.lock().0[..n] {"),
     ("drain_retired flushes one page instead of every CPU",
-     "let ack = crate::tlb::flush_all_cpus_scoped(true);",
+     "let ack = crate::tlb::flush_all_cpus();",
      "let ack = crate::tlb::flush_page_scoped(0, true);"),
     ("drain_retired keeps the drained entries queued",
      "crate::tlb_retire::take_pending(&mut RETIRE.lock())",
@@ -398,8 +399,8 @@ MUTANTS = [
      "            if n == 0 {\n                return;\n            }\n",
      "            if n == 0 {\n                return;\n            }\n            for &(t, level) in &list[..n] {\n                destroy(&mut Hardware, t, level);\n            }\n"),
     ("destroy_user_pml4 drops its gate",
-     "        if !crate::tlb_retire::retire_tree(&mut RootAt { root, user_root })? {",
-     "        if !crate::tlb::flush_all_cpus_scoped(user_root) {"),
+     "        if !crate::tlb_retire::retire_tree(&mut RootAt { root })? {",
+     "        if !crate::tlb::flush_all_cpus() {"),
     ("RootAt clear accepts the active root",
      "            if self.root == read_cr3()\n",
      "            if false\n"),
@@ -410,7 +411,7 @@ MUTANTS = [
      "            crate::tlb::note_loaded(pml4_phys & ADDR_MASK);\n",
      ""),
     ("RootAt shootdown skips other CPUs",
-     "            crate::tlb::flush_all_cpus_scoped(self.user_root)\n",
+     "            crate::tlb::flush_all_cpus()\n",
      "            true\n"),
     ("CoW commit frees without retire_replaced",
      "        let (_, release) = crate::tlb_retire::retire_replaced(&mut LeafAt {\n            vaddr,\n            clear: Some(|| install(vaddr)),\n        })?;",

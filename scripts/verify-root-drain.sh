@@ -332,6 +332,17 @@ if out=$(sed 's/if cpu = c then/if cpu ≠ c then/' "$table" | lake env lean --s
 fi
 grep -Fq 'Tactic `decide` proved' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form rejected surviving pending walks and wrong-CPU drain'
+lake build RkProofs.TableDrain >/dev/null
+coverage=RkProofs/TableCoverage.lean
+audit=$({ cat "$coverage"; echo '#print axioms StackAlias.Publish.Enrollment.reuse'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'StackAlias.Publish.Enrollment.reuse' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+for m in 's/max s.bound (i+1)/(i+1)/' 's/then true else s.live j/then true else false/'; do
+    if out=$(sed "$m" "$coverage" | lake env lean --stdin 2>&1); then
+        echo "enrollment mutant survived: $m" >&2; exit 1
+    fi
+    grep -Eq 'Application type mismatch|unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Form enrollment rejected $m"
+done
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"

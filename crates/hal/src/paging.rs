@@ -756,7 +756,6 @@ mod x86_64 {
     /// the full flush of every CPU. Checked by `verify-frame-release-sites.py`.
     struct RootAt {
         root: u64,
-        user_root: bool,
     }
 
     impl crate::tlb_retire::LeafRetire for RootAt {
@@ -778,7 +777,7 @@ mod x86_64 {
         }
 
         fn shootdown(&mut self) -> bool {
-            crate::tlb::flush_all_cpus_scoped(self.user_root)
+            crate::tlb::flush_all_cpus()
         }
     }
 
@@ -789,8 +788,7 @@ mod x86_64 {
         // Paging-structure caches on other CPUs may still reference these
         // tables: free nothing until every CPU acknowledged a full flush
         // issued after the root was found unloaded (Verus `retire_tree`).
-        let user_root = root != crate::tlb::kernel_root() && crate::tlb::kernel_root() != 0;
-        if !crate::tlb_retire::retire_tree(&mut RootAt { root, user_root })? {
+        if !crate::tlb_retire::retire_tree(&mut RootAt { root })? {
             return Err("TLB shootdown not acknowledged; address space leaked");
         }
         // Every CPU dropped all PCIDs' entries above: the PCID may be reused.
@@ -1727,13 +1725,13 @@ mod x86_64 {
         }
 
         /// Free deferred tables after one all-CPU flush. Call with no root
-        /// lock held.
+        /// lock held. Table reuse does not rely on the user-CPU filter.
         pub(in super::super) fn drain_retired() {
             let (list, n) = crate::tlb_retire::take_pending(&mut RETIRE.lock());
             if n == 0 {
                 return;
             }
-            let ack = crate::tlb::flush_all_cpus_scoped(true);
+            let ack = crate::tlb::flush_all_cpus();
             if let Some(batch) = crate::tlb_retire::release_batch(&list, n, ack) {
                 for &(t, level) in batch {
                     destroy(&mut Hardware, t, level);

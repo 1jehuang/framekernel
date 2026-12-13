@@ -426,7 +426,7 @@ use crate::tlb_ack::wants_ipi;
 
 impl Initiator for X86 {
     fn cpus(&self) -> usize {
-        NCPUS.load(Ordering::Acquire) as usize
+        NCPUS.load(Ordering::SeqCst) as usize
     }
     fn self_index(&self) -> usize {
         self.me
@@ -615,7 +615,7 @@ pub fn register_cpu(index: usize, base: u64) {
     }
     publish_then_flush(
         || {
-            NCPUS.fetch_max(index as u32 + 1, Ordering::AcqRel);
+            NCPUS.fetch_max(index as u32 + 1, Ordering::SeqCst);
         },
         || ONLINE[index].store(true, Ordering::SeqCst),
         || {
