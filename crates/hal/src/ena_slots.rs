@@ -332,3 +332,32 @@ pub(crate) fn rx_select(
         _ => None,
     }
 }
+
+/// Consume the next identity before publication. Until a matching reply,
+/// even an ignored error leaves the channel closed to new requests.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    final(next).is_none(),
+    r.is_some() <==> (old(next).is_some() && 0 < old(next).unwrap() <= cap),
+    r.is_some() ==> r == *old(next),
+))]
+pub(crate) fn begin_request(next: &mut Option<u16>, cap: u16) -> Option<u16> {
+    match next.take() {
+        Some(id) if id != 0 && id <= cap => Some(id),
+        _ => None,
+    }
+}
+
+/// Exhaustion disables this channel instead of aliasing an earlier request.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() <==> (0 < issued < cap && reply == issued),
+    r.is_some() ==> r.unwrap() == issued + 1 && r.unwrap() <= cap,
+))]
+pub(crate) fn after_reply(issued: u16, reply: u16, cap: u16) -> Option<u16> {
+    if issued != 0 && issued < cap && reply == issued {
+        Some(issued + 1)
+    } else {
+        None
+    }
+}

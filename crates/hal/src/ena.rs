@@ -1016,13 +1016,13 @@ pub struct Ena {
     mac: [u8; 6],
     aux_pages: AuxPages<PhysFrame>,
     mmio_resp: PhysFrame,
-    mmio_seq: u16,
+    mmio_seq: Option<u16>,
     aq: PhysFrame,
     acq: PhysFrame,
     aenq: PhysFrame,
     aq_tail: RingCursor,
     acq_head: RingCursor,
-    next_cmd_id: u16,
+    next_cmd_id: Option<u16>,
     tx_sq: PhysFrame,
     tx_cq: PhysFrame,
     rx_sq: PhysFrame,
@@ -1121,8 +1121,11 @@ impl Ena {
     /// Readless register read: the device DMAs `{req_id, reg_off, reg_val}` into
     /// `mmio_resp`. Falls back to a direct MMIO read if the device never answers.
     fn rd(&mut self, reg: usize) -> u32 {
-        self.mmio_seq = self.mmio_seq.wrapping_add(1);
-        let seq = self.mmio_seq;
+        // On timeout, never overwrite the response slot again: a late DMA
+        // may still be pending. Direct reads do not use the slot.
+        let Some(seq) = slots::begin_request(&mut self.mmio_seq, u16::MAX) else {
+            return mmio_read32(self.bar0, reg);
+        };
         let resp = crate::phys::ptr::<u32>(self.mmio_resp.addr());
         // SAFETY: `mmio_resp` is a driver-owned zeroed DMA frame; we write the 8-byte
         // response slot at its start before handing the request to the device.
@@ -1136,7 +1139,9 @@ impl Ena {
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 if (w0 >> 16) as usize == reg {
                     // SAFETY: Second word of the same owned 8-byte response slot.
-                    return unsafe { core::ptr::read_volatile(resp.add(1)) };
+                    let value = unsafe { core::ptr::read_volatile(resp.add(1)) };
+                    self.mmio_seq = slots::after_reply(seq, w0 as u16, u16::MAX);
+                    return value;
                 }
                 break;
             }
@@ -1184,8 +1189,8 @@ impl Ena {
         &mut self,
         mut build: impl FnMut(u16, bool) -> AdminEntry,
     ) -> Result<AdminCompletion, &'static str> {
-        let cmd_id = self.next_cmd_id & 0x0fff;
-        self.next_cmd_id = self.next_cmd_id.wrapping_add(1);
+        let cmd_id = slots::begin_request(&mut self.next_cmd_id, 0x0fff)
+            .ok_or("ENA admin channel unresolved or exhausted")?;
         let entry = build(cmd_id, self.aq_tail.phase());
         let diag = (entry[2] as u32) << 24 | (entry[17] as u32) << 8;
         Self::write_bytes(&self.aq, admin_slot_offset(self.aq_tail.counter), &entry);
@@ -1203,6 +1208,9 @@ impl Ena {
                         .store(diag | 0xff << 16, core::sync::atomic::Ordering::Relaxed);
                     return Err("ENA admin completion id mismatch");
                 }
+                // A matching error status is a completed command and may
+                // permit a fallback. Timeout and wrong IDs never do.
+                self.next_cmd_id = slots::after_reply(cmd_id, c.cmd_id, 0x0fff);
                 // Full admin trace (bring-up only issues ~10 commands): opcode,
                 // feature, status, ext status, command dwords 1-5, response dwords 2-5.
                 crate::kprintln!(
@@ -1308,13 +1316,13 @@ impl Ena {
             mac: [0; 6],
             aux_pages: AuxPages::empty(),
             mmio_resp,
-            mmio_seq: 0,
+            mmio_seq: Some(1),
             aq,
             acq,
             aenq,
             aq_tail: RingCursor::new(ADMIN_QUEUE_DEPTH),
             acq_head: RingCursor::new(ADMIN_QUEUE_DEPTH),
-            next_cmd_id: 1,
+            next_cmd_id: Some(1),
             tx_sq,
             tx_cq,
             rx_sq,
@@ -2151,6 +2159,22 @@ mod tests {
                 with_interrupt_route(Ok(route), |addr, data| Ok((addr, data))),
                 Ok(route)
             );
+        }
+    }
+
+    #[test]
+    fn request_ids_never_wrap_or_retry_unresolved_channels() {
+        for cap in [0x0fff, u16::MAX] {
+            let mut next = Some(1);
+            for expected in 1..=cap {
+                let issued = slots::begin_request(&mut next, cap).unwrap();
+                assert_eq!(issued, expected);
+                assert_eq!(slots::begin_request(&mut next, cap), None);
+                let mut mismatch = slots::after_reply(issued, issued ^ 1, cap);
+                assert_eq!(slots::begin_request(&mut mismatch, cap), None);
+                next = slots::after_reply(issued, issued, cap);
+            }
+            assert_eq!(slots::begin_request(&mut next, cap), None);
         }
     }
 

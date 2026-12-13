@@ -52,3 +52,14 @@ if out=$(sed 's/then id else tail/then tail else tail/' "$model" | lean --stdin 
 fi
 grep -Fq 'error: Tactic `decide` proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'ENA RX: rejected duplicate posting after reordered completion'
+
+model=RkProofs/EnaRequest.lean
+audit=$({ cat "$model"; printf '\n#print axioms EnaRequest.history\n#print axioms EnaRequest.stop\n'; } | lean -DwarningAsError=true --stdin)
+grep -Fx "'EnaRequest.history' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+grep -Fx "'EnaRequest.stop' depends on axioms: [propext]" <<<"$audit"
+if out=$(sed 's/else none$/else some i/' "$model" | lean --stdin 2>&1); then
+    echo 'ENA request channel reopened after failure' >&2
+    exit 1
+fi
+grep -Fq 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'ENA request: rejected reuse after failure'

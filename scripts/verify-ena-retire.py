@@ -236,7 +236,11 @@ def normalize(text):
 
 # Entire production bodies: the selected buffer must agree with the grant,
 # address, req_id and bitmap bit; only the SQ write offset uses the tail.
-RX = {
+# The control channels consume the sequence before publication and only
+# re-enable it after checking the completion identity and register/phase.
+ADAPTERS = {
+    'rd': 'd3947173248088cbb7a0f08346853dfca4c04ba5bd7e370834c43499e7a51467',
+    'admin': '6a133905cba2ac1a59bc0c8644a81b52f4377fb11c5e5cafecc5685316c0a6fb',
     'post_rx_buffer': 'a7785f033fa97ecaea81ebc0964e2a5f38453d5740a2187802e67ff4c32c59e7',
     'post_rx': 'f9d54f8732adc014ccadfdf8661518eb2b2f44136852406d771b770c72553e64',
     'receive': '0faacf129c8e37545d85aed27686cbc8d7b89e390c8d3147119db900e6c019d8',
@@ -244,23 +248,31 @@ RX = {
 
 
 def check(source):
-    for name, expected in RX.items():
+    for name, expected in ADAPTERS.items():
         start = source.index('fn ' + name + '(')
         close = '\n}' if name == 'post_rx_buffer' else '\n    }'
         end = source.index(close, start) + len(close)
         if sha256(normalize(source[start:end]).encode()).hexdigest() != expected:
-            raise ValueError(f'review ENA RX adapter: {name}')
+            raise ValueError(f'review ENA adapter: {name}')
     production = normalize(source).partition(normalize('#[cfg(test)] mod tests {'))[0]
     for label, contract in CONTRACTS.items():
         if production.count(normalize(contract)) != 1:
             raise ValueError(f'{label}: expected one exact production contract in {ENA.name}')
     # In particular, no other method may clear the singleton or bypass run().
-    for name, expected in [('INIT_ADMISSION', 2), ('init_admitted', 2), ('InitAdmission', 4)]:
+    for name, expected in [('INIT_ADMISSION', 2), ('init_admitted', 2), ('InitAdmission', 4),
+                           ('next_cmd_id', 4), ('mmio_seq', 4)]:
         if len(re.findall(rf'\b{name}\b', production)) != expected:
             raise ValueError(f'unexpected production references to {name}')
 
 
 def mutants():
+    yield 'self.next_cmd_id = slots::after_reply(cmd_id, c.cmd_id, 0x0fff);', 'self.next_cmd_id = Some(cmd_id);'
+    yield 'if c.cmd_id != cmd_id {', 'if false {'
+    yield 'Err("ENA admin command timed out")', 'self.next_cmd_id = Some(1); Err("timeout")'
+    yield 'slots::begin_request(&mut self.next_cmd_id, 0x0fff)', 'Some(1)'
+    yield 'slots::begin_request(&mut self.mmio_seq, u16::MAX)', 'Some(1)'
+    yield 'if (w0 >> 16) as usize == reg {', 'if true {'
+    yield 'slots::after_reply(seq, w0 as u16, u16::MAX)', 'Some(seq)'
     yield 'let Some(addr) = grant(id)', 'let Some(addr) = grant(slot)'
     yield 'id as u16, tail.phase()', 'slot as u16, tail.phase()'
     yield 'own_set(owned, id);', 'own_set(owned, slot);'
