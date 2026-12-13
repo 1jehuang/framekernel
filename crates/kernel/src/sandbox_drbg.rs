@@ -18,6 +18,14 @@ impl Drop for Drbg {
 }
 
 impl Drbg {
+    #[cfg(kani)]
+    pub(super) fn arbitrary_prior_state() -> Self {
+        Self {
+            key: kani::any(),
+            value: kani::any(),
+        }
+    }
+
     pub(super) fn new(seed: &[u8; 48]) -> Self {
         let mut state = Self {
             key: [0; 32],

@@ -3,19 +3,29 @@
 # (snapshot/RNG/quota/CoW/decoder proofs). Each must VERIFY; exit 1 otherwise.
 # usage: RK_IMAGE=rk-kani scripts/cloud-qemu.sh --mem64 scripts/kani-safety-harnesses.sh
 #   (or locally with cargo-kani installed). Add new harnesses to the lists.
-set -u
+set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
 KERNEL=(
   prove_at_random_is_drawn_entropy
   prove_every_generator_reseeded_after_copy
+  prove_partial_seed_revokes_output
   prove_import_boottime_never_regresses
   prove_parse_sockaddr_total_and_exact
   prove_parse_sockaddr_un_total_and_bounded
   prove_spawn_attempt_conserves_every_path
 )
 HAL=(
+  prove_seed_wipe_preserves_guards
   idle_timer::cost_proofs::cost_bsp_idle_zero_ticks_deadline_met
   prove_cow_break_never_exposes_shared_frame
+  cow_fork_race::prove_cow_break_vs_fork_race
+  cow_fork_race::mutant_cow_install_skips_unshare
+  cow_fork_race::mutant_cow_install_skips_share_recheck
+  prove_cow_break_races_fork_safely
+  prove_cow_break_vs_fork_race_never_writable_shared
+  prove_shm_leaves_never_cow_marked
+  prove_protect_keeps_shm_leaf_shared
+  prove_protect_range_never_makes_shared_leaf_writable
   prove_mem_quota_only_from_boot_only_variable
   prove_coresched_inv_boot
   prove_coresched_inv_step
@@ -24,11 +34,14 @@ HAL=(
   prove_madt_parser_panic_free_and_bounded
   root_table_entries_match_complete_words
 )
+logs=$(mktemp -d "${TMPDIR:-/tmp}/rk-kani-receipt.XXXXXXXX") || exit 1
+echo "Kani receipts: $logs"
 rc=0
 run() { # crate harness...
   local crate=$1; shift; local a=()
   for h in "$@"; do a+=(--harness "$h"); done
-  cargo kani -p "$crate" --lib --output-format terse -Z stubbing "${a[@]}" || rc=1
+  cargo kani -p "$crate" --lib --output-format terse -Z stubbing "${a[@]}" 2>&1 | tee "$logs/$crate.log" || rc=1
+  python3 scripts/check-kani-receipt.py "$logs/$crate.log" "$@" || rc=1
 }
 run kernel "${KERNEL[@]}"
 run hal "${HAL[@]}"

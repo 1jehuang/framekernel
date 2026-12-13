@@ -196,6 +196,19 @@ pub fn hardware_entropy_u64() -> u64 {
 mod proofs {
     use super::*;
 
+    #[kani::proof]
+    #[kani::unwind(49)]
+    fn prove_seed_wipe_preserves_guards() {
+        let mut bytes: [u8; 50] = kani::any();
+        let (left, right) = (bytes[0], bytes[49]);
+        wipe_bytes(&mut bytes[1..49]);
+        assert_eq!(bytes[0], left);
+        assert_eq!(bytes[49], right);
+        for &byte in &bytes[1..49] {
+            assert_eq!(byte, 0);
+        }
+    }
+
     struct Model {
         supported: bool,
         probes: u32,

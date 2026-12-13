@@ -310,15 +310,32 @@ mod tests {
 mod reseed_proofs {
     use super::*;
 
-    /// Structural: over ANY interleaving of the only ways to obtain a
-    /// generator (`from_hardware`, `fork`, `freeze` + `thaw`) and of output
-    /// draws, every generator that exists (and so every one a process can
-    /// hold when it returns to userspace) has mixed at least a full 256 bits
-    /// of hardware entropy since its state was last copied. Privacy plus the
-    /// compile-time `!Clone`/`!Copy` assertion make these the only producers,
-    /// so there is no unreseeded fork/thaw path left to miss.
+    /// Lose any of the six seed draws while replacing an existing key.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(49)]
+    fn prove_partial_seed_revokes_output() {
+        let mut rng = SandboxRng::from_hardware();
+        rng.output = Some(Drbg::arbitrary_prior_state());
+        rng.remaining = kani::any();
+        let missing: usize = kani::any();
+        kani::assume(missing < 6);
+        let mut draws = 0;
+        let result = rng.reset_output(|| {
+            let index = draws;
+            draws += 1;
+            if index == missing { None } else { Some(kani::any()) }
+        });
+        assert!(result.is_none());
+        assert_eq!(draws, missing + 1);
+        assert!(rng.output.is_none());
+        assert_eq!(rng.remaining, 0);
+    }
+
+    /// Four operations on three generators. Count fresh word draws since
+    /// each copy, not entropy quality or successful DRBG instantiation.
+    /// Include the 48-byte seed wipe on failure plus the loop exit check.
+    #[kani::proof]
+    #[kani::unwind(49)]
     fn prove_every_generator_reseeded_after_copy() {
         let mut pool = [
             SandboxRng::from_hardware(),

@@ -5,9 +5,11 @@ the user-memory bytes Linux itself shares on fork (documented below).
 
 Legacy noncryptographic generator arithmetic is proved in Verus (crates/kernel/verus/rng_core.rs:
 reseed_mix injective in fresh entropy) and Kani
-(rng::reseed_proofs::prove_every_generator_reseeded_after_copy: every
-SandboxRng reachable through from_hardware/fork/freeze/thaw has mixed >= 256
-source bits since its last copy). HMAC security and CPU entropy quality are not proved. verify-clone-resync.py pins the reseed in
+(rng::reseed_proofs::prove_every_generator_reseeded_after_copy: four steps
+on three generators check the legacy fresh-word counter). A separate Kani
+harness checks loss of each seed draw revokes an arbitrary prior output key
+and budget. Neither HMAC security nor CPU entropy quality is proved.
+verify-clone-resync.py pins the reseed in
 spawn_child_context_with/execve/capture. This lint closes the remaining
 call-site gaps:
 
