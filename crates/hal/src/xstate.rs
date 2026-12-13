@@ -183,7 +183,11 @@ mod tests {
         assert_eq!(plan_xcr0(ECX & !(1 << 26), 7, 256, 576, 1024), None);
         assert_eq!(plan_xcr0(ECX, 3, 256, 576, 1024), None);
         assert_eq!(plan_xcr0(ECX, 7, 256, 640, 1024), None);
-        assert_eq!(plan_xcr0(ECX, 7, 256, 576, 800), None);
+        assert_eq!(plan_xcr0(ECX, 7, 256, 576, 831), None);
+        assert_eq!(plan_xcr0(ECX, 7, 256, 576, 832), Some(XCR0_MANAGED));
+        for size in [0, 1, 255, 257, 448, u32::MAX] {
+            assert_eq!(plan_xcr0(ECX, 7, size, 576, 1024), None);
+        }
     }
 
     #[test]
@@ -213,6 +217,7 @@ mod proofs {
             assert!(x == 0b111);
             assert!(ecx & (1 << 26) != 0 && ecx & (1 << 28) != 0);
             assert!(d0 & 0b111 == 0b111);
+            assert_eq!(d2a, 256);
             assert!(d2b as usize == 576 && d2b as usize + d2a as usize <= area);
             assert!(XSAVE_HEADER_OFFSET + 64 <= area);
         }

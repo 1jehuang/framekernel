@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/xstate_plan.rs|crates/hal/src/xstate_plan.rs|if d2_eax != 256 {|if d2_eax > 256 {|truncated YMM component admitted"
+  "crates/hal/verus/protect_plan.rs|crates/hal/src/protect_plan.rs|(e \& (FLAG_COW \| COW_GEN_MASK)) \| w,|(e \& (FLAG_COW \| COW_GEN_MASK \| FLAG_COW_W)) \| w,|mprotect retains logical write on CoW"
+  "crates/hal/verus/usercopy_remap.rs|crates/hal/src/usercopy_remap.rs|pending: s.pending.insert(f), ..s|pending: s.pending.insert(f), walked: s.walked.remove(f), ..s|remap forgets pinned walk"
   "crates/hal/verus/form_leaf.rs|crates/hal/src/form_leaf.rs|    addr / 8|    addr / 4|Form shim doubles word index"
   "crates/hal/verus/session_step.rs|crates/hal/src/session_step.rs|current >= 0xffff_ffff_ffff {|current > 0xffff_ffff_ffff {|session exceeds 48-bit core owner"
   "crates/hal/verus/session_step.rs|crates/hal/src/session_step.rs|Some(current + 1)|Some(current)|session ID reused"
