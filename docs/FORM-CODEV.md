@@ -59,6 +59,12 @@ This assumes a coherent reply PID/TID, the wrapper input contracts, a
 reachable record history and a split at the actual selected index. It does
 not establish those premises from Rust locks or prove register payloads.
 
+The production Rust helper `paired_words` has Verus postconditions for all
+12 argument positions and both decision predicates. This discharges the
+shared reply PID/TID requirement at array construction, not the earlier
+runqueue sampling or subsequent compiler register placement. Separate
+hosted Rust and native SysV checks exercise 46,656 boundary tuples each.
+
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,
 not just the parked-map key, alongside CPU and TID. The four-vCPU guest
 exercised the shadow comparison. A failed record search is still a fail-stop

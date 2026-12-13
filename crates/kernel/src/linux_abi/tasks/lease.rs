@@ -451,26 +451,15 @@ fn matches_claim(
     pid: i64,
     tid: u64,
 ) -> bool {
-    use super::root_drain::{owns_completion as verdict, pid_word};
+    use super::root_drain::{owns_completion as verdict, paired_words};
     let active = life.lease_epoch;
     let current = rq.current_on(cpu);
     let assigned = at(&ASSIGN, cpu).load(Ordering::Relaxed);
     let fresh = verdict(assigned, serial, current, pid, tid);
     let allowed = verdict(active, epoch, current, pid, tid);
     if let Some((owner, thread)) = current {
-        hal::form_handback::check_pair(
-            [active, epoch, pid_word(owner), pid_word(pid), thread, tid],
-            allowed,
-            [
-                assigned,
-                serial,
-                pid_word(owner),
-                pid_word(pid),
-                thread,
-                tid,
-            ],
-            fresh,
-        );
+        let (root, assignment) = paired_words(active, epoch, assigned, serial, owner, pid, thread, tid);
+        hal::form_handback::check_pair(root, allowed, assignment, fresh);
     }
     allowed && fresh
 }

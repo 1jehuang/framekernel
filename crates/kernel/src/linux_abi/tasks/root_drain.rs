@@ -154,9 +154,64 @@ pub(super) fn owns_completion(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub(super) open spec fn native_accepts(w: [u64; 6]) -> bool {
+        w[1] != 0 && w[0] == w[1] && w[2] == w[3] && w[4] == w[5]
+    }
+}
+
+/// Encode both occupied-slot calls from one identity sample. The HAL
+/// compares the native returns with the independent Rust decisions.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.0[0] == active, r.0[1] == epoch, r.1[0] == assigned, r.1[1] == serial,
+        r.0[2] == owner as u64, r.0[3] == pid as u64, r.0[4] == thread, r.0[5] == tid,
+        r.1[2] == r.0[2], r.1[3] == r.0[3], r.1[4] == r.0[4], r.1[5] == r.0[5],
+        native_accepts(r.0) == (epoch != 0 && active == epoch && owner == pid && thread == tid),
+        native_accepts(r.1) == (serial != 0 && assigned == serial && owner == pid && thread == tid),
+))]
+pub(super) fn paired_words(
+    active: u64, epoch: u64, assigned: u64, serial: u64,
+    owner: i64, pid: i64, thread: u64, tid: u64,
+) -> ([u64; 6], [u64; 6]) {
+    #[cfg(verus_keep_ghost)]
+    proof! { pid_word_injective(owner, pid); }
+    let saved = pid_word(owner);
+    let reply = pid_word(pid);
+    (
+        [active, epoch, saved, reply, thread, tid],
+        [assigned, serial, saved, reply, thread, tid],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::owns_completion;
+
+    #[test]
+    fn paired_arguments_preserve_identity_and_verdict() {
+        let values = [0, 1, 2, i64::MAX as u64, 1 << 63, u64::MAX];
+        let accepts = |[a, b, c, d, e, f]: [u64; 6]| b != 0 && a == b && c == d && e == f;
+        for mut n in 0..46_656usize {
+            let [active, epoch, owner, pid, thread, tid] = core::array::from_fn(|_| {
+                let word = values[n % values.len()];
+                n /= values.len();
+                word
+            });
+            let (assigned, serial) = (!active, !epoch);
+            let current = Some((owner as i64, thread));
+            let (life, lease) = super::paired_words(
+                active, epoch, assigned, serial, owner as i64, pid as i64, thread, tid,
+            );
+            assert_eq!(life, [active, epoch, owner, pid, thread, tid]);
+            assert_eq!(lease, [assigned, serial, owner, pid, thread, tid]);
+            assert_eq!(accepts(life), owns_completion(active, epoch, current, pid as i64, tid));
+            assert_eq!(accepts(lease), owns_completion(assigned, serial, current, pid as i64, tid));
+        }
+    }
+
 
     #[test]
     fn completion_requires_matching_nonzero_epoch() {
