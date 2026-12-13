@@ -42,6 +42,7 @@ struct RootLifetime {
     lease_epoch: u64,
     root_domain: u8,
     gate_identity: u64,
+    cpu_base_ns: u64,
     base: u64,
     draining: bool,
     ids: crate::pid_space::PidSpace,
@@ -57,6 +58,7 @@ impl RootLifetime {
             lease_epoch: 0,
             root_domain: mm::DEFAULT_DOMAIN,
             gate_identity: hal::percpu::NO_TENANT,
+            cpu_base_ns: 0,
             base: 0,
             draining: false,
             ids: crate::pid_space::PidSpace::new(),
@@ -106,6 +108,7 @@ impl RootLifetime {
         self.base = 0;
         self.root_domain = mm::DEFAULT_DOMAIN;
         self.gate_identity = hal::percpu::NO_TENANT;
+        self.cpu_base_ns = 0;
         self.draining = false;
         true
     }
@@ -789,9 +792,19 @@ pub(super) fn poll_remote_signals(proc: &mut ProcessContext) {
     take_remote_signals(&mut SCHED.lock(), proc);
 }
 
-/// Tenant CPU usage (ns) when the current session started (see
-/// [`session_usage_ns`]).
-static SESSION_CPU_BASE_NS: AtomicU64 = AtomicU64::new(0);
+impl Sched {
+    // Read and charge the same lifetime under the scheduler lock. The
+    // runqueue total is already elapsed time, so use a zero origin.
+    fn usage_at(&mut self, now: u64) -> Option<u64> {
+        self.life.root?;
+        self.rq.charge(now);
+        Some(crate::cpu_acct::charge_step(
+            self.life.cpu_base_ns,
+            0,
+            self.rq.total_cpu_ns(),
+        ))
+    }
+}
 
 /// Tenant `cpu.stat` usage while a session runs: the usage at its start
 /// plus the CPU time every task was charged on any CPU. A global wall-minus
@@ -799,13 +812,7 @@ static SESSION_CPU_BASE_NS: AtomicU64 = AtomicU64::new(0);
 /// can exceed one CPU's wall time). `None` without a session.
 pub(crate) fn session_usage_ns() -> Option<u64> {
     let mut s = SCHED.lock();
-    s.life.root?;
-    s.rq.charge(now_ns());
-    Some(
-        SESSION_CPU_BASE_NS
-            .load(Ordering::Relaxed)
-            .saturating_add(s.rq.total_cpu_ns()),
-    )
+    s.usage_at(now_ns())
 }
 
 /// Adopt the running process as the session root on its first syscall.
@@ -820,10 +827,7 @@ fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
         );
         // Single-CPU usage so far; from here on tasks are charged per CPU.
         let (u, k) = crate::stats::cpu_usage_cycles();
-        SESSION_CPU_BASE_NS.store(
-            crate::clock::tsc_to_ns(u.saturating_add(k)),
-            Ordering::Relaxed,
-        );
+        s.life.cpu_base_ns = crate::clock::tsc_to_ns(u.saturating_add(k));
         proc.task.pml4 = s.life.base;
         proc.task.owns_pml4 = false;
         let k = (proc.pid, 0);
@@ -2819,6 +2823,29 @@ mod reseed_tests {
         b.finish_root_drain(own);
         assert_eq!(b.life.lease_epoch, 0);
         assert!(b.life.snapshots.is_none());
+    }
+
+    #[test]
+    fn cpu_baseline_and_elapsed_are_root_local() {
+        let (mut a, mut b) = (empty_sched(), empty_sched());
+        assert_eq!(a.usage_at(100), None);
+        for s in [&mut a, &mut b] {
+            assert!(s.life.adopt(1, 7, 0x1000));
+            s.rq.enqueue((1, 0));
+            assert_eq!(s.rq.pick_next_on(0, 100), Some((1, 0)));
+        }
+        a.life.cpu_base_ns = u64::MAX - 1;
+        b.life.cpu_base_ns = 42;
+        assert_eq!(a.usage_at(110), Some(u64::MAX));
+        assert_eq!(b.usage_at(110), Some(52));
+        let ticket = a.life.begin_drain(1).unwrap();
+        a.rq.release_on(0, 111);
+        a.finish_root_drain(ticket);
+        assert_eq!(a.usage_at(120), None);
+        assert!(a.life.adopt(1, 7, 0x1000));
+        assert_eq!(a.usage_at(120), Some(0));
+        assert_eq!(b.usage_at(120), Some(62));
+        assert_eq!(b.usage_at(120), Some(62));
     }
 
     #[test]

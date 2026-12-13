@@ -181,3 +181,15 @@ inconclusive about leakage: an allocator may choose different free frames.
 This checks one guest fixture, not a global reuse bound or tenant byte refund.
 
 Run `FEATURES=exit-frame-probe bash scripts/run-qemu.sh` for this allocator-order probe. Ordinary boots do not require reuse within 16 allocations.
+
+### Root CPU samples
+
+`Sched::usage_at` combines the adopted root's baseline with its own runqueue
+charges under the scheduler lock. `cpu_baseline_and_elapsed_are_root_local`
+uses two scheduler instances with equal guest IDs, domain and base address;
+saturating and draining one leaves the peer charging normally. `RootCpu.lean`
+proves peer preservation and reset freshness given correctly attributed,
+linearized samples. `scripts/verify-root-drain.sh` exercises the model and
+Verus arithmetic. The initial wall/kernel cycle counters remain global and
+`cpu.stat` monotonic clamping is per domain, not per root. Concurrent launch
+still needs independent attribution of these measurements.

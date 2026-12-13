@@ -6,6 +6,10 @@ python3 - <<'PY'
 from pathlib import Path
 s = ' '.join(Path('crates/kernel/src/linux_abi/tasks.rs').read_text().split())
 for clause in (
+    'self.cpu_base_ns = 0;',
+    's.life.cpu_base_ns = crate::clock::tsc_to_ns(u.saturating_add(k));',
+    'self.life.root?; self.rq.charge(now); Some(crate::cpu_acct::charge_step( self.life.cpu_base_ns, 0, self.rq.total_cpu_ns(), ))',
+    'pub(crate) fn session_usage_ns() -> Option<u64> { let mut s = SCHED.lock(); s.usage_at(now_ns()) }',
     'assert!( s.life.adopt(proc.pid, mm::current_domain(), paging::active_pml4()), "scheduler root epoch unavailable" );',
     'if root_drain::must_recall(nonpriv, proc.runnable.len(), proc.leased.len()) { let mut scheduler = SCHED.lock(); lease::recall_into(&mut scheduler, proc); if proc.runnable.is_empty() { return FutexWait::Act(SyscallAction::Return(-EAGAIN)); } } let shared = nonpriv && proc.runnable.is_empty();',
     'static NEXT: AtomicU64 = AtomicU64::new(1); let Ok(epoch) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, root_drain::next_serial) else { return false; }; self.lease_epoch = epoch;',
@@ -92,9 +96,19 @@ for text, clause in (
     if text.count(clause) != 1:
         raise SystemExit('review same-AP publication adapter: ' + clause)
 PY
-scripts/verify-verus.sh --roots crates/kernel/verus/root_drain.rs crates/hal/verus/spinlock_plan.rs
+scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,cpu_acct}.rs crates/hal/verus/spinlock_plan.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
+cpu=RkProofs/RootCpu.lean
+lean -DwarningAsError=true "$cpu"
+for change in 's/| .reset => none/| .reset => s/' 's/e.2 else s r/e.2 else none/'; do
+    if out=$(sed "$change" "$cpu" | lean --stdin 2>&1); then
+        echo "root CPU mutant survived: $change" >&2
+        exit 1
+    fi
+    grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Root CPU: rejected $change"
+done
 migration=RkProofs/LeaseMigration.lean
 lean -DwarningAsError=true "$migration"
 if out=$(sed 's/^    else s$/    else { s with pending := none }/' "$migration" | lean --stdin 2>&1); then
