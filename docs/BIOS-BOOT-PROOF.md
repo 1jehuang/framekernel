@@ -26,7 +26,17 @@ QEMU_KVM=0 QEMU_CPU=qemu64,+rdrand,-pdpe1gb ./scripts/run-qemu-bios.sh
 # Separate runtime checks after the verified trampoline:
 RELEASE=1 ./scripts/run-qemu-iommu.sh --bios
 RELEASE=1 ./scripts/run-qemu-amd-iommu.sh --bios
+# One tracked-source build and one disk across all three device configurations:
+./scripts/verify-bios-dma-revision.sh HEAD
 ```
+
+The revision gate compares the disk's `kernel.elf` with the build output,
+checks the linked Lean proof, and boots the same disk with VT-d, AMD-Vi,
+then neither. Each boot uses a fresh NVMe scratch image. A deliberately
+wrong disk digest must fail before launch. With no remapper the gate
+requires an explicit refusal, not just a nonzero exit; a panic is accepted
+only when attributed to that refusal. The archive, hashes, proof log and
+serial logs remain under the printed `target/bios-dma.*` directory.
 
 The plain BIOS runner opts out of mandatory DMA translation for development.
 The two `--bios` gates require translation, a single high-half Multiboot2
