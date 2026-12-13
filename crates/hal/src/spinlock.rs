@@ -4,6 +4,7 @@
 /// Lock-word protocol, Verus-verified (root `crates/hal/verus/spinlock_plan.rs`).
 #[path = "spinlock_plan.rs"]
 pub mod plan;
+use core::marker::PhantomData;
 use plan::{ACQUIRE_EXPECT, ACQUIRE_NEW, INIT_VALUE, RELEASE_VALUE};
 
 use super::sync::{
@@ -80,7 +81,10 @@ impl<T> SpinLock<T> {
             }
         }
         lock_cost(spins);
-        SpinLockGuard { lock: self }
+        SpinLockGuard {
+            lock: self,
+            borrow: PhantomData,
+        }
     }
 
     /// Acquire without spinning; `None` if held.
@@ -93,12 +97,32 @@ impl<T> SpinLock<T> {
                 Ordering::Relaxed,
             )
             .ok()
-            .map(|_| SpinLockGuard { lock: self })
+            .map(|_| SpinLockGuard {
+                lock: self,
+                borrow: PhantomData,
+            })
     }
 }
 
+/// A shared guard exposes `&T` through `Deref`. Unlike the lock itself,
+/// sharing a guard therefore requires a `Sync` payload.
+///
+/// ```
+/// use hal::spinlock::{SpinLock, SpinLockGuard};
+/// fn shared<T: Sync>() {}
+/// fn movable<T: Send>() {}
+/// shared::<SpinLock<core::cell::Cell<u8>>>();
+/// movable::<SpinLockGuard<'static, core::cell::Cell<u8>>>();
+/// shared::<SpinLockGuard<'static, u8>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn shared<T: Sync>() {}
+/// shared::<hal::spinlock::SpinLockGuard<'static, core::cell::Cell<u8>>>();
+/// ```
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    borrow: PhantomData<&'a mut T>,
 }
 
 impl<T> core::ops::Deref for SpinLockGuard<'_, T> {

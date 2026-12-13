@@ -62,7 +62,7 @@ if lease.count('_merge_guard') != 1 or lease.count('MERGING') != 2:
 handshake = ' '.join(Path('crates/kernel/src/lease_handshake.rs').read_text().split())
 spin = ' '.join(Path('crates/hal/src/spinlock.rs').read_text().split())
 for text, clause in (
-    (spin, 'self.locked .compare_exchange( ACQUIRE_EXPECT, ACQUIRE_NEW, Ordering::Acquire, Ordering::Relaxed, ) .ok() .map(|_| SpinLockGuard { lock: self })'),
+    (spin, 'self.locked .compare_exchange( ACQUIRE_EXPECT, ACQUIRE_NEW, Ordering::Acquire, Ordering::Relaxed, ) .ok() .map(|_| SpinLockGuard { lock: self, borrow: PhantomData, })'),
     (spin, 'locked: AtomicBool::new(INIT_VALUE),'),
     (spin, 'while self .locked .compare_exchange_weak( ACQUIRE_EXPECT, ACQUIRE_NEW, Ordering::Acquire, Ordering::Relaxed, ) .is_err()'),
     (spin, "impl<T> Drop for SpinLockGuard<'_, T> { fn drop(&mut self) { self.lock.locked.store(RELEASE_VALUE, Ordering::Release); } }"),
