@@ -493,6 +493,9 @@ pub(crate) fn refine_joint_release(
         crate::dma_pins::bwf(old(pins)@, buckets@, buckets@.len() as usize),
     ensures
         r == ((!was_present || acked) && !crate::dma_pins::pinned(old(pins)@, addr)),
+        (!was_present || acked) && crate::dma_pins::pinned(old(pins)@, addr) ==>
+            enabled(s, Step::Free(t)) && crate::dma_pins::holds(final(pins)@, addr)
+                == (crate::dma_pins::holds(old(pins)@, addr).0, true),
         was_present && !acked ==> final(pins)@ == old(pins)@,
         crate::dma_pins::wf(final(pins)@, hw as int),
         crate::dma_pins::bwf(final(pins)@, buckets@, buckets@.len() as usize),
@@ -626,6 +629,10 @@ pub(crate) fn refine_deferred_retry(
                 && parked_interval(initial, t, trace, false),
     ensures
         !revoked ==> !retry && final(pins)@ == old(pins)@ && final(buckets)@ == old(buckets)@,
+        !retry && crate::dma_pins::holds(old(pins)@, addr).1 ==>
+            crate::dma_pins::holds(final(pins)@, addr).1
+            && crate::dma_pins::holds(final(pins)@, addr).0 + (if revoked { 1nat } else { 0nat })
+                == crate::dma_pins::holds(old(pins)@, addr).0,
         retry <==> revoked && crate::dma_pins::holds(old(pins)@, addr) == (1nat, true),
         forall|a: u64| a != addr ==> crate::dma_pins::holds(final(pins)@, a)
             == crate::dma_pins::holds(old(pins)@, a),
@@ -670,6 +677,48 @@ pub(crate) fn refine_deferred_retry(
         },
         _ => false,
     }
+}
+
+/// Join the CPU and bucket projections of one deferred lifetime. They need
+/// not advance in lockstep. The caller supplies serialization, correspondence
+/// of the initial deferral and final snapshots, and hardware unmap semantics.
+pub(crate) fn refine_drain_history(
+    revoked: bool, addr: u64, pins: &mut [crate::dma_pins::DmaPin], hw: usize,
+    buckets: &mut [u16], Ghost(s): Ghost<St>, Ghost(t): Ghost<nat>,
+    Ghost(g): Ghost<crate::dma_isolation::Dma>, Ghost(h): Ghost<crate::dma_isolation::Dma>,
+    Ghost(initial): Ghost<St>, Ghost(trace): Ghost<Seq<Step>>, Ghost(d): Ghost<u16>,
+    Ghost(states): Ghost<Seq<Seq<crate::dma_pins::DmaPin>>>,
+    Ghost(ops): Ghost<Seq<(u64, Option<bool>)>>,
+) -> (retry: bool)
+    requires
+        reuse_inv(initial, states[0]), enabled(initial, Step::Free(t)), held(initial.pc[t]) == addr,
+        valid(initial, trace), parked_interval(initial, t, trace, false), s == run(initial, trace),
+        reuse_inv(s, old(pins)@), states.len() == ops.len() + 1, states.last() == old(pins)@,
+        crate::dma_pins::holds(states[0], addr).1,
+        crate::dma_pins::drops(ops, addr) < crate::dma_pins::holds(states[0], addr).0,
+        forall|i: int| 0 <= i < ops.len() ==> crate::dma_pins::drain_step(
+            states[i], states[i+1], addr, ops[i].0, ops[i].1),
+        crate::dma_isolation::iso(g), crate::dma_isolation::unmap_post(g, h, d, addr, revoked),
+        crate::dma_pins::wf(old(pins)@, hw as int),
+        crate::dma_pins::bwf(old(pins)@, old(buckets)@, old(buckets)@.len() as usize),
+    ensures
+        forall|i: int| 0 <= i < ops.len() && ops[i].0 == addr ==> ops[i].1 != Some(true),
+        retry <==> revoked && crate::dma_pins::drops(ops, addr) + 1
+            == crate::dma_pins::holds(states[0], addr).0,
+        reuse_inv(s, final(pins)@),
+        !retry ==> crate::dma_pins::holds(final(pins)@, addr).1
+            && crate::dma_pins::holds(final(pins)@, addr).0 + crate::dma_pins::drops(ops, addr)
+                + (if revoked { 1nat } else { 0nat }) == crate::dma_pins::holds(states[0], addr).0,
+        !revoked ==> final(pins)@ == old(pins)@ && final(buckets)@ == old(buckets)@,
+        retry ==> uncached(s, addr) && !s.free.contains(addr)
+            && next(s, Step::Free(t)).free.contains(addr)
+            && !crate::dma_pins::pinned(final(pins)@, addr)
+            && (forall|e: u16| !h.reach.contains((e, addr)))
+            && reuse_inv(next(s, Step::Free(t)), final(pins)@),
+{
+    proof { crate::dma_pins::draining_prefix(states, ops, addr); }
+    refine_deferred_retry(revoked, addr, pins, hw, buckets, Ghost(s), Ghost(t),
+        Ghost(g), Ghost(h), Ghost(initial), Ghost(trace), Ghost(d))
 }
 
 /// Gate premises discharged for the single-leaf paths (`map_4k_borrowed`,

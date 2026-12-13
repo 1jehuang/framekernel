@@ -693,3 +693,44 @@ fn deferred_frame_only_drains() {
     assert_eq!(pin_b(&mut pins, &mut hw, &mut buckets, 0x2000), Pin::Inserted(0));
     assert!(!pins[0].free_deferred);
 }
+
+#[cfg(test)]
+#[test]
+fn colliding_deferred_owners_retry_independently() {
+    // All 20 interleavings of three revocations each, in one bucket.
+    for schedule in (0u32..64).filter(|s| s.count_ones() == 3) {
+        let mut pins = [DmaPin::EMPTY; 2];
+        let mut buckets = [0u16; 1];
+        let mut hw = 0;
+        let addrs = [0x1000, 0x2000];
+        let mut left = [3u32; 2];
+        for addr in addrs {
+            for _ in 0..3 {
+                assert_ne!(pin_b(&mut pins, &mut hw, &mut buckets, addr), Pin::Refused);
+            }
+            assert!(defer_free_b(&mut pins, hw, &buckets, addr));
+        }
+        for step in 0..6 {
+            let i = ((schedule >> step) & 1) as usize;
+            let addr = addrs[i];
+            left[i] -= 1;
+            let expected = if left[i] == 0 {
+                Unpin::Released { deferred: true }
+            } else {
+                Unpin::Held
+            };
+            assert_eq!(unpin_b(&mut pins, hw, &mut buckets, addr), expected);
+            assert_eq!(buckets[0], left.iter().filter(|&&n| n != 0).count() as u16);
+            for (j, frame) in addrs.into_iter().enumerate() {
+                let slot = find_b(&pins, hw, &buckets, frame);
+                assert_eq!(slot.is_some(), left[j] > 0);
+                if let Some(k) = slot {
+                    assert_eq!((pins[k].count, pins[k].free_deferred), (left[j], true));
+                    assert_eq!(pin_b(&mut pins, &mut hw, &mut buckets, frame), Pin::Refused);
+                } else {
+                    assert_eq!(unpin_b(&mut pins, hw, &mut buckets, frame), Unpin::NotPinned);
+                }
+            }
+        }
+    }
+}
