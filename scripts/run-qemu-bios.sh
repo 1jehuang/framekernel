@@ -16,10 +16,17 @@ if [[ ! -f "$ROOT/target/dyn-rootfs.tar" ]]; then
   "$ROOT/scripts/build-dyn-rootfs.sh" >/dev/null
 fi
 dd if="$ROOT/target/dyn-rootfs.tar" of="$NVME_IMG" bs=512 seek=100 conv=notrunc status=none
+# Match UEFI's entropy-capable CPU defaults. An explicit -cpu still wins
+# for tests of the guest's refusal to launch without hardware entropy.
+source "$ROOT/scripts/qemu-cpu-args.sh"
+have_kvm=0
+[[ ! -w /dev/kvm ]] || have_kvm=1
+select_qemu_cpu_args "$have_kvm" ${QEMU_EXTRA_ARGS:-}
 set +e
 # Console-stall kill (300s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
 "$STALL_RUN" "${QEMU_STALL_SECS:-300}" - \
 qemu-system-x86_64 -machine q35 -smp 2 -m 256M -nographic -serial stdio -monitor none \
+  "${CPU_ARGS[@]}" \
   -drive file="$ROOT/target/rust-kernel-bios.img",format=raw,if=ide \
   -drive file="$NVME_IMG",format=raw,if=none,id=nvm \
   -device nvme,serial=rustkernel,drive=nvm \
