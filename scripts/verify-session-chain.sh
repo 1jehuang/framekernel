@@ -20,3 +20,9 @@ if out=$(sed 's/(raw _entry : Nat) := raw/(raw entry : Nat) := selectTenant raw 
 fi
 grep -q 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'AP scope: rejected freezing the session fallback'
+if out=$(sed 's/:= selectTenant issued observed/:= observed/' "$model" | lean --stdin 2>&1); then
+    echo 'global adoption mutant survived' >&2
+    exit 1
+fi
+grep -q 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'BSP to AP: rejected reloading global tenant at adoption'

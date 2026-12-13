@@ -112,4 +112,26 @@ theorem ap_scope (prior during : List Event) (raw : Nat) :
   have valid : 0 < (run 1 prior).1 ∧ (run 1 prior).1 ≤ cap := by omega
   by_cases h : 0 < raw ∧ raw ≤ cap <;> simp [saveOverride, selectTenant, valid, h]
 
+/-- Capture the effective BSP gate, then install that identity on the AP.
+    The publisher can advance both before adoption and before AP entry. -/
+def inheritGate (issued observed : Nat) := selectTenant issued observed
+
+theorem bsp_to_ap (prior beforeAdopt beforeEntry : List Event) :
+    let issued := (run 1 prior).1
+    let observed := (run issued beforeAdopt).1
+    let later := (run observed beforeEntry).1
+    let adopted := inheritGate issued observed
+    adopted = issued ∧ selectTenant (selectTenant adopted 0) later = issued ∧
+      issued ∉ (run observed beforeEntry).2 := by
+  obtain ⟨count, bound, _, _⟩ := from_boot prior
+  obtain ⟨advance, valid, _, _⟩ := history beforeAdopt _ bound
+  obtain ⟨_, _, ordered, _⟩ := history beforeEntry _ valid
+  have h : 0 < (run 1 prior).1 ∧ (run 1 prior).1 ≤ cap := by omega
+  refine ⟨?_, ?_, ?_⟩
+  · simp [inheritGate, selectTenant, h]
+  · simp [inheritGate, selectTenant, h]
+  intro member
+  have lt := (List.pairwise_cons.mp ordered).1 _ member
+  omega
+
 end SessionChain
