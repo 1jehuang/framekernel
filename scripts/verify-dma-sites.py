@@ -136,7 +136,7 @@ def user_claims(raw):
         ('map_4k_borrowed', frame, 'walk::map_4k_in(&mut TenantTables'),
         ('map_4k_shared', frame, 'walk::map_4k_soft_in( &mut TenantTables'),
         ('map_4k_shm', frame, 'walk::map_4k_soft_in( &mut TenantTables'),
-        ('cow_fault', cow, 'core::ptr::copy_nonoverlapping('),
+        ('cow_fault', cow, 'match install(v, e, ne, Some(new.addr()))'),
         ('selftest', scratch, 'walk::map_4k_in(&mut ActiveTables, root, va, pa, PageFlags::USER_RW)'),
     ]
     errors = []

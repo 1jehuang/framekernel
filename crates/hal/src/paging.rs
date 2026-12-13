@@ -1838,7 +1838,11 @@ mod x86_64 {
     }
 
     /// The live level-1 slot mapping `va` in `root` (4 KiB leaves only).
-    fn leaf_slot(root: u64, va: u64) -> Option<&'static core::sync::atomic::AtomicU64> {
+    fn leaf_slot<'a>(
+        _guard: &'a crate::spinlock::SpinLockGuard<'_, ()>,
+        root: u64,
+        va: u64,
+    ) -> Option<&'a core::sync::atomic::AtomicU64> {
         let mut table = root & ADDR_MASK;
         for shift in [39u32, 30, 21] {
             let i = ((va >> shift) & 511) as usize;
@@ -1855,17 +1859,16 @@ mod x86_64 {
             table = e & ADDR_MASK;
         }
         let i = ((va >> 12) & 511) as usize;
-        // SAFETY: as above; the level-1 table stays live while the active root
-        // maps it (tables of a live root are only freed at teardown, after the
-        // root stopped being active everywhere).
+        // SAFETY: the caller holds this root's path lock. The returned
+        // borrow ends before a peer can detach the level-1 table.
         Some(unsafe {
             core::sync::atomic::AtomicU64::from_ptr(crate::phys::ptr::<u64>(table).add(i))
         })
     }
 
     /// Break fork CoW on a write fault at `va` in the active address space.
-    /// Lock-free: the leaf is replaced with a compare-exchange, so a racing
-    /// fault or fork on another CPU makes this attempt retry, never double-map.
+    /// Rewalk under the root lock after allocation; never retain a table
+    /// borrow across a shootdown, allocation or retry.
     pub fn cow_fault(va: u64) -> CowFault {
         let root = read_cr3();
         if fork_mapping_locked(root) || !(crate::uaccess::USER_MIN..1u64 << 47).contains(&va) {
@@ -1886,18 +1889,32 @@ mod x86_64 {
                 CowFault::NoMemory
             };
         }
-        let Some(slot) = leaf_slot(root, va) else {
-            return CowFault::NotCow;
-        };
-        // Install a leaf only while the path is still private to `root` and
-        // still leads to `slot` (a racing fork may have re-shared it).
-        // `None`: the path changed, let the access fault again.
-        let install = |v: u64, e: u64, ne: u64| -> Option<bool> {
-            let _g = pt_share_hw::lock(root);
-            if pt_share_hw::make_path_private(root, v).is_err()
-                || !leaf_slot(root, v).is_some_and(|s| core::ptr::eq(s, slot))
-            {
-                return None;
+        // The initial observation is only a proposal. A peer can unmap the
+        // source before allocation finishes. Read its bytes only after a
+        // fresh private walk, under the same guard as the installing CAS.
+        let install = |v: u64, e: u64, ne: u64, fresh: Option<u64>| -> Option<bool> {
+            let guard = pt_share_hw::private_path(root, v).ok()?;
+            let slot = leaf_slot(&guard, root, v)?;
+            if slot.load(Ordering::Acquire) != e {
+                return Some(false);
+            }
+            let old = e & ADDR_MASK;
+            if let Some(dst) = fresh {
+                if crate::tlb::stale_possible() {
+                    return None;
+                }
+                // SAFETY: the current leaf owns the old frame throughout
+                // this guarded copy. The destination is charged, claimed,
+                // distinct and unpublished. Both are direct-mapped pages.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        crate::phys::ptr::<u8>(old) as *const u8,
+                        crate::phys::ptr::<u8>(dst),
+                        PAGE_SIZE as usize,
+                    )
+                };
+            } else if crate::cowref::is_shared(old) {
+                return Some(false);
             }
             Some(
                 slot.compare_exchange(e, ne, Ordering::AcqRel, Ordering::Acquire)
@@ -1905,10 +1922,16 @@ mod x86_64 {
             )
         };
         loop {
-            let e = slot.load(Ordering::Acquire);
-            let old = e & ADDR_MASK;
-            // `cowref::is_shared` is read only for CoW leaves (as before).
-            let shared = e & FLAG_COW != 0 && crate::cowref::is_shared(old);
+            let (e, old, shared) = {
+                let guard = pt_share_hw::lock(root);
+                let Some(slot) = leaf_slot(&guard, root, va) else {
+                    return CowFault::NotCow;
+                };
+                let e = slot.load(Ordering::Acquire);
+                let old = e & ADDR_MASK;
+                let shared = e & FLAG_COW != 0 && crate::cowref::is_shared(old);
+                (e, old, shared)
+            };
             match cow_break_step(e, shared) {
                 CowStep::AlreadyWritable => {
                     // Already broken by another CPU: a stale read-only TLB entry.
@@ -1920,7 +1943,7 @@ mod x86_64 {
                 CowStep::InPlace(ne) => {
                     // Sole mapping left: re-enable W in place. Upgrading needs only
                     // a local invalidation (other CPUs refault and see W).
-                    match install(va, e, ne) {
+                    match install(va, e, ne, None) {
                         Some(true) => {
                             flush_local(va);
                             return CowFault::Resolved;
@@ -1951,22 +1974,12 @@ mod x86_64 {
                 mm::dealloc_frame(new);
                 return CowFault::NoMemory;
             }
-            // SAFETY: `old` is a live user frame (this leaf holds a reference)
-            // and `new` a distinct, freshly allocated, unpublished frame; the
-            // kernel direct map covers all RAM.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    crate::phys::ptr::<u8>(old) as *const u8,
-                    crate::phys::ptr::<u8>(new.addr()),
-                    PAGE_SIZE as usize,
-                )
-            };
             let ne = cow_break_entry(e, new.addr());
             // Install `ne` in place of `e` (the clear), then shoot down `va`
             // and drop this mapping's reference on `old` only once every CPU
             // acknowledged; otherwise leak it (Verus `retire_replaced`).
             let mut raced = false;
-            match cow_break_commit(va, old, |v| match install(v, e, ne) {
+            match cow_break_commit(va, old, |v| match install(v, e, ne, Some(new.addr())) {
                 Some(true) => Ok(e),
                 lost => {
                     raced = lost.is_some();

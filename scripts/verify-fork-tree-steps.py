@@ -53,14 +53,14 @@ STEPS = [
      "lemma_share_slot"),
     ("share_tree", "m.set(dst, i, n);",
      ["let n = crate::pt_share::shared_link(e);", "Ok(()) => {"], "lemma_share_slot"),
-    ("cow_fault", "match install(va, e, ne) {",
+    ("cow_fault", "match install(va, e, ne, None) {",
      ["match cow_break_step(e, shared) {", "CowStep::InPlace(ne) =>",
       "let shared = e & FLAG_COW != 0 && crate::cowref::is_shared(old);"], "lemma_break_in_place"),
-    ("cow_fault", "match install(v, e, ne) {",
+    ("cow_fault", "match install(v, e, ne, Some(new.addr())) {",
      ["let ne = cow_break_entry(e, new.addr());", "match cow_break_commit(va, old,", "mm::alloc_frame_charged()"],
      "lemma_break_copy"),
     ("cow_fault", "slot.compare_exchange(e, ne, Ordering::AcqRel, Ordering::Acquire)",
-     ["make_path_private(root, v).is_err()"], "install: the CAS both cow_fault steps use"),
+     ["let guard = pt_share_hw::private_path(root, v).ok()?;"], "install: the CAS both cow_fault steps use"),
 ]
 # Not modelled yet (cow_ledger_model "Still open"): listed so a new site fails.
 OPEN = [
@@ -155,9 +155,23 @@ def check(src):
             }
             let new = match mm::alloc_frame_charged() {""")
             code = compact(text)
-            copy = "core::ptr::copy_nonoverlapping("
-            if code.count(guard) != 1 or code.count(copy) != 1 or code.index(guard) > code.index(copy):
+            call = "matchinstall(v,e,ne,Some(new.addr()))"
+            if code.count(guard) != 1 or code.count(call) != 1 or code.index(guard) > code.index(call):
                 errs.append("cow_fault: require acknowledged, still-clean recovery before copying")
+            locked = compact("""let guard = pt_share_hw::private_path(root, v).ok()?;
+                let slot = leaf_slot(&guard, root, v)?;
+                if slot.load(Ordering::Acquire) != e { return Some(false); }
+                let old = e & ADDR_MASK;
+                if let Some(dst) = fresh {
+                    if crate::tlb::stale_possible() { return None; }
+                    unsafe { core::ptr::copy_nonoverlapping(
+                        crate::phys::ptr::<u8>(old) as *const u8,
+                        crate::phys::ptr::<u8>(dst), PAGE_SIZE as usize,
+                    ) };
+                } else if crate::cowref::is_shared(old) { return Some(false); }
+                Some(slot.compare_exchange(e, ne, Ordering::AcqRel, Ordering::Acquire).is_ok(),)""")
+            if code.count(locked) != 1 or code.count("core::ptr::copy_nonoverlapping(") != 1:
+                errs.append("cow_fault: expected locked source revalidation through copy and CAS")
     for n, r in enumerate(rows):
         if used[n] == 0:
             errs.append(f"stale row: {r[0]}: {r[1]}")
@@ -165,6 +179,10 @@ def check(src):
 
 
 MUTANTS = [
+    ("if slot.load(Ordering::Acquire) != e {", "if false {", "copy after source replacement"),
+    ("if let Some(dst) = fresh {", "if let Some(dst) = fresh { drop(guard);", "unlock before source copy"),
+    ("} else if crate::cowref::is_shared(old) {", "} else if false {", "in-place after racing share"),
+    ("match install(v, e, ne, Some(new.addr()))", "match install(v, e, ne, Some(old))", "wrong copy destination"),
     ("recovered_for_copy(acknowledged, crate::tlb::stale_possible())", "recovered_for_copy(acknowledged, false)", "lost post-flush observation"),
     ("recovered_for_copy(acknowledged, crate::tlb::stale_possible())", "recovered_for_copy(true, crate::tlb::stale_possible())", "substituted recovery ACK"),
     ("if !m.cow_share(c & ADDRESS) {", "if false {", "push-down duplicates a child without taking its reference"),
