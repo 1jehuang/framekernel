@@ -2,7 +2,8 @@
 //! `HELD`).
 //!
 //! The production protocol `kernel/src/lease_handshake.rs` is
-//! path-included. The model drives it in the order
+//! path-included alongside the production `root_drain` record helpers.
+//! The model drives them in the order
 //! `linux_abi::tasks::lease` uses:
 //!
 //! * a lessee CPU publishes a lease under the dock and `SCHED`, runs on the
@@ -34,8 +35,12 @@ pub mod sync {
 }
 
 #[cfg(test)]
+use super::root_drain;
+
+#[cfg(test)]
 mod tests {
     use super::lease_handshake::{Lease, Merge};
+    use super::root_drain;
     use shuttle::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
     use shuttle::sync::{Arc, Mutex};
     use shuttle::thread;
@@ -58,13 +63,21 @@ mod tests {
     /// Lessee CPUs (each leasing a sibling thread of the same process).
     const N: usize = 2;
 
+    struct SavedThread(u64);
+
+    impl root_drain::Record for SavedThread {
+        fn saved_tid(&self) -> u64 {
+            self.0
+        }
+    }
+
     struct World {
         lease: [Lease; N],
         /// Owner process dock (the process context lock).
         dock: Mutex<()>,
         /// Projection of one owner's saved records in the SCHED window.
         /// This adds no lock or scheduling point to the handshake.
-        sched: Mutex<Vec<(usize, u64)>>,
+        sched: Mutex<Vec<(usize, SavedThread)>>,
         /// Each lessee CPU is on the leased root.
         on_root: [AtomicBool; N],
         // Diagnostic edges for the blocking-hand-back mutant only.
@@ -79,13 +92,12 @@ mod tests {
         reclaimed: [AtomicU64; N],
     }
 
-    fn restore(records: &mut Vec<(usize, u64)>, cpu: usize, tid: u64) {
-        let index = records
-            .iter()
-            .position(|r| *r == (cpu, tid))
+    fn restore(records: &mut Vec<(usize, SavedThread)>, cpu: usize, tid: u64) {
+        // Both the owner and the returning lease belong to the one modeled PID.
+        let saved = root_drain::take_record(records, PID as i64, PID as i64, cpu, tid)
             .expect("missing lease record");
-        records.swap_remove(index);
-        assert!(!records.iter().any(|&(c, t)| c == cpu || t == tid));
+        assert_eq!(saved.0, tid);
+        assert!(!records.iter().any(|(c, t)| *c == cpu || t.0 == tid));
     }
 
     fn lessee(w: &World, m: Mut, i: usize) {
@@ -98,8 +110,10 @@ mod tests {
                 if w.freed.load(SeqCst) {
                     return;
                 }
+                let tid = 42 + i as u64;
+                assert!(root_drain::can_lend(&records, i, tid));
                 if !m.omit_record {
-                    records.push((i, 42 + i as u64));
+                    root_drain::append_record(&mut records, i, SavedThread(tid));
                 }
                 if !m.publish_late && !m.after_sched {
                     w.lease[i].publish(PID, ROOT);

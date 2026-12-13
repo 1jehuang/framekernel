@@ -18,7 +18,9 @@
 #                    no lost update (load/store mutant caught)
 #   kernel_lease     kernel/src/lease_handshake.rs THREAD-SMP reclaim
 #                    WANT/SLOT/HELD: no CPU on a root once it is freed, no
-#                    lost image, no deadlock with or without dock (5 mutants)
+#                    lost image, no deadlock with or without dock (7 mutants)
+#   kernel_lease_signals DFS of mask decision, post, clear, and handback
+#                    under a modeled dock with production record helpers (4 mutants)
 #   loom_orderings   weak-memory check of the production GenCells and lease
 #                    handshake orderings (Relaxed model side, so only the
 #                    production edges order anything); 7 ordering mutants in

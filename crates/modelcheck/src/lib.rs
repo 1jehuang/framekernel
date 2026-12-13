@@ -17,6 +17,12 @@ pub mod kernel_freeze;
 pub mod kernel_futex;
 pub mod kernel_idle_kick;
 pub mod kernel_lease;
+#[cfg(test)]
+mod kernel_lease_signals;
+#[cfg(test)]
+#[allow(dead_code, unexpected_cfgs)]
+#[path = "../../kernel/src/linux_abi/tasks/root_drain.rs"]
+mod root_drain;
 pub mod kernel_objledger;
 pub mod kernel_poll_keyed;
 pub mod kernel_runq;
