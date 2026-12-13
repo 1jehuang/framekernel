@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|None => return None,|None => return Some(true),|ENA unavailable poll accepted"
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|Some(true) => return Some(true),|Some(true) => return Some(false),|ENA lost matching status"
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|match status_match(s.sample(), mask, set) {|match status_match(s.sample(), mask, !set) {|ENA polls opposite transition"
   "crates/kernel/verus/capture_plan.rs|crates/kernel/src/linux_abi/capture_plan.rs|(used, incoming - limit)|(used, 0)|console retains oversized tenant write"
   "crates/kernel/verus/capture_plan.rs|crates/kernel/src/linux_abi/capture_plan.rs|let room = limit - incoming;|let room = limit;|console retains stale prefix"
   "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|charge_step(0, idle, kernel)|charge_step(0, 0, kernel)|raw CPU billing includes idle time"

@@ -28,6 +28,61 @@ pub(crate) fn status_match(status: u32, mask: u32, set: bool) -> Option<bool> {
     Some((status & mask != 0) == set)
 }
 
+/// Ordered MMIO adapter. No assumption of eventual readiness.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) trait StatusSource {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        uninterp spec fn calls(&self) -> nat;
+        uninterp spec fn stream(&self) -> spec_fn(int) -> u32;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+        final(self).calls() == old(self).calls() + 1,
+        final(self).stream() == old(self).stream(),
+        r == (old(self).stream())(old(self).calls() as int),
+    ))]
+    fn sample(&mut self) -> u32;
+}
+
+/// None means unavailable. Some(false) means the whole budget expired.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    old(s).calls() <= final(s).calls() <= old(s).calls() + limit,
+    final(s).stream() == old(s).stream(),
+    forall|i:int| old(s).calls() <= i < final(s).calls()-1 ==>
+        (#[trigger] (old(s).stream())(i)) != u32::MAX &&
+        (((old(s).stream())(i) & mask) != 0) != set,
+    if final(s).calls() > old(s).calls() && (old(s).stream())(final(s).calls()-1) == u32::MAX {
+        r == None::<bool>
+    } else if final(s).calls() > old(s).calls() &&
+        (((old(s).stream())(final(s).calls()-1) & mask) != 0) == set {
+        r == Some(true)
+    } else {
+        final(s).calls() == old(s).calls() + limit && r == Some(false)
+    },
+))]
+pub(crate) fn poll<S: StatusSource>(s: &mut S, mask: u32, set: bool, limit: u32) -> Option<bool> {
+    let mut n = 0u32;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        n <= limit, s.calls() == old(s).calls() + n,
+        s.stream() == old(s).stream(),
+        forall|i:int| old(s).calls() <= i < s.calls() ==>
+            (#[trigger] (old(s).stream())(i)) != u32::MAX &&
+            (((old(s).stream())(i) & mask) != 0) != set,
+        decreases limit - n,
+    ))]
+    while n < limit {
+        match status_match(s.sample(), mask, set) {
+            None => return None,
+            Some(true) => return Some(true),
+            Some(false) => {}
+        }
+        n += 1;
+        #[cfg(not(verus_keep_ghost))]
+        core::hint::spin_loop();
+    }
+    Some(false)
+}
+
 /// Once revoked, retain a probe frame until its slot and the TX ring are clear.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (!slot_owned && inflight == 0)))]

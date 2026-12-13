@@ -15,20 +15,23 @@ RINGS = ('aq', 'acq', 'aenq', 'tx_sq', 'tx_cq', 'rx_sq', 'rx_cq', 'mmio_resp')
 AUX = ('host', 'rss_get', 'rss_set', 'probe')
 
 CONTRACTS = {
-    'poll_status': '''fn poll_status(
+    'poll_status': '''impl<F: FnMut() -> u32> slots::StatusSource for F {
+    fn sample(&mut self) -> u32 {
+        self()
+    }
+}
+
+fn poll_status(
     mut read: impl FnMut() -> u32,
     mask: u32,
     set: bool,
     limit: u32,
 ) -> Result<(), &'static str> {
-    for _ in 0..limit {
-        match slots::status_match(read(), mask, set) {
-            None => return Err("ENA device status unavailable"),
-            Some(true) => return Ok(()),
-            Some(false) => core::hint::spin_loop(),
-        }
+    match slots::poll(&mut read, mask, set, limit) {
+        None => Err("ENA device status unavailable"),
+        Some(true) => Ok(()),
+        Some(false) => Err("ENA device status timeout"),
     }
-    Err("ENA device status timeout")
 }''',
     'reset_sequence': '''fn reset_sequence<T>(
     dev: &mut T,
@@ -138,7 +141,9 @@ def check(source):
 
 def mutants():
     yield 'started.is_ok() && poll_status', 'started.is_ok() || poll_status'
-    yield 'None => return Err("ENA device status unavailable")', 'None => return Ok(())'
+    yield 'None => Err("ENA device status unavailable")', 'None => Ok(())'
+    yield 'Some(false) => Err("ENA device status timeout")', 'Some(false) => Ok(())'
+    yield 'slots::poll(&mut read, mask, set, limit)', 'slots::poll(&mut read, mask, !set, limit)'
     yield 'drive(dev, 0);', ''
     yield '|nic| nic.rd(REG_DEV_STS)', '|nic| nic.rd(REG_DEV_CTL)'
     yield 'self.reset_device()', 'true'

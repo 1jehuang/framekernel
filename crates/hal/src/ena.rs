@@ -777,20 +777,23 @@ fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
     frames[i / BUFS_PER_FRAME].addr() + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
 }
 
+impl<F: FnMut() -> u32> slots::StatusSource for F {
+    fn sample(&mut self) -> u32 {
+        self()
+    }
+}
+
 fn poll_status(
     mut read: impl FnMut() -> u32,
     mask: u32,
     set: bool,
     limit: u32,
 ) -> Result<(), &'static str> {
-    for _ in 0..limit {
-        match slots::status_match(read(), mask, set) {
-            None => return Err("ENA device status unavailable"),
-            Some(true) => return Ok(()),
-            Some(false) => core::hint::spin_loop(),
-        }
+    match slots::poll(&mut read, mask, set, limit) {
+        None => Err("ENA device status unavailable"),
+        Some(true) => Ok(()),
+        Some(false) => Err("ENA device status timeout"),
     }
-    Err("ENA device status timeout")
 }
 
 // Always deassert reset, even when its start could not be observed.
@@ -1845,6 +1848,24 @@ pub fn stale_probe_verdict(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_poll_stops_at_first_decisive_read() {
+        for set in [false, true] {
+            let yes = u32::from(set);
+            let no = 1 - yes;
+            for (samples, limit, expected, count) in [
+                ([yes, no, no], 0, Err("ENA device status timeout"), 0),
+                ([no, no, yes], 2, Err("ENA device status timeout"), 2),
+                ([no, yes, u32::MAX], 2, Ok(()), 2),
+                ([no, u32::MAX, yes], 3, Err("ENA device status unavailable"), 2),
+            ] {
+                let mut reads = samples.into_iter();
+                assert_eq!(poll_status(|| reads.next().unwrap(), 1, set, limit), expected);
+                assert_eq!(3 - reads.len(), count);
+            }
+        }
+    }
+
     #[test]
     fn reset_requires_two_valid_observations_in_order() {
         const BUSY: u32 = DEV_STS_RESET_IN_PROGRESS;

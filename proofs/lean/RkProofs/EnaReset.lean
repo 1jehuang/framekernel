@@ -1,8 +1,9 @@
 /-! Observation model of `Ena::drop` in `crates/hal/src/ena.rs`.
 The two lists supply successive RESET_IN_PROGRESS bits after asserting and
 clearing RESET respectively. Clearing occurs even on start timeout. Each
-`poll_status` gets fresh fuel (200000 in Rust). Each list models only
-the valid prefix before the first invalid read (u32::MAX) in its phase.
+`poll_status` gets fresh fuel (200000 in Rust). Raw traces use `none` for
+an unavailable read (u32::MAX). Boolean lists model only the valid prefix
+before the first such read in each phase.
 Exhaustion without a match fails closed.
 
 Assumptions for interpreting these decisions as safe retirement: submission
@@ -55,5 +56,34 @@ def reuse : Bool :=
 theorem reuse_iff : reuse n start finish pinned revoked = true ↔
     (true ∈ start.take n ∧ false ∈ finish.take n) ∧ (pinned = false ∨ revoked = true) := by
   cases pinned <;> simp [reuse, reset_iff]
+
+/-- Discard the first unavailable read and everything after it. -/
+def validPrefix : List (Option Bool) → List Bool
+  | [] | none :: _ => []
+  | some b :: bs => b :: validPrefix bs
+
+def pollRaw (want : Bool) : Nat → List (Option Bool) → Bool
+  | 0, _ => false
+  | _ + 1, [] => false
+  | _ + 1, none :: _ => false
+  | n + 1, some b :: bs => if b == want then true else pollRaw want n bs
+
+theorem pollRaw_eq_poll (want : Bool) (fuel : Nat) (xs : List (Option Bool)) :
+    pollRaw want fuel xs = poll want fuel (validPrefix xs) := by
+  induction fuel generalizing xs with
+  | zero => rfl
+  | succ fuel ih =>
+    cases xs with
+    | nil => rfl
+    | cons x xs => cases x <;> simp [pollRaw, validPrefix, poll, ih]
+
+/-- Each phase has its own budget and unavailable-read boundary. -/
+theorem resetRaw_iff (rawStart rawFinish : List (Option Bool)) :
+    (pollRaw true n rawStart && pollRaw false n rawFinish) = true ↔
+      true ∈ (validPrefix rawStart).take n ∧ false ∈ (validPrefix rawFinish).take n := by
+  rw [pollRaw_eq_poll, pollRaw_eq_poll]
+  exact reset_iff n (validPrefix rawStart) (validPrefix rawFinish)
+
+example : pollRaw true 2 [none, some true] = false := by decide
 
 end EnaReset

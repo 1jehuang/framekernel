@@ -10,6 +10,12 @@ if out=$(sed 's/poll true n start && poll false n finish/poll true n start || po
 fi
 grep -q 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Lean rejected one-phase reset acknowledgement'
+if out=$(sed 's/_ + 1, none :: _ => false/n + 1, none :: bs => pollRaw want n bs/' "$model" | lean --stdin 2>&1); then
+    echo 'poll skipped unavailable status' >&2
+    exit 1
+fi
+grep -q 'case succ.cons.none' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Lean rejected continuing past unavailable status'
 
 # Model the same sticky CAS pinned by the production wiring checker.
 python3 ../../scripts/verify-ena-retire.py --selftest
