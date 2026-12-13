@@ -96,12 +96,21 @@ INIT_PREFIX = """fn init_with(dev: &PciDevice, want_irq: bool) -> Result<Self, &
         }
     }"""
 CONTRACTS = (
+    """impl ControllerClaim {
+        fn acquire(dev: &PciDevice) -> Result<Self, &'static str> {
+            let (word, mask) = super::plan::claim_slot(dev.bus, dev.dev, dev.func)
+                .ok_or("invalid NVMe PCI function")?;
+            if CLAIMED[word].fetch_or(mask, Ordering::Acquire) & mask != 0 {
+                return Err("NVMe function owned or quarantined");
+            }
+            Ok(Self { word, mask })
+        }
+    }""",
     """impl Drop for ControllerClaim {
-    fn drop(&mut self) {
-        CLAIMED[usize::from(self.0 / 64)]
-            .fetch_and(!(1u64 << (self.0 % 64)), Ordering::Release);
-    }
-}""",
+        fn drop(&mut self) {
+            CLAIMED[self.word].fetch_and(!self.mask, Ordering::Release);
+        }
+    }""",
     """fn release_frame(dev: &PciDevice, r: crate::dev_retire::Retire, f: PhysFrame) -> bool {
     let pinned = mm::is_dma_pinned(f.addr());
     let revoked = pinned
@@ -255,6 +264,12 @@ def check(source):
 
 
 def mutations():
+    yield 'claim_slot(dev.bus, dev.dev, dev.func)', 'claim_slot(dev.bus, dev.dev, 0)'
+    yield 'CLAIMED[word]', 'CLAIMED[0]'
+    yield 'Ordering::Acquire', 'Ordering::Relaxed'
+    yield 'Ok(Self { word, mask })', 'Ok(Self { word, mask: 0 })'
+    yield 'CLAIMED[self.word]', 'CLAIMED[0]'
+    yield '!self.mask', 'self.mask'
     yield 'if n != count', 'if n < 2'
     yield 'write_msix_pair(count,', 'write_msix_pair(2,'
     yield '(table + off), value)', '(table + off), 0)'

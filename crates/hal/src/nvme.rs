@@ -412,26 +412,25 @@ mod driver {
     use core::sync::atomic::{AtomicU64, Ordering};
     static CLAIMED: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 
-    struct ControllerClaim(u16);
+    struct ControllerClaim {
+        word: usize,
+        mask: u64,
+    }
 
     impl ControllerClaim {
         fn acquire(dev: &PciDevice) -> Result<Self, &'static str> {
-            if dev.dev >= 32 || dev.func >= 8 {
-                return Err("invalid NVMe PCI function");
-            }
-            let id = ((dev.bus as u16) << 8) | ((dev.dev as u16) << 3) | dev.func as u16;
-            let mask = 1u64 << (id % 64);
-            if CLAIMED[usize::from(id / 64)].fetch_or(mask, Ordering::Acquire) & mask != 0 {
+            let (word, mask) = super::plan::claim_slot(dev.bus, dev.dev, dev.func)
+                .ok_or("invalid NVMe PCI function")?;
+            if CLAIMED[word].fetch_or(mask, Ordering::Acquire) & mask != 0 {
                 return Err("NVMe function owned or quarantined");
             }
-            Ok(Self(id))
+            Ok(Self { word, mask })
         }
     }
 
     impl Drop for ControllerClaim {
         fn drop(&mut self) {
-            CLAIMED[usize::from(self.0 / 64)]
-                .fetch_and(!(1u64 << (self.0 % 64)), Ordering::Release);
+            CLAIMED[self.word].fetch_and(!self.mask, Ordering::Release);
         }
     }
 
@@ -1297,6 +1296,41 @@ mod proofs {
             }
         } else {
             assert!(pages == 0 || pages > bulk_len || pages > 512);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod claim_proofs {
+    use super::plan::claim_slot;
+
+    #[kani::proof]
+    fn prove_nvme_claim_peer_bits() {
+        let (bus, dev, func): (u8, u8, u8) = kani::any();
+        let slot = claim_slot(bus, dev, func);
+        if dev >= 32 || func >= 8 {
+            assert!(slot.is_none());
+            return;
+        }
+        let (word, mask) = slot.unwrap();
+        assert!(word < 1024 && mask.is_power_of_two());
+
+        let (b, d, f): (u8, u8, u8) = kani::any();
+        kani::assume(d < 32 && f < 8 && (b, d, f) != (bus, dev, func));
+        let (peer_word, peer_mask) = claim_slot(b, d, f).unwrap();
+        assert!(peer_word < 1024 && peer_mask.is_power_of_two());
+        assert!(word != peer_word || mask & peer_mask == 0);
+
+        // Model fetch_or on acquisition and fetch_and on release.
+        let initial: u64 = kani::any();
+        let claimed = initial | mask;
+        let released = claimed & !mask;
+        assert!(claimed & mask == mask && released & mask == 0);
+        assert!(claimed & !mask == initial & !mask);
+        assert!(released == initial & !mask);
+        if word == peer_word {
+            assert!(claimed & peer_mask == initial & peer_mask);
+            assert!(released & peer_mask == initial & peer_mask);
         }
     }
 }

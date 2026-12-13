@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|bus as usize * 256|bus as usize * 128|NVMe aliases adjacent buses"
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|let shift = (id % 64)|let shift = (id % 32)|NVMe aliases sibling claim bits"
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|dev >= 32|dev > 32|NVMe malformed device spills into bus"
   "crates/kernel/verus/lease_step.rs|crates/kernel/src/lease_step.rs|occupied: true, posted: s.cpus[c].posted + 1,|occupied: false, posted: s.cpus[c].posted,|lease silently suppresses deposit and counter together"
  "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|16 * (count as u64) <= limit - base|8 * (count as u64) <= limit - base|MSI-X half-sized table span"
  "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|        && base % 8 == 0|        && base % 4 == 0|MSI-X accepts misaligned table"

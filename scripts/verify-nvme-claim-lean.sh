@@ -11,7 +11,7 @@ rust = Path('../../crates/hal/src/nvme.rs').read_text()
 # Pin the complete bitmap declaration, acquire and Drop, plus the token surface.
 start = rust.index('    static CLAIMED:')
 end = rust.index('\n\n    pub struct NvmeController', start)
-if sha256(rust[start:end+1].encode()).hexdigest() != 'f7372b6931ad88218837a8002fa0ce9e123edede9a06c7c8d2553dfe30d4afdb':
+if sha256(rust[start:end+1].encode()).hexdigest() != '66d38dd68e1c8ac680fd28ef2569d5f507030c2d3bcc0d3da6577da0c97a7d38':
     raise SystemExit('review ControllerClaim projection: bitmap or RMW changed')
 retirement = rust[rust.index('    fn release_frame('):rust.index('    impl NvmeController {')]
 if sha256(retirement.encode()).hexdigest() != '8bb17620d45444df540d9ab476c03333beacb1788f9d58f67f225b28a2baf188':

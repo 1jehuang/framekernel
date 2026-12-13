@@ -16,6 +16,31 @@ verus! {
 global size_of usize == 8;
 }
 
+/// One bit per segment-zero requester. Reject malformed fields before packing.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() == (dev < 32 && func < 8),
+    match r {
+        Some(p) => p.0 < 1024 && p.1 != 0
+            && p.0 == (bus * 256 + dev * 8 + func) / 64
+            && p.1 == (1u64 << (((bus * 256 + dev * 8 + func) % 64) as u64)),
+        None => true,
+    },
+))]
+pub(crate) fn claim_slot(bus: u8, dev: u8, func: u8) -> Option<(usize, u64)> {
+    if dev >= 32 || func >= 8 {
+        return None;
+    }
+    let id = bus as usize * 256 + dev as usize * 8 + func as usize;
+    let shift = (id % 64) as u64;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((1u64 << shift) != 0) by (bit_vector) requires shift < 64;
+    }
+    Some((id / 64, 1u64 << shift))
+}
+
 /// The adapter supplies ordered CSTS samples, without a liveness assumption.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) trait EnableStatus {
