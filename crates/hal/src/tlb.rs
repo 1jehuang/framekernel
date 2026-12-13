@@ -612,9 +612,9 @@ mod enrollment_tests;
 /// Register the calling CPU as `index` (BSP = 0) with LAPIC `base`. Sets the
 /// online bit, then flushes the whole local TLB (see module docs).
 pub fn register_cpu(index: usize, base: u64) {
-    if index >= MAX_CPUS {
-        return;
-    }
+    // Returning permits SMP check-in and subsequent tenant walks. A CPU
+    // outside the shootdown arrays must never reach that point.
+    assert!(index < MAX_CPUS, "CPU outside shootdown coverage");
     LAPIC.store(base, Ordering::Relaxed);
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {

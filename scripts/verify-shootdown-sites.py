@@ -46,11 +46,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TLB = "crates/hal/src/tlb.rs"
+SMP = "crates/hal/src/smp.rs"
 ACK = "crates/hal/src/tlb_ack.rs"
 PROTO = "crates/hal/src/tlb_protocol.rs"
 
 # sink regex -> {(file, enclosing fn)}
 ALLOWED = {
+    r"\btlb::register_cpu\(": {(SMP, "ap_entry64"), (SMP, "start_aps")},
+    r"\bONLINE_CPUS\.(?:store|fetch_\w+|swap|compare_exchange\w*)\(": {(SMP, "ap_entry64")},
     r"\bshootdown_rounds\(": {(TLB, "flush_page_targets")},
     r"(?<![\w:.])shootdown\(": {(ACK, "shootdown_rounds")},
     r"\bGEN\.publish\(": {(TLB, "publish")},
@@ -74,6 +77,14 @@ ALLOWED = {
 
 # Required bodies: (file, impl-or-None, fn, [regexes that must all match]).
 BODIES = [
+    (SMP, None, "ap_entry64", [
+        r"let index = ONLINE_CPUS\.load\(Ordering::Acquire\) as usize;\s*"
+        r"crate::tlb::register_cpu\(index, base\);\s*crate::percpu::init_cpu\(index, false\);\s*"
+        r"crate::syscall::ap_claim_syscall_stack\(\);\s*crate::trap::ap_install_tss\(index\);\s*"
+        r"ONLINE_CPUS\.fetch_add\(1, Ordering::AcqRel\);",
+    ]),
+    (SMP, None, "start_aps", [r"crate::tlb::register_cpu\(0, lapic_base\);\s*crate::xstate::init_cpu\(true\);"]),
+    (TLB, None, "register_cpu", [r'\A\s*assert!\(index < MAX_CPUS, "CPU outside shootdown coverage"\);']),
     (TLB, None, "register_cpu", [r"crate::tlb_ack::enroll\(&mut X86Join, index\);\s*$"]),
     (TLB, "impl crate::tlb_ack::Enrollment for X86Join", "extend_scan", [r"^\s*NCPUS\.fetch_max\(index as u32 \+ 1, Ordering::SeqCst\);\s*$"]),
     (TLB, "impl crate::tlb_ack::Enrollment for X86Join", "mark_online", [r"^\s*ONLINE\[index\]\.store\(true, Ordering::SeqCst\);\s*$"]),
@@ -225,6 +236,9 @@ def check(srcs):
         for p in pats:
             if not re.search(p, body, re.M):
                 errs.append(f"{f}: `{name}` ({impl or 'free fn'}) no longer matches `{p}`")
+    smp = strip_comments(srcs[SMP])
+    if len(re.findall(r"\bONLINE_CPUS\.(?:store|fetch_\w+|swap|compare_exchange\w*)\(", smp)) != 1:
+        errs.append("expected exactly one SMP check-in publication")
     tlb = strip_comments(srcs[TLB])
     for e in FLUSH_ENTRIES:
         body = fn_body(tlb, None, e)
@@ -238,6 +252,11 @@ def check(srcs):
 
 
 MUTANTS = [
+    ("early extra AP check-in", SMP, "crate::lapic::software_enable(base, 0xFF);",
+     "ONLINE_CPUS.fetch_add(1, Ordering::AcqRel); crate::lapic::software_enable(base, 0xFF);"),
+    ("AP borrows BSP enrollment", SMP, "register_cpu(index, base)", "register_cpu(0, base)"),
+    ("BSP omits enrollment", SMP, "crate::tlb::register_cpu(0, lapic_base);", ""),
+    ("uncovered CPU silently checks in", TLB, 'assert!(index < MAX_CPUS, "CPU outside shootdown coverage");', 'if index >= MAX_CPUS { return; }'),
     ("root scan aliases first CPU", TLB, "slots: &ROOTS[cpu],", "slots: &ROOTS[0],"),
     ("root scan ignores overflow", PROTO, "may_hold(s.ovf(), root,", "may_hold(false, root,"),
     ("root scan repeats first slot", PROTO, "self.slots[i].load(Ordering::SeqCst)", "self.slots[0].load(Ordering::SeqCst)"),

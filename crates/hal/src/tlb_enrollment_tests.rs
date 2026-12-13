@@ -15,6 +15,12 @@ enum Event {
 }
 
 #[test]
+#[should_panic(expected = "CPU outside shootdown coverage")]
+fn unrepresentable_cpu_cannot_check_in() {
+    super::register_cpu(super::MAX_CPUS, 0);
+}
+
+#[test]
 fn skipped_joiner_cannot_retain_prechange_translation() {
     use Event::*;
     impl crate::tlb_ack::Enrollment for std::vec::Vec<Event> {
