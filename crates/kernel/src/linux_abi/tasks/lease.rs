@@ -648,17 +648,63 @@ fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext)
 }
 
 fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) {
-    let i = p
-        .leased
-        .iter()
-        .position(|e| super::root_drain::matches_record(p.pid, e.0, e.1.tid, pid, cpu, tid))
+    let mut t = take_saved(&mut p.leased, p.pid, pid, cpu, tid)
         .expect("missing lease record");
-    let (_, mut t) = p.leased.swap_remove(i);
     if let Some(r) = regs {
         t.regs = r;
     }
     t.sig_pending |= sig;
     p.runnable.push_back(t);
+}
+
+#[inline]
+fn take_saved(
+    leased: &mut Vec<(usize, SavedThread)>, owner: i64, pid: i64, cpu: usize, tid: u64,
+) -> Option<SavedThread> {
+    let i = leased.iter().position(|e| {
+        super::root_drain::matches_record(owner, e.0, e.1.tid, pid, cpu, tid)
+    })?;
+    Some(leased.swap_remove(i).1)
+}
+
+// One serialized owner edit. Distinct records mirror the admission guard.
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(5)]
+fn prove_take_saved_projection() {
+    let owner: i64 = kani::any();
+    let pid: i64 = kani::any();
+    let cpu: usize = kani::any();
+    let tid: u64 = kani::any();
+    let keys: [(usize, u64); 3] = kani::any();
+    let mut leased = Vec::with_capacity(3);
+    let mut found = None;
+    for i in 0..3 {
+        let (c, t) = keys[i];
+        for j in 0..i {
+            kani::assume(c != keys[j].0 && t != keys[j].1);
+        }
+        let mut regs = UserRegs::default();
+        regs.rax = i as u64;
+        leased.push((c, SavedThread {
+            tid: t, regs, sig_blocked: 0, sig_pending: 0, wait_deadline: None,
+            child_tidptr: 0, flags: 0,
+        }));
+        if (owner, c, t) == (pid, cpu, tid) {
+            found = Some(i);
+        }
+    }
+    let result = take_saved(&mut leased, owner, pid, cpu, tid);
+    assert!(result.is_some() == found.is_some());
+    if let Some(t) = result {
+        assert!(t.tid == tid && Some(t.regs.rax as usize) == found);
+    }
+    assert!(leased.len() == 3 - usize::from(found.is_some()));
+    for j in 0..leased.len() {
+        let src = if found == Some(j) { 2 } else { j };
+        let (c, t) = &leased[j];
+        assert!((*c, t.tid) == keys[src] && t.regs.rax == src as u64);
+    }
 }
 
 /// Syscall entry on a leasing CPU: rewind the call so the owner re-issues
