@@ -125,6 +125,8 @@ MUTANTS=(
   "crates/hal/verus/frame_compose.rs|crates/hal/src/frame_compose.rs|(l.pins[f] - 1) as nat|1nat|one DMA unpin collapses multiple holds"
   "crates/hal/verus/frame_compose.rs|crates/hal/src/frame_compose.rs|deferred: l.deferred.insert(f)|deferred: l.deferred|DMA owner free forgotten"
   "crates/hal/verus/frame_compose.rs|crates/hal/src/frame_compose.rs|if releases_pin(ops.last(), f) {|if false {|hold interval ignores matching unpins"
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|Some(remaining - 1)|Some(remaining)|ENA TX reap never consumes budget"
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|if remaining == 0 \|\| inflight == 0 {|if remaining == 0 {|ENA TX reap consumes unposted slot"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|None => return None,|None => return Some(true),|ENA unavailable poll accepted"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|Some(true) => return Some(true),|Some(true) => return Some(false),|ENA lost matching status"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|match status_match(s.sample(), mask, set) {|match status_match(s.sample(), mask, !set) {|ENA polls opposite transition"

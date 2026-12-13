@@ -15,6 +15,111 @@ RINGS = ('aq', 'acq', 'aenq', 'tx_sq', 'tx_cq', 'rx_sq', 'rx_cq', 'mmio_resp')
 AUX = ('host', 'rss_get', 'rss_set', 'probe')
 
 CONTRACTS = {
+    'own_take': '''fn own_take(map: &mut [u64; ENA_RING_DEPTH / 64], id: u16) -> bool {
+    let ok = slots::tx_accept(id, own_test(map, id as usize));
+    if ok {
+        let (w, b) = slots::owned_bit(id as usize);
+        map[w] &= !b;
+    }
+    ok
+}''',
+    'reap_tx_batch': '''fn reap_tx_batch(
+    head: &mut RingCursor,
+    owned: &mut [u64; ENA_RING_DEPTH / 64],
+    inflight: &mut usize,
+    mut read: impl FnMut(usize) -> [u8; TX_CDESC_SIZE],
+) -> bool {
+    let mut remaining = ENA_RING_DEPTH;
+    let mut reaped = false;
+    while let Some(next) = slots::tx_poll_budget(remaining, *inflight) {
+        remaining = next;
+        let c = read(io_slot_offset(head.counter, TX_CDESC_SIZE));
+        let Some(id) = decode_tx_cdesc(&c, head.phase()) else {
+            break;
+        };
+        head.advance();
+        reaped = true;
+        if own_take(owned, id) {
+            *inflight -= 1;
+        } else {
+            ENA_STRAY_CDESCS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    reaped
+}''',
+    'reap_tx': '''fn reap_tx(&mut self) {
+    let cq = &self.tx_cq;
+    let reaped = reap_tx_batch(
+        &mut self.tx_cq_head,
+        &mut self.tx_owned,
+        &mut self.tx_inflight,
+        |offset| Self::read_bytes(cq, offset),
+    );
+    if reaped && self.tx_cq_head_db != 0 {
+        self.wr(self.tx_cq_head_db as usize, self.tx_cq_head.counter as u32);
+    }
+}''',
+    'stale_dma_probe': '''pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
+    let f = self.aux_pages.begin_probe(crate::mm::alloc_frame)?;
+    let addr = f.addr();
+    if crate::iommu::map_dma(&self.dev, f, false).is_err() {
+        return Err("ENA stale probe: map_dma failed");
+    }
+    let was = self.gate(addr, STALE_PROBE_LEN as u64);
+    let f = self.aux_pages.probe.as_ref().ok_or("ENA probe missing")?;
+    if !crate::iommu::unmap_dma(&self.dev, f) {
+        return Err("ENA stale probe: revocation incomplete (frame retained)");
+    }
+    let refused = !self.gate(addr, STALE_PROBE_LEN as u64);
+    if !self.tx_ready() || own_test(&self.tx_owned, self.tx_tail.slot()) {
+        if let Some(f) = self.aux_pages.probe.take() {
+            crate::mm::dealloc_frame(f);
+        }
+        return Err("ENA stale probe: TX ring busy");
+    }
+    let _ = crate::iommu::poll_faults();
+    let slot = self.tx_tail.slot();
+    if self.llq_base != 0 {
+        let frame = [0u8; STALE_PROBE_LEN];
+        let e = encode_llq_tx_entry(&frame, addr, slot as u16, self.tx_tail.phase());
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        llq_write_entry(self.llq_base + (slot * LLQ_ENTRY_SIZE) as u64, &e);
+    } else {
+        let d = encode_tx_desc(
+            addr,
+            STALE_PROBE_LEN as u16,
+            slot as u16,
+            self.tx_tail.phase(),
+        );
+        Self::write_bytes(
+            &self.tx_sq,
+            io_slot_offset(self.tx_tail.counter, TX_DESC_SIZE),
+            &d,
+        );
+    }
+    own_set(&mut self.tx_owned, slot);
+    self.tx_tail.advance();
+    self.tx_inflight += 1;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    self.wr(self.tx_db as usize, self.tx_tail.counter as u32);
+    let mut faults = 0;
+    for _ in 0..Self::SPIN_LIMIT {
+        faults += crate::iommu::poll_faults_for(&self.dev, addr, false);
+        self.reap_tx();
+        if faults > 0 && self.tx_inflight == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let f = slots::take_drained_probe(
+        &mut self.aux_pages.probe,
+        own_test(&self.tx_owned, slot),
+        self.tx_inflight,
+    )
+    .ok_or("ENA stale probe: TX not drained; revoked frame retained")?;
+    crate::mm::dealloc_frame(f);
+    stale_probe_verdict(was, refused, faults)
+}''',
     'poll_status': '''impl<F: FnMut() -> u32> slots::StatusSource for F {
     fn sample(&mut self) -> u32 {
         self()
@@ -140,6 +245,16 @@ def check(source):
 
 
 def mutants():
+    yield 'remaining = next;', ''
+    yield 'let mut remaining = ENA_RING_DEPTH;', 'let mut remaining = usize::MAX;'
+    yield 'if own_take(owned, id) {', 'if true {'
+    yield 'map[w] &= !b;', 'map[w] |= b;'
+    yield 'decode_tx_cdesc(&c, head.phase())', 'decode_tx_cdesc(&c, !head.phase())'
+    yield '|offset| Self::read_bytes(cq, offset)', '|offset| Self::read_bytes(cq, 0)'
+    yield 'poll_faults_for(&self.dev, addr, false)', 'poll_faults()'
+    yield 'poll_faults_for(&self.dev, addr, false)', 'poll_faults_for(&self.dev, addr, true)'
+    yield 'own_test(&self.tx_owned, slot),', 'false,'
+    yield '            self.tx_inflight,', '            0,'
     yield 'started.is_ok() && poll_status', 'started.is_ok() || poll_status'
     yield 'None => Err("ENA device status unavailable")', 'None => Ok(())'
     yield 'Some(false) => Err("ENA device status timeout")', 'Some(false) => Ok(())'

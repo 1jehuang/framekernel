@@ -319,6 +319,33 @@ pub fn decode_tx_cdesc(c: &[u8; TX_CDESC_SIZE], phase: bool) -> Option<u16> {
     Some(get_u16(c, 0))
 }
 
+/// Limit one reap to one ring, including stale IDs. Otherwise a stream of
+/// phase-matching stray completions can prevent the probe timeout forever.
+fn reap_tx_batch(
+    head: &mut RingCursor,
+    owned: &mut [u64; ENA_RING_DEPTH / 64],
+    inflight: &mut usize,
+    mut read: impl FnMut(usize) -> [u8; TX_CDESC_SIZE],
+) -> bool {
+    let mut remaining = ENA_RING_DEPTH;
+    let mut reaped = false;
+    while let Some(next) = slots::tx_poll_budget(remaining, *inflight) {
+        remaining = next;
+        let c = read(io_slot_offset(head.counter, TX_CDESC_SIZE));
+        let Some(id) = decode_tx_cdesc(&c, head.phase()) else {
+            break;
+        };
+        head.advance();
+        reaped = true;
+        if own_take(owned, id) {
+            *inflight -= 1;
+        } else {
+            ENA_STRAY_CDESCS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    reaped
+}
+
 /// Encode an RX buffer descriptor (`ena_eth_io_rx_desc`).
 pub fn encode_rx_desc(addr: u64, len: u16, req_id: u16, phase: bool) -> [u8; RX_DESC_SIZE] {
     let mut d = [0u8; RX_DESC_SIZE];
@@ -1525,24 +1552,13 @@ impl Ena {
     }
 
     fn reap_tx(&mut self) {
-        let mut reaped = false;
-        while self.tx_inflight > 0 {
-            let c: [u8; TX_CDESC_SIZE] = Self::read_bytes(
-                &self.tx_cq,
-                io_slot_offset(self.tx_cq_head.counter, TX_CDESC_SIZE),
-            );
-            let Some(id) = decode_tx_cdesc(&c, self.tx_cq_head.phase()) else {
-                break;
-            };
-            self.tx_cq_head.advance();
-            reaped = true;
-            // Device-written req_id: only an in-flight slot completes, once.
-            if own_take(&mut self.tx_owned, id) {
-                self.tx_inflight -= 1;
-            } else {
-                ENA_STRAY_CDESCS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        let cq = &self.tx_cq;
+        let reaped = reap_tx_batch(
+            &mut self.tx_cq_head,
+            &mut self.tx_owned,
+            &mut self.tx_inflight,
+            |offset| Self::read_bytes(cq, offset),
+        );
         if reaped && self.tx_cq_head_db != 0 {
             self.wr(self.tx_cq_head_db as usize, self.tx_cq_head.counter as u32);
         }
@@ -1757,7 +1773,7 @@ impl Ena {
         self.wr(self.tx_db as usize, self.tx_tail.counter as u32);
         let mut faults = 0;
         for _ in 0..Self::SPIN_LIMIT {
-            faults += crate::iommu::poll_faults();
+            faults += crate::iommu::poll_faults_for(&self.dev, addr, false);
             self.reap_tx();
             if faults > 0 && self.tx_inflight == 0 {
                 break;
@@ -2104,6 +2120,35 @@ mod tests {
                 Ok(route)
             );
         }
+    }
+
+    #[test]
+    fn stray_tx_stream_stops_at_one_lap_and_preserves_probe() {
+        let mut head = RingCursor { counter: u16::MAX, depth: ENA_RING_DEPTH as u16 };
+        let mut owned = [0; ENA_RING_DEPTH / 64];
+        own_set(&mut owned, 7);
+        let mut inflight = 1;
+        let mut reads = 0;
+        let mut probe = Some(99);
+        assert!(reap_tx_batch(&mut head, &mut owned, &mut inflight, |off| {
+            assert!(reads < ENA_RING_DEPTH);
+            assert_eq!(off, ((reads + ENA_RING_DEPTH - 1) % ENA_RING_DEPTH) * TX_CDESC_SIZE);
+            let mut c = [0; TX_CDESC_SIZE];
+            c[3] = u8::from(reads != 0);
+            reads += 1;
+            c
+        }));
+        assert_eq!(reads, ENA_RING_DEPTH);
+        assert_eq!(inflight, 1);
+        assert!(own_test(&owned, 7));
+        assert!(slots::take_drained_probe(&mut probe, own_test(&owned, 7), inflight).is_none());
+        let mut c = [0; TX_CDESC_SIZE];
+        c[0] = 7;
+        assert!(!reap_tx_batch(&mut head, &mut owned, &mut inflight, |_| c));
+        c[3] = 1;
+        assert!(reap_tx_batch(&mut head, &mut owned, &mut inflight, |_| c));
+        assert_eq!(slots::take_drained_probe(&mut probe, own_test(&owned, 7), inflight), Some(99));
+        assert!(!reap_tx_batch(&mut head, &mut owned, &mut inflight, |_| panic!()));
     }
 
     #[test]

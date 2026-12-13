@@ -285,8 +285,21 @@ pub const fn rx_accept(
 /// slot the device currently owns (in flight, not yet completed).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r ==> owned && (id as usize) < ENA_RING_DEPTH,
+    ensures r <==> owned && (id as usize) < ENA_RING_DEPTH,
 ))]
 pub const fn tx_accept(id: u16, owned: bool) -> bool {
     owned && (id as usize) < ENA_RING_DEPTH
+}
+
+/// Every attempt consumes budget, even when the device returns a stray ID.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() <==> (remaining > 0 && inflight > 0),
+    r.is_some() ==> r.unwrap() + 1 == remaining,
+))]
+pub(crate) fn tx_poll_budget(remaining: usize, inflight: usize) -> Option<usize> {
+    if remaining == 0 || inflight == 0 {
+        return None;
+    }
+    Some(remaining - 1)
 }
