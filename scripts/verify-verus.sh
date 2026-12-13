@@ -57,7 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
-  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|s.ack[c as int] <= v,|true,|deferred release permits stale ACK overwrite"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|s.ack[c as int] <= v),|true),|deferred release permits stale ACK overwrite"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|Step::Map(u, _) => u != t,|Step::Map(u, _) => !ordered \|\| u != t,|stale ACK trace allows parked owner remap"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|Step::Free(u) => u != t,|Step::Free(u) => true,|deferred owner may free during pending interval"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|true // retry the deferred free|false // lost retry|final DMA release silently loses deferred retry"
   "crates/hal/verus/dma_pins.rs|crates/hal/src/dma_pins.rs|j != i ==> t[j] == s[j],|j != i ==> t[j].addr == s[j].addr && t[j].count == s[j].count,|DMA peer update forgets deferred free"

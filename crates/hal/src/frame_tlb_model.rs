@@ -326,34 +326,45 @@ pub proof fn lemma_step_inv(s: St, x: Step)
                     }
                 }
             }
-            assert forall|a: nat, g: u64| n.pc.dom().contains(a) && #[trigger] holds(n.pc[a], g)
-                implies !n.free.contains(g) by {
-                assert(a != t);
-                assert(holds(s.pc[a], g));
-                if g == f { assert(holds(s.pc[t], g)); }
-            }
-            assert forall|a: nat, b: nat, g: u64|
-                n.pc.dom().contains(a) && n.pc.dom().contains(b) && a != b
-                && #[trigger] holds(n.pc[a], g) && #[trigger] holds(n.pc[b], g) implies false by {
-                assert(holds(s.pc[a], g) && holds(s.pc[b], g));
-            }
-            assert forall|c: nat, g: u64| #[trigger] n.cached.contains((c, g))
-                implies !n.free.contains(g) && c < n.ack.len() by {
-                assert(s.cached.contains((c, g)));
-            }
-            assert forall|a: nat, c: nat| n.pc.dom().contains(a) && (n.pc[a] is Got
-                || n.pc[a] == Pc::Scrubbed(held(n.pc[a]), false))
-                implies !#[trigger] n.cached.contains((c, held(n.pc[a]))) by {
-                assert(a != t);
-                assert(s.pc[a] == n.pc[a]);
-            }
-            assert forall|a: nat, c: nat| n.pc.dom().contains(a)
-                && #[trigger] n.cached.contains((c, held(n.pc[a]))) && n.pc[a] is Retiring
-                implies n.ack[c as int] < n.pc[a]->Retiring_1 by {
-                assert(a != t);
-                assert(s.pc[a] == n.pc[a]);
-            }
+            lemma_clean_free(s, t);
         },
+    }
+}
+
+/// Safety of the free effect, distinct from permission to start a new scan.
+proof fn lemma_clean_free(s: St, t: nat)
+    requires inv(s), s.pc.dom().contains(t), holds(s.pc[t], held(s.pc[t])),
+        uncached(s, held(s.pc[t])),
+    ensures inv(next(s, Step::Free(t))),
+{
+    let f = held(s.pc[t]);
+    let n = next(s, Step::Free(t));
+    assert forall|a: nat, g: u64| n.pc.dom().contains(a) && #[trigger] holds(n.pc[a], g)
+        implies !n.free.contains(g) by {
+        assert(a != t);
+        assert(holds(s.pc[a], g));
+        if g == f { assert(holds(s.pc[t], g)); }
+    }
+    assert forall|a: nat, b: nat, g: u64|
+        n.pc.dom().contains(a) && n.pc.dom().contains(b) && a != b
+        && #[trigger] holds(n.pc[a], g) && #[trigger] holds(n.pc[b], g) implies false by {
+        assert(holds(s.pc[a], g) && holds(s.pc[b], g));
+    }
+    assert forall|c: nat, g: u64| #[trigger] n.cached.contains((c, g))
+        implies !n.free.contains(g) && c < n.ack.len() by {
+        assert(s.cached.contains((c, g)));
+    }
+    assert forall|a: nat, c: nat| n.pc.dom().contains(a) && (n.pc[a] is Got
+        || n.pc[a] == Pc::Scrubbed(held(n.pc[a]), false))
+        implies !#[trigger] n.cached.contains((c, held(n.pc[a]))) by {
+        assert(a != t);
+        assert(s.pc[a] == n.pc[a]);
+    }
+    assert forall|a: nat, c: nat| n.pc.dom().contains(a)
+        && #[trigger] n.cached.contains((c, held(n.pc[a]))) && n.pc[a] is Retiring
+        implies n.ack[c as int] < n.pc[a]->Retiring_1 by {
+        assert(a != t);
+        assert(s.pc[a] == n.pc[a]);
     }
 }
 
@@ -509,21 +520,62 @@ pub(crate) fn refine_joint_release(
 }
 
 /// The deferred owner stays parked. Other threads may run freely. The base
-/// model permits stale response writes, so require non-regressing ACKs here
-/// rather than silently strengthening `valid` for unrelated clients.
-pub open spec fn parked_interval(s: St, t: nat, h: Seq<Step>) -> bool
+/// model permits stale response writes. Only a fresh permission check
+/// needs `ordered`; persistent cleanliness allows arbitrary responses.
+pub open spec fn parked_interval(s: St, t: nat, h: Seq<Step>, ordered: bool) -> bool
     decreases h.len(),
 {
     h.len() == 0 || ((match h[0] {
-        Step::Respond(c, v) => c < s.ack.len() && s.ack[c as int] <= v,
-        Step::Alloc(u, _) | Step::Scrub(u) | Step::Use(u) | Step::Map(u, _)
+        Step::Respond(c, v) => !ordered || (c < s.ack.len() && s.ack[c as int] <= v),
+        Step::Alloc(u, _) | Step::Scrub(u) | Step::Use(u)
             | Step::Unmap(u) => u != t,
+        Step::Map(u, _) => u != t,
         Step::Free(u) => u != t,
-    }) && parked_interval(next(s, h[0]), t, h.drop_first()))
+    }) && parked_interval(next(s, h[0]), t, h.drop_first(), ordered))
+}
+
+/// Even a delayed old ACK cannot recache the parked frame. This proves
+/// safety of completing an already authorized free, NOT a fresh scan.
+pub proof fn lemma_parked_clean(s: St, t: nat, f: u64, h: Seq<Step>)
+    requires inv(s), s.pc.dom().contains(t), holds(s.pc[t], f), uncached(s, f),
+        valid(s, h), parked_interval(s, t, h, false),
+    ensures
+        run(s, h).pc[t] == s.pc[t], uncached(run(s, h), f),
+        !run(s, h).free.contains(f), inv(next(run(s, h), Step::Free(t))),
+    decreases h.len(),
+{
+    if h.len() == 0 {
+        assert(held(s.pc[t]) == f);
+        lemma_clean_free(s, t);
+    } else {
+        let x = h[0];
+        let n = next(s, x);
+        lemma_step_inv(s, x);
+        assert(n.pc[t] == s.pc[t]);
+        if let Step::Map(u, _) = x {
+            assert(holds(s.pc[u], held(s.pc[u])));
+            assert(held(s.pc[u]) != f);
+        }
+        assert forall|c: nat| !#[trigger] n.cached.contains((c, f)) by {
+            assert(!s.cached.contains((c, f)));
+        }
+        lemma_parked_clean(n, t, f, h.drop_first());
+    }
+}
+
+pub proof fn lemma_deferred_effect(s: St, t: nat, h: Seq<Step>)
+    requires inv(s), enabled(s, Step::Free(t)), valid(s, h), parked_interval(s, t, h, false),
+    ensures
+        run(s, h).pc[t] == s.pc[t], uncached(run(s, h), held(s.pc[t])),
+        !run(s, h).free.contains(held(s.pc[t])), inv(next(run(s, h), Step::Free(t))),
+{
+    lemma_step_inv(s, Step::Free(t));
+    assert(holds(s.pc[t], held(s.pc[t])));
+    lemma_parked_clean(s, t, held(s.pc[t]), h);
 }
 
 pub proof fn lemma_deferred_permission(s: St, t: nat, h: Seq<Step>)
-    requires inv(s), enabled(s, Step::Free(t)), valid(s, h), parked_interval(s, t, h),
+    requires inv(s), enabled(s, Step::Free(t)), valid(s, h), parked_interval(s, t, h, true),
     ensures
         run(s, h).pc[t] == s.pc[t],
         enabled(run(s, h), Step::Free(t)),
