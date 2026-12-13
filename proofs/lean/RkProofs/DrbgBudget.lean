@@ -108,4 +108,60 @@ theorem mixed_conservation (events : List Event) :
   | nil => exact fun _ h => h
   | cons e _ ih => exact fun s h => ih _ (step_valid s e h)
 
+/-- A complete draw on an empty or oversized request is not used. -/
+def enables : Event → Prop
+  | .reseed c => c = true
+  | .fill n c => 0 < n ∧ n ≤ 256 ∧ c = true
+
+/-- After key loss, the first usable complete seed is necessary and sufficient
+for a change to the ledger. Later resets cannot erase that history. -/
+theorem recovery_history (events : List Event) (s : Ledger)
+    (off : s.budget.keyed = false) (empty : s.budget.remaining = 0) :
+    events.foldl step s = s ↔ ∀ e ∈ events, ¬ enables e := by
+  have mono (xs : List Event) (l : Ledger) :
+      l.budget.seeds ≤ (xs.foldl step l).budget.seeds := by
+    induction xs generalizing l with
+    | nil => exact Nat.le_refl _
+    | cons e xs ih =>
+      apply Nat.le_trans _ (ih (step l e))
+      cases e with
+      | reseed c => cases c <;> simp [step, reset]
+      | fill n c =>
+        simp only [step]
+        split
+        · exact Nat.le_refl _
+        split <;> simp [reset, seed_charge]
+  induction events with
+  | nil => simp
+  | cons e xs ih =>
+    rw [List.foldl_cons, List.forall_mem_cons]
+    by_cases h : enables e
+    · have more : (step s e).budget.seeds = s.budget.seeds + 1 := by
+        cases e with
+        | reseed c => simp [enables] at h; simp [step, h, reset]
+        | fill n c =>
+          obtain ⟨pos, bound, rfl⟩ := h
+          simp [step, empty, Nat.ne_of_gt pos, Nat.not_lt.mpr bound, seed_charge]
+      have ne : xs.foldl step (step s e) ≠ s := by
+        intro eq
+        have le := mono xs (step s e)
+        rw [eq, more] at le
+        omega
+      simp [ne, h]
+    · have same : step s e = s := by
+        obtain ⟨⟨key, credit, seeds⟩, generated, discarded⟩ := s
+        change key = false at off
+        change credit = 0 at empty
+        subst key credit
+        cases e with
+        | reseed c => cases c <;> simp [enables, step, reset] at h ⊢
+        | fill n c =>
+          simp only [enables] at h
+          simp only [step]
+          split
+          · rfl
+          · have hc : c = false := by cases c <;> simp_all <;> omega
+            simp [hc, reset]
+      simp [same, ih, h]
+
 end RkProofs.DrbgBudget

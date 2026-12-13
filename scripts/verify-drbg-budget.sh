@@ -18,6 +18,7 @@ check_model() {
 }
 check_model RkProofs/DrbgBudget.lean 's/ready.remaining - 1/ready.remaining - 2/' 'double-charged generation'
 check_model RkProofs/DrbgBudget.lean 's/s.discarded + s.budget.remaining/s.discarded/' 'lost credit on reset'
+check_model RkProofs/DrbgBudget.lean 's/0 < n ∧ n ≤ 256/0 < n ∧ n < 256/' 'denying recovery at exactly 256 bytes'
 # The source guard pins the loop. Lean checks its byte-level model, not codegen.
 check_model RkProofs/WipeBytes.lean 's/i = start + n then/i = start + n + 1 then/' 'shifted volatile store'
 check_model RkProofs/SeedAssembly.lean 's/none :: _ => (1, none)/none :: _ => (0, none)/' 'failed entropy draw not counted'
