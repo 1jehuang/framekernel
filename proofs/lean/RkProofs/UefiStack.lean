@@ -50,6 +50,23 @@ theorem handoff (pc top entry size : Nat) (ha : top % 16 = 0)
     split
     · omega
     · rfl
+/-- Model each DIR64 write with arbitrary payload bytes, independent of the
+pointer adjustment. Addresses are mathematical, as in `operands_slide`. -/
+def patches (slide : Nat) : List (Nat × (Nat → UInt8)) → (Nat → UInt8) → Nat → UInt8
+  | [], m => m
+  | (slot, bytes) :: xs, m => patches slide xs (fun a =>
+      if slot + slide ≤ a ∧ a < slot + slide + 8 then bytes (a - (slot + slide)) else m a)
+
+theorem untouched (slide bound a : Nat) (xs : List (Nat × (Nat → UInt8)))
+    (later : ∀ x ∈ xs, bound ≤ x.1) (before : a < bound) (m : Nat → UInt8) :
+    patches slide xs m (a + slide) = m (a + slide) := by
+  induction xs generalizing m with
+  | nil => rfl
+  | cons x xs ih =>
+    have h := later x (by simp)
+    rw [patches, ih (fun y hy => later y (by simp [hy]))]
+    split <;> first | rfl | omega
+
 end UefiStack
 
 namespace UefiStack
