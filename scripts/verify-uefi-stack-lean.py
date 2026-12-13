@@ -37,15 +37,21 @@ with tempfile.TemporaryDirectory() as d:
         need(len(lea) == 7 and lea[:3] == bytes([0x48, 0x8d, reg]), 'unexpected LEA')
         targets.append(pc-back+7 + int.from_bytes(lea[3:], 'little', signed=True))
     top, entry, arg = targets
-    # The parked BootInfo begins at an aligned static address. Check the
-    # first word, not its type, full extent, initialization, or contents.
+    # Conservative upper bound, not a claim that the pointer identifies
+    # the intended static or that the firmware initialized its contents.
+    boot = (scripts.parent / 'crates/boot-uefi/src/boot.rs').read_text()
+    for prop, bound in [('size_of', 4096), ('align_of', 8)]:
+        guard = f'const _: () = assert!(core::mem::{prop}::<hal::boot::BootInfo>() <= {bound});'
+        need(boot.splitlines().count(guard) == 1, 'review BootInfo ' + prop)
+    extent = 4096
     def valid_arg(addr):
-        data = port['section_of'](secs, addr, 8)
+        data = port['section_of'](secs, addr, extent)
         return (addr % 8 == 0 and data is not None and 'CODE' not in data[3]
                 and 'READONLY' not in data[3]
-                and (addr + 8 <= top - size - port['PAGE'] or addr >= top))
+                and (addr + extent <= top - size - port['PAGE'] or addr >= top))
     need(valid_arg(arg), 'boot argument not aligned writable data outside BSP stack and guard')
-    for bad in (entry, arg + 1, top - 8, top - size - port['PAGE']):
+    guard_start = top - size - port['PAGE']
+    for bad in (entry, arg + 1, top - 8, guard_start, guard_start - 8):
         need(not valid_arg(bad), 'accepted misplaced boot argument')
     fn = port['section_of'](secs, entry)
     need(top == checked_top and fn and 'CODE' in fn[3], 'LEA target mismatch')
@@ -58,14 +64,18 @@ with tempfile.TemporaryDirectory() as d:
 theorem linked : UefiStack.operands {prefix} {pc} {top} {entry} {arg} ∧
     UefiStack.contract {code} {pc} {top} {entry} {size} :=
   ⟨by decide, UefiStack.handoff _ _ _ _ (by decide) (by decide) (by decide)⟩
-#print axioms linked
+theorem parked (s : UefiStack.State) (site : s.rip = {pc}) (passed : s.rdi = {arg}) :
+    ∃ t, UefiStack.run {code} {top} {entry} s = some t ∧ t.rip = {entry} ∧ t.rdi = {arg} ∧
+      ∀ i, i < {extent} → t.mem ({arg} + i) = s.mem ({arg} + i) :=
+  UefiStack.preserves_argument linked.2 {arg} (by decide) s site passed
+#print axioms parked
 ''')
         return subprocess.run(['lean', '-DwarningAsError=true', witness], cwd=proof.parent,
                               env=dict(os.environ, PATH=f"{Path.home()}/.elan/bin:{os.environ['PATH']}"),
                               text=True, capture_output=True)
     ok = verify(code, top)
     need(ok.returncode == 0, ok.stdout + ok.stderr)
-    audit = re.search(r"'linked' depends on axioms: \[([^\]]*)\]", ok.stdout)
+    audit = re.search(r"'parked' depends on axioms: \[([^\]]*)\]", ok.stdout)
     need(audit and set(audit[1].split(', ')) <= {'propext', 'Quot.sound', 'Classical.choice'},
          'unexpected axiom audit: ' + ok.stdout)
     # Keep the decoded target consistent so alignment alone must reject it.
@@ -81,4 +91,4 @@ theorem linked : UefiStack.operands {prefix} {pc} {top} {entry} {arg} ∧
         result = verify(code, top, bad)
         need(result.returncode and 'is false' in result.stdout,
              f'LEA mutation at byte {i} not rejected: {result.stdout}')
-    print(f'UEFI stack Lean PASS: switch {pc:#x}, top {top:#x}, entry {entry:#x}, argument {arg:#x}, 8 Lean mutants and 4 argument controls rejected')
+    print(f'UEFI stack Lean PASS: switch {pc:#x}, top {top:#x}, entry {entry:#x}, argument {arg:#x}, 8 Lean mutants and 5 argument controls rejected')

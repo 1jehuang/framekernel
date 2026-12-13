@@ -77,3 +77,16 @@ def operands (pre : List Nat) (pc top entry arg : Nat) : Prop :=
   deriving Decidable
 
 end UefiStack
+
+namespace UefiStack
+
+/-- The CALL push cannot change any byte of the admitted argument window. -/
+theorem preserves_argument {code pc top entry size} (h : contract code pc top entry size)
+    (arg : Nat) (outside : arg + 4096 ≤ top - size ∨ top ≤ arg)
+    (s : State) (atSite : s.rip = pc) (passed : s.rdi = arg) :
+    ∃ t, run code top entry s = some t ∧ t.rip = entry ∧ t.rdi = arg ∧
+      ∀ i, i < 4096 → t.mem (arg + i) = s.mem (arg + i) := by
+  obtain ⟨t, ev, dest, keep, _, _, lo, hi, _, other⟩ := h s atSite
+  exact ⟨t, ev, dest, keep.trans passed, fun i bound => other _ (by omega)⟩
+
+end UefiStack

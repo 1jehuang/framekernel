@@ -5,6 +5,10 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 use hal::kprintln;
 
+// The linked handoff checker validates a full 4096-byte window at RDI.
+const _: () = assert!(core::mem::size_of::<hal::boot::BootInfo>() <= 4096);
+const _: () = assert!(core::mem::align_of::<hal::boot::BootInfo>() <= 8);
+
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_void) -> usize {
     // SAFETY: first code to run; no static has been written, the firmware
