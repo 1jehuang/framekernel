@@ -134,4 +134,21 @@ theorem bsp_to_ap (prior beforeAdopt beforeEntry : List Event) :
   have lt := (List.pairwise_cons.mp ordered).1 _ member
   omega
 
+/-- Model the pre-claim check for either queue selection or lease reservation.
+    The scheduler lock keeps the captured identity stable through bind. -/
+def checkedClaim {α : Type} (raw observed : Nat) (claim : α → α) (s : α) :
+    Option Nat × α :=
+  if 0 < raw ∧ raw ≤ cap then
+    (some (selectTenant (selectTenant raw 0) observed), claim s)
+  else (none, s)
+
+theorem checked_claim_exact {α : Type} (raw observed : Nat) (claim : α → α) (s : α) :
+    checkedClaim raw observed claim s =
+      if raw = 0 ∨ raw > cap then (none, s) else (some raw, claim s) := by
+  by_cases h : 0 < raw ∧ raw ≤ cap
+  · have ok : ¬ (raw = 0 ∨ raw > cap) := by omega
+    simp [checkedClaim, selectTenant, h, ok]
+  · have bad : raw = 0 ∨ raw > cap := by omega
+    simp [checkedClaim, h, bad]
+
 end SessionChain

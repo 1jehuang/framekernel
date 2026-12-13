@@ -196,6 +196,7 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
             continue;
         };
         let mut s = SCHED.lock();
+        let gate = s.life.ap_gate()?;
         let domain = revalidate(&s, c, epoch, pid)?;
         // SCHED excludes concurrent publication and reclaim. A busy SLOT
         // is a retry, never a reason to wait or consume a runnable thread.
@@ -226,7 +227,7 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         let t = p.runnable.remove(i)?;
         at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);
         let (tid, regs, pml4) = (t.tid, t.regs, p.task.pml4);
-        s.life.bind_ap_gate();
+        gate.bind();
         mm::set_current_domain(domain);
         at(&MONO_LAG, cpu).store(p.mono_lag, Ordering::Relaxed);
         at(&OWNER, cpu).store(c, Ordering::Relaxed);

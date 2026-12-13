@@ -26,6 +26,17 @@ SET = """pub fn set_cpu_tenant(t: u64) {
     let t = session_step::dispatched(t).unwrap_or(NO_TENANT);
     CPU_TENANT[cpu_id()].store(t, Ordering::Release);
 }"""
+TOKEN = """pub struct DispatchTenant(u64);
+
+impl DispatchTenant {
+    pub fn checked(raw: u64) -> Option<Self> {
+        session_step::dispatched(raw).map(Self)
+    }
+
+    pub fn bind(self) {
+        set_cpu_tenant(self.0);
+    }
+}"""
 RAW = """pub fn dispatch_override() -> u64 {
     CPU_TENANT[cpu_id()].load(Ordering::Acquire)
 }"""
@@ -37,7 +48,7 @@ KANI = '#[cfg(kani)]\nmod core_sched_proofs {'
 
 
 def check(src):
-    for site in (INIT, ADAPTER, ISSUE, READ, SET, RAW, GATE, KANI):
+    for site in (INIT, ADAPTER, ISSUE, READ, SET, TOKEN, RAW, GATE, KANI):
         if src.count(site) != 1:
             raise ValueError('review session site: ' + site.splitlines()[0])
     # The two Kani stores simulate separate owners. Bind both to that module,
@@ -62,18 +73,22 @@ def main():
          'let status = hal::percpu::with_dispatch_tenant(tenant, || {\n        stats::user(|| {\n            hal::syscall::enter_user_mode('),
         (tasks, 'self.gate_identity = hal::percpu::gate_tenant(hal::percpu::cpu_id());'),
         (tasks, 'self.gate_identity = hal::percpu::NO_TENANT;'),
-        (tasks, 'hal::percpu::set_cpu_tenant(self.gate_identity);'),
+        (tasks, 'hal::percpu::DispatchTenant::checked(self.gate_identity)'),
         (tasks, 'Self(mm::current_domain(), hal::percpu::dispatch_override())'),
         (tasks, 'hal::percpu::set_cpu_tenant(self.1);'),
         (tasks, 'let _restore = RestoreIdleDomain::capture();'),
-        (tasks, 's.life.bind_ap_gate();\n            let regs = unpark_into'),
-        (lease, 's.life.bind_ap_gate();\n        mm::set_current_domain(domain);'),
+        (tasks, 'let Some(gate) = s.life.ap_gate() else {\n                hal::trap::set_ap_preempt_tick(AP_TICK, false);\n                return;\n            };\n            let Some(k) = s.rq.pick_next_on(cpu, now_ns()) else {'),
+        (lease, 'let gate = s.life.ap_gate()?;\n        let domain = revalidate(&s, c, epoch, pid)?;'),
+        (tasks, 'gate.bind();\n            let regs = unpark_into'),
+        (lease, 'gate.bind();\n        mm::set_current_domain(domain);'),
     ]:
         if source.count(anchor) != 1:
             raise SystemExit('review AP dispatch binding: ' + anchor)
     src = Path('crates/hal/src/percpu.rs').read_text()
     check(src)
     mutants = [
+        (TOKEN, TOKEN.replace('session_step::dispatched(raw).map(Self)', 'Some(Self(raw))')),
+        (TOKEN, TOKEN.replace('set_cpu_tenant(self.0)', 'set_cpu_tenant(1)')),
         (SET, SET.replace('cpu_id()', '0')),
         (RAW, RAW.replace('cpu_id()', '0')),
         ('CPU_TENANT[cpu.min(MAX_CPUS - 1)]', 'CPU_TENANT[0]'),

@@ -26,3 +26,9 @@ if out=$(sed 's/:= selectTenant issued observed/:= observed/' "$model" | lean --
 fi
 grep -q 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'BSP to AP: rejected reloading global tenant at adoption'
+if out=$(sed 's/else (none, s)$/else (none, claim s)/' "$model" | lean --stdin 2>&1); then
+    echo 'invalid AP consumed work' >&2
+    exit 1
+fi
+grep -q 'claim s = s' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'AP token: rejected consuming work on invalid dispatch'

@@ -391,6 +391,20 @@ pub fn set_cpu_tenant(t: u64) {
     CPU_TENANT[cpu_id()].store(t, Ordering::Release);
 }
 
+/// A validated dispatch identity, never the idle fallback. Obtain under
+/// the scheduler lock before consuming work, then install on this CPU.
+pub struct DispatchTenant(u64);
+
+impl DispatchTenant {
+    pub fn checked(raw: u64) -> Option<Self> {
+        session_step::dispatched(raw).map(Self)
+    }
+
+    pub fn bind(self) {
+        set_cpu_tenant(self.0);
+    }
+}
+
 /// Raw override for scoped AP restoration. Preserve fallback as a sentinel,
 /// not as the identity of the session current when entering the scope.
 pub fn dispatch_override() -> u64 {

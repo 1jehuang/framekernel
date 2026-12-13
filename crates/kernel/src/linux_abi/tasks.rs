@@ -85,9 +85,8 @@ impl RootLifetime {
         self.base = base;
         true
     }
-    fn bind_ap_gate(&self) {
-        assert!((1..=hal::percpu::MAX_TENANT).contains(&self.gate_identity));
-        hal::percpu::set_cpu_tenant(self.gate_identity);
+    fn ap_gate(&self) -> Option<hal::percpu::DispatchTenant> {
+        hal::percpu::DispatchTenant::checked(self.gate_identity)
     }
     fn begin_drain(&mut self, pid: i64) -> Option<root_drain::Ticket> {
         let ticket = root_drain::issue(self.root, self.lease_epoch, self.draining, pid)?;
@@ -1023,6 +1022,10 @@ pub fn ap_dispatch() {
                 hal::trap::set_ap_preempt_tick(AP_TICK, false);
                 return;
             }
+            let Some(gate) = s.life.ap_gate() else {
+                hal::trap::set_ap_preempt_tick(AP_TICK, false);
+                return;
+            };
             let Some(k) = s.rq.pick_next_on(cpu, now_ns()) else {
                 drop(s);
                 drop(g);
@@ -1042,7 +1045,7 @@ pub fn ap_dispatch() {
                 hal::trap::set_ap_preempt_tick(AP_TICK, false);
                 return;
             };
-            s.life.bind_ap_gate();
+            gate.bind();
             let regs = unpark_into(&mut s, k.0, &mut g);
             let proc = g.as_ref().expect("unparked");
             let pml4 = proc.task.pml4;
@@ -2887,12 +2890,16 @@ mod reseed_tests {
         let child = ProcessContext::new(12, crate::vfs::CowVfs::new(4096));
         s.life.root = Some(11);
         s.life.root_domain = 7;
+        for invalid in [0, hal::percpu::MAX_TENANT + 1, u64::MAX] {
+            s.life.gate_identity = invalid;
+            assert!(s.life.ap_gate().is_none());
+        }
         s.life.gate_identity = 42;
         hal::percpu::set_cpu_tenant(43);
         mm::set_current_domain(9);
         {
             let _idle = RestoreIdleDomain::capture();
-            s.life.bind_ap_gate();
+            s.life.ap_gate().unwrap().bind();
             on_cpu(&mut s, &child);
             assert_eq!(hal::percpu::gate_tenant(hal::percpu::cpu_id()), 42);
             assert_eq!(mm::current_domain(), 7);
