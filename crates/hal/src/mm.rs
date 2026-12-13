@@ -915,7 +915,7 @@ impl FrameAllocator {
 
     /// Record one more device mapping of an allocated frame. Must precede the
     /// IOMMU map (and bus mastering without an IOMMU). Fails if the frame is not
-    /// currently issued or the pin table is full; the caller must not map then.
+    /// currently issued, is draining, or the pin table is full; do not map then.
     pub fn dma_pin(&mut self, frame: &PhysFrame) -> bool {
         if !self.is_issued_live(frame.addr) {
             return false;
@@ -1482,8 +1482,20 @@ pub(crate) fn dma_pin_selftest() -> Result<(), &'static str> {
     if frame_stats().0 != before || !is_dma_pinned(addr) {
         return Err("free of a DMA-pinned frame was not deferred");
     }
+    // Probe the old address without installing a PTE or device mapping.
+    // Both gates must stay closed even after the first mapping retires.
+    let drain_closed = || {
+        !dma_pin(&PhysFrame::from_raw(addr))
+            && crate::dmaguard::claim_user(addr) == crate::dmaguard::Claim::Conflict
+    };
+    if !drain_closed() {
+        return Err("deferred frame admitted a new DMA or user claim");
+    }
     if !dma_unpin(addr) || frame_stats().0 != before {
         return Err("first unpin released a still-mapped frame");
+    }
+    if !drain_closed() {
+        return Err("partially drained frame admitted a new DMA or user claim");
     }
     if !dma_unpin(addr) || frame_stats().0 != before - 1 || is_dma_pinned(addr) {
         return Err("final unpin did not complete the deferred free");
@@ -1491,6 +1503,7 @@ pub(crate) fn dma_pin_selftest() -> Result<(), &'static str> {
     if dma_unpin(addr) || dma_pin(&PhysFrame::from_raw(addr)) {
         return Err("stale unpin/pin of a free frame accepted");
     }
+    crate::kprintln!("[rust-kernel] DMA drain: user and device claims refused at counts 2 and 1");
     crate::kprintln!("[rust-kernel] P0 DMA pin: deferred free until last IOMMU revocation passed");
     dma_user_exclusion_selftest()
 }

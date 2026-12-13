@@ -39,6 +39,11 @@ PATH="$d/bin:$PATH" check 1 "$good" 'serial log not retained'
 runner=run-qemu-amd-iommu.sh
 export AMD_IOMMU_MODE=amd AMD_IOMMU_LOG="$d/amd.serial"
 amd=$'IOMMU: AMD-Vi unit 0 at test translating\nIOMMU: attached test to domain 1 (AMD-Vi)\nIOMMU ok: AMD-Vi blocked NVMe DMA to unmapped frame\nP0 DMA pin\nAMD-Vi unit at test lacks interrupt remapping'
+drain='[rust-kernel] DMA drain: user and device claims refused at counts 2 and 1'
+for bad in '' "$drain FAILED" "$drain"$'\n'"$drain"; do
+  check 1 "$amd"$'\n'"$bad"$'\n'"$good" 'missing or ambiguous DMA drain receipt'
+done
+amd="$amd"$'\n'"$drain"$'\r'
 check 1 "$amd" 'expected one verdict'
 check 1 "$amd"$'\n[verdict] dma_ledger=65/4096' 'excessive retained grants'
 amd="$amd"$'\n'"$good"

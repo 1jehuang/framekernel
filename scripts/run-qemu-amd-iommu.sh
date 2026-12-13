@@ -17,6 +17,13 @@ grep -q 'IOMMU: AMD-Vi unit 0 at .* translating' "$LOG" || { echo "FAIL: AMD-Vi 
 grep -q 'IOMMU: attached .* to domain .* (AMD-Vi)' "$LOG" || { echo "FAIL: no device attached to an AMD-Vi domain" >&2; exit 1; }
 grep -q 'IOMMU ok: AMD-Vi blocked NVMe DMA to unmapped frame' "$LOG" || { echo "FAIL: unmapped DMA not blocked" >&2; exit 1; }
 grep -q 'P0 DMA pin' "$LOG" || { echo "FAIL: DMA pin selftest missing" >&2; exit 1; }
+python3 - "$LOG" <<'PY'
+import pathlib, sys
+rows = pathlib.Path(sys.argv[1]).read_bytes().split(b'\n')
+expected = b'[rust-kernel] DMA drain: user and device claims refused at counts 2 and 1'
+if rows[-1] or [r.removesuffix(b'\r') for r in rows if b'DMA drain:' in r] != [expected]:
+    sys.exit('FAIL: missing or ambiguous DMA drain receipt')
+PY
 if grep -q 'fail-closed\|DMA untranslated' "$LOG"; then echo "FAIL: IOMMU fell back" >&2; exit 1; fi
 if [[ "${AMD_IOMMU_MODE:-amd}" == amdir ]]; then
   grep -q 'AMD-Vi unit at .* interrupt remapping on' "$LOG" || { echo "FAIL: AMD-Vi IR DTEs not installed" >&2; exit 1; }
