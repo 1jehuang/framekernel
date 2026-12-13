@@ -8,11 +8,16 @@ hex). Count all missing acknowledgements and cross-tenant restores, including
 retries. Record host loss, replacement readiness and completed worker read on
 one monotonic observer clock. Only a validated read result is 'matched'.
 
+Before loss, retain the SHA-256 of the plan CSV in trusted storage independent
+of the observer. Do not derive the expected digest from the returned evidence.
 Checks reported observations only, not host identity, clock provenance, actual
 host loss, ledger completeness or the underlying bytes.
 """
 import argparse
 import csv
+import hashlib
+import io
+from pathlib import Path
 import re
 import sys
 
@@ -22,16 +27,42 @@ HEADER = (
     'host_loss_ns,replacement_ready_ns,read_result_ns,status'
 ).split(',')
 BUDGET_NS = 120_000_000_000
+PLAN_HEADER = 'sample,source_host,tenant,ack_commit,fixture_bytes,committed_sha256'.split(',')
 
 
-def check(stream, planned):
+def read_plan(path, digest, planned):
     if planned < 1:
         raise ValueError('at least one planned recovery required')
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('plan SHA-256 mismatch')
+    rows = csv.reader(io.StringIO(raw.decode('utf8'), newline=''), strict=True)
+    if next(rows, []) != PLAN_HEADER:
+        raise ValueError('unexpected plan header')
+    plan = {}
+    commits = set()
+    for line, row in enumerate(rows, 2):
+        if len(row) != len(PLAN_HEADER):
+            raise ValueError(f'plan line {line}: incomplete sample')
+        sample, source, tenant, ack, size, expected = row
+        if (not re.fullmatch(r'0|[1-9][0-9]*', sample) or int(sample) >= planned
+                or sample in plan or (tenant, ack) in commits
+                or not re.fullmatch(r'[a-z0-9][a-z0-9._:-]*', source)
+                or not all(s and s.isprintable() and s == s.strip() for s in (tenant, ack))
+                or size != str(1 << 30) or not re.fullmatch('[0-9a-f]{64}', expected)):
+            raise ValueError(f'plan line {line}: invalid or duplicate planned recovery')
+        plan[sample] = (source, tenant, ack, size, expected)
+        commits.add((tenant, ack))
+    if len(plan) != planned:
+        raise ValueError('incomplete recovery plan')
+    return plan
+
+
+def check(stream, plan):
+    pending = plan.copy()
     rows = csv.reader(stream, strict=True)
     if next(rows, []) != HEADER:
         raise ValueError('unexpected header')
-    seen = set()
-    commits = set()
     worst = 0
     for line, row in enumerate(rows, 2):
         if len(row) != len(HEADER) or row[-1] != 'matched':
@@ -41,26 +72,22 @@ def check(stream, planned):
         numbers = sample, size, missing, foreign, loss, ready, result
         if not all(s.isascii() and s.isdecimal() for s in numbers):
             raise ValueError(f'line {line}: expected unsigned decimal fields')
-        i, size, missing, foreign, loss, ready, result = map(int, numbers)
-        if i >= planned or i in seen:
-            raise ValueError(f'line {line}: duplicate or out-of-range sample')
-        seen.add(i)
+        if pending.pop(sample, None) != (source, tenant, ack, size, digest):
+            raise ValueError(f'line {line}: repeated or unplanned recovery')
+        missing, foreign, loss, ready, result = map(int, numbers[2:])
         if not all(re.fullmatch(r'[a-z0-9][a-z0-9._:-]*', h) for h in (source, replacement)) or source == replacement:
             raise ValueError(f'line {line}: expected distinct physical host IDs')
         if not tenant.strip() or tenant != owner or foreign:
             raise ValueError(f'line {line}: invalid tenant or cross-tenant restore')
         if not ack.strip() or ack != restored or missing:
             raise ValueError(f'line {line}: missing or mismatched acknowledged commit')
-        if (tenant, ack) in commits:
-            raise ValueError(f'line {line}: duplicate acknowledged commit for tenant')
-        commits.add((tenant, ack))
-        if size != 1 << 30 or not re.fullmatch('[0-9a-f]{64}', digest) or digest != recovered:
+        if digest != recovered:
             raise ValueError(f'line {line}: expected matching 1 GiB fixture hashes')
         if not loss <= ready < result:
             raise ValueError(f'line {line}: invalid event order')
         worst = max(worst, result - ready)
-    if len(seen) != planned:
-        raise ValueError(f'got {len(seen)} of {planned} planned recoveries')
+    if pending:
+        raise ValueError(f'missing {len(pending)} planned recoveries')
     return worst
 
 
@@ -69,10 +96,12 @@ if __name__ == '__main__':
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('samples', type=argparse.FileType('r', encoding='utf8'))
     parser.add_argument('--planned', type=int, required=True)
+    parser.add_argument('--plan', type=Path, required=True, help='pre-loss CSV: ' + ','.join(PLAN_HEADER))
+    parser.add_argument('--plan-sha256', required=True, help='independently retained lowercase plan digest')
     args = parser.parse_args()
     try:
-        worst = check(args.samples, args.planned)
+        worst = check(args.samples, read_plan(args.plan, args.plan_sha256, args.planned))
     except (ValueError, OSError, csv.Error) as e:
         sys.exit(f'invalid recovery evidence: {e}')
-    print(f'recoveries={args.planned} max_ready_to_read_ns={worst} budget_ns={BUDGET_NS}')
+    print(f'recoveries={args.planned} max_ready_to_read_ns={worst} budget_ns={BUDGET_NS} plan_sha256={args.plan_sha256}')
     sys.exit(0 if worst <= BUDGET_NS else 1)

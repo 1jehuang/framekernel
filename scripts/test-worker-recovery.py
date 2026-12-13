@@ -1,10 +1,13 @@
 """Synthetic recovery evidence, not a physical host-loss test."""
+import hashlib
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 CHECKER = Path(__file__).with_name('check-worker-recovery.py')
+PLAN_HEADER = 'sample,source_host,tenant,ack_commit,fixture_bytes,committed_sha256'
 HEADER = ('sample,source_host,replacement_host,tenant,restored_tenant,ack_commit,restored_commit,'
           'fixture_bytes,committed_sha256,restored_sha256,missing_acks,cross_tenant_restores,'
           'host_loss_ns,replacement_ready_ns,read_result_ns,status')
@@ -18,9 +21,28 @@ def sample(i=0, **changes):
     return ','.join(map(str, fields.values()))
 
 
-def run(rows, planned=1, header=HEADER):
-    return subprocess.run([sys.executable, CHECKER, '-', '--planned', str(planned)],
-                          input='\n'.join([header, *rows]) + '\n', text=True, capture_output=True)
+def receipt(i=0, tenant='alice', commit=None):
+    return f'{i},metal-a,{tenant},{commit or f"c{i+1}"},1073741824,' + 'a' * 64
+
+
+def plan_bytes(*rows):
+    return ('\r\n'.join([PLAN_HEADER, *rows]) + '\r\n').encode()
+
+
+def run(rows, planned=1, header=HEADER, plan=None, digest=None, omit=None):
+    if plan is None:
+        plan = plan_bytes(*(receipt(i) for i in range(planned)))
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'plan.csv'
+        path.write_bytes(plan)
+        args = [sys.executable, CHECKER, '-']
+        flags = {'--planned': str(planned), '--plan': path,
+                 '--plan-sha256': hashlib.sha256(plan).hexdigest() if digest is None else digest}
+        for flag, value in flags.items():
+            if flag != omit:
+                args.extend([flag, value])
+        return subprocess.run(args, input='\n'.join([header, *rows]) + '\n',
+                              text=True, capture_output=True)
 
 
 class Recovery(unittest.TestCase):
@@ -45,8 +67,41 @@ class Recovery(unittest.TestCase):
     def test_relabelled_receipt_cannot_replace_a_missing_commit(self):
         self.invalid([sample(), sample(1, ack_commit='c1', restored_commit='c1')], 2)
         other = sample(1, tenant='bob', restored_tenant='bob', ack_commit='c1', restored_commit='c1')
-        result = run([sample(), other], 2)
+        result = run([sample(), other], 2, plan=plan_bytes(receipt(), receipt(1, 'bob', 'c1')))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_required_flags(self):
+        for flag in ('--planned', '--plan', '--plan-sha256'):
+            with self.subTest(flag=flag):
+                result = run([sample()], omit=flag)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('required: ' + flag, result.stderr)
+                self.assertEqual(result.stdout, '')
+
+    def test_matching_restores_must_match_plan(self):
+        for change in [dict(tenant='bob', restored_tenant='bob'),
+                       dict(ack_commit='c9', restored_commit='c9'),
+                       dict(committed_sha256='b' * 64, restored_sha256='b' * 64),
+                       dict(source_host='metal-c')]:
+            with self.subTest(change=change):
+                self.invalid([sample(**change)])
+        self.invalid([sample(0, sample=1), sample(1, sample=0)], 2)
+
+    def test_digest_pins_raw_line_endings(self):
+        plan = plan_bytes(receipt())
+        normalized = plan.replace(b'\r\n', b'\n')
+        self.invalid([sample()], plan=plan, digest=hashlib.sha256(normalized).hexdigest())
+        self.invalid([sample()], digest='not-hex')
+
+    def test_invalid_plans(self):
+        for plan in [b'', b'\xff', plan_bytes(), plan_bytes('"unterminated'),
+                     plan_bytes(receipt() + ',extra'), plan_bytes(receipt(1)),
+                     plan_bytes(receipt()).replace(b'source_host', b'host')]:
+            with self.subTest(plan=plan):
+                self.invalid([sample()], plan=plan)
+        self.invalid([sample(), sample(1)], 2, plan=plan_bytes(receipt(), receipt(1), receipt()))
+        self.invalid([sample(), sample(1, ack_commit='c1', restored_commit='c1')], 2,
+                     plan=plan_bytes(receipt(), receipt(1, commit='c1')))
 
     def test_plan_and_format(self):
         self.invalid([], 0)
