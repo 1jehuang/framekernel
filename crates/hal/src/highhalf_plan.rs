@@ -2,6 +2,7 @@
 //!
 //! Verus (root `crates/hal/verus/highhalf_plan.rs`): every DIR64 slot handed
 //! to the patcher lies wholly inside the image (`rva + 8 <= size_of_image`),
+//! every complete slot is accepted (including the final eight bytes),
 //! and relocation moves exactly the in-image pointers, by exactly the
 //! direct-map offset, without overflow for an image and offset below the
 //! address-space limits the caller guarantees.
@@ -14,6 +15,7 @@ use vstd::prelude::*;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
+        r.is_some() <==> page as int + (v & 0xfff) as int + 8 <= size_of_image as int,
         r matches Some(rva) ==> rva as int == page as int + (v & 0xfff) as int
             && rva as u64 + 8 <= size_of_image as u64,
 ))]
