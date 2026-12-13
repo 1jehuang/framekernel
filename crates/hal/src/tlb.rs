@@ -469,8 +469,10 @@ impl Responder for X86Responder {
                 hw::adopt_kernel_root(k, BOOTSTRAP_ROOT.load(Ordering::Acquire));
             }
             hw::flush_all();
+            // Keep the owner snapshot and all prune writes in this IF=0
+            // interval, even when a polling responder entered with IF=1.
+            prune_roots(self_index());
         });
-        prune_roots(self_index());
     }
     fn ack(&mut self, cpu: usize, generation: u64) {
         GEN.ack(cpu, generation);
@@ -597,8 +599,10 @@ pub fn register_cpu(index: usize, base: u64) {
         || ONLINE[index].store(true, Ordering::SeqCst),
         || {
             #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-            hw::flush_all();
-            prune_roots(index);
+            hw::irq_off(|| {
+                hw::flush_all();
+                prune_roots(index);
+            });
         },
     );
 }

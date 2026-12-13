@@ -163,6 +163,68 @@ pub open spec fn step(s: Cpu, e: Ev) -> Cpu {
     }
 }
 
+/// After the full flush, count loop iterations (None stutters), then one
+/// final conditional overflow clear. No other writer runs during the prune.
+pub open spec fn prune_prefix(s: Cpu, plan: [Option<u64>; SLOTS], clear: bool, n: nat) -> Cpu
+    decreases n
+{
+    if n == 0 {
+        Cpu { cached: Set::empty().insert(s.cur), ..s }
+    } else {
+        let p = prune_prefix(s, plan, clear, (n - 1) as nat);
+        if n <= SLOTS {
+            match plan@[n - 1] {
+                Some(v) => Cpu { slots: p.slots.update(n - 1, v), ..p },
+                None => p,
+            }
+        } else if clear { Cpu { ovf: false, ..p } } else { p }
+    }
+}
+
+pub proof fn lemma_prune_prefix(s: Cpu, snap: [u64; SLOTS], plan: [Option<u64>; SLOTS],
+    clear: bool, kernel: u64, n: nat)
+    requires enabled(s, Ev::Prune { snap, plan, clear }, kernel), n <= SLOTS + 1,
+    ensures ({
+        let t = prune_prefix(s, plan, clear, n);
+        &&& t == Cpu { slots: t.slots, ovf: n <= SLOTS && s.ovf || !clear && s.ovf,
+                       cached: Set::empty().insert(s.cur), ..s }
+        &&& t.slots.len() == SLOTS
+        &&& forall|i: int| 0 <= i < SLOTS ==> #[trigger] t.slots[i] ==
+                (if i < n { applied(snap, plan, i) } else { s.slots[i] })
+        &&& forall|i: int| 0 <= i < SLOTS && keep(s.slots[i], s.cur, s.last, kernel)
+                ==> #[trigger] t.slots[i] == s.slots[i]
+        &&& forall|r: u64| keep(r, s.cur, s.last, kernel) && adv(s, r) ==> #[trigger] adv(t, r)
+        &&& n == SLOTS + 1 ==> t == step(s, Ev::Prune { snap, plan, clear })
+    }),
+    decreases n
+{
+    let t = prune_prefix(s, plan, clear, n);
+    if n > 0 {
+        lemma_prune_prefix(s, snap, plan, clear, kernel, (n - 1) as nat);
+    }
+    assert forall|i: int| 0 <= i < SLOTS implies #[trigger] t.slots[i] ==
+        (if i < n { applied(snap, plan, i) } else { s.slots[i] }) by {
+        if i == n - 1 { assert(snap@[i] == s.slots[i]); }
+    }
+    assert forall|i: int| 0 <= i < SLOTS && keep(s.slots[i], s.cur, s.last, kernel)
+        implies #[trigger] t.slots[i] == s.slots[i] by {
+        assert(snap@[i] == s.slots[i]);
+        assert(plan@[i].is_none());
+    }
+    if n == SLOTS + 1 {
+        assert(t.slots =~= step(s, Ev::Prune { snap, plan, clear }).slots);
+    }
+    assert forall|r: u64| keep(r, s.cur, s.last, kernel) && adv(s, r)
+        implies #[trigger] adv(t, r) by {
+        if n == SLOTS + 1 {
+            lemma_prune_keeps(s, snap, plan, clear, kernel, r);
+        } else if !s.ovf {
+            let i = choose|i: int| 0 <= i < SLOTS && s.slots[i] == r;
+            assert(t.slots[i] == r);
+        }
+    }
+}
+
 /// Prune keeps every kept root advertised.
 proof fn lemma_prune_keeps(s: Cpu, snap: [u64; SLOTS], plan: [Option<u64>; SLOTS], clear: bool,
     kernel: u64, r: u64)

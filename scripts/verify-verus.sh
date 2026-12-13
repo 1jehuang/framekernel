@@ -811,6 +811,8 @@ MUTANTS=(
   "crates/hal/verus/frame_compose.rs|crates/hal/src/frame_compose.rs|        let cleared = Life { pins: l.pins.remove(f), deferred: l.deferred.remove(f), ..l };|        let cleared = Life { pins: l.pins.remove(f), ..l };|final unpin leaves a stale deferred mark"
   "crates/hal/verus/frame_compose.rs|crates/hal/src/frame_compose.rs|        if l.deferred.contains(f) { gated_free(cleared, f, stack_full, full) } else { cleared }|        cleared|final unpin drops the deferred free"
   "crates/hal/verus/frame_compose.rs|crates/hal/src/frame_compose.rs|            Life { extra: l.extra.insert(f, (l.extra[f] - 1) as nat), ..l }|            Life { extra: l.extra.remove(f), ..l }|put on a multiply-shared frame drops all sharers"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|p.slots.update(n - 1, v)|p.slots.update(0, v)|prune prefix overwrites first slot"
+  "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|Cpu { cached: Set::empty().insert(s.cur), ..s }|Cpu { cached: Set::empty().insert(s.cur), ovf: false, ..s }|prune prefix clears overflow before first write"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|!run(init_ap(kernel, boot), before).ovf,|true,|negative root scan ignores initial overflow"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|run(s, during.take(n)).slots[i] != r|run(s, during.take(n)).slots[0] != r|negative root scan repeats slot zero"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|&& #[trigger] during[k] is Prune|&& #[trigger] during[k] is Load|negative root scan mistakes a load for retirement"

@@ -74,6 +74,15 @@ ALLOWED = {
 
 # Required bodies: (file, impl-or-None, fn, [regexes that must all match]).
 BODIES = [
+    (TLB, None, "register_cpu", [r"hw::irq_off\(\|\| \{\s*hw::flush_all\(\);\s*prune_roots\(index\);\s*\}\);"]),
+    (PROTO, None, "prune", [
+        r"\A\s*let last = s\.last\(\);\s*let mut snap = \[0u64; SLOTS\];\s*let mut i = 0;\s*"
+        r"while i < SLOTS \{\s*snap\[i\] = s\.get\(i\);\s*i \+= 1;\s*\}\s*"
+        r"let \(plan, clear_ovf\) = crate::rootset_plan::prune_plan\(snap, cur, last, kernel\);\s*"
+        r"let mut i = 0;\s*while i < SLOTS \{\s*if let Some\(v\) = plan\[i\] \{\s*"
+        r"s\.set\(i, v\);\s*\}\s*i \+= 1;\s*\}\s*if clear_ovf \{\s*s\.set_ovf\(false\);\s*\}\s*\Z"]),
+    (PROTO, "impl rootset::Slots for RootCells<'_>", "set", [r"\A\s*self\.slots\[i\]\.store\(v, Ordering::SeqCst\);\s*\Z"]),
+    (PROTO, "impl rootset::Slots for RootCells<'_>", "set_ovf", [r"\A\s*self\.ovf\.store\(v, Ordering::SeqCst\);\s*\Z"]),
     (TLB, None, "CpuRoots", [r"\A\s*RootCells \{\s*slots: &ROOTS\[cpu\],\s*ovf: &ROOTS_OVF\[cpu\],\s*last: &LAST_NOTED\[cpu\],\s*\}\s*\Z"]),
     (PROTO, None, "holds", [r"\A\s*crate::rootset_plan::may_hold\(s\.ovf\(\), root, \|i\| s\.get\(i\)\)\s*\Z"]),
     (PROTO, "impl rootset::Slots for RootCells<'_>", "get", [r"\A\s*self\.slots\[i\]\.load\(Ordering::SeqCst\)\s*\Z"]),
@@ -90,7 +99,7 @@ BODIES = [
     (TLB, "impl Responder for X86Responder", "flush_all", [
         r"hw::irq_off\(\|\| \{\s*let k = KERNEL_ROOT\.load\(Ordering::SeqCst\);\s*"
         r"if k != 0 \{\s*hw::adopt_kernel_root\(k, BOOTSTRAP_ROOT\.load\(Ordering::Acquire\)\);\s*\}\s*"
-        r"hw::flush_all\(\);\s*\}\);\s*prune_roots\(self_index\(\)\);" ]),
+        r"hw::flush_all\(\);\s*prune_roots\(self_index\(\)\);\s*\}\);" ]),
     (TLB, "impl Responder for X86Responder", "ack", [r"^\s*GEN\.ack\(cpu, generation\);\s*$"]),
     (TLB, None, "wants_ipi", [r"online && \(!user_only \|\| user\(\)\) && \(root == 0 \|\| holds\(\)\)"]),
     (TLB, None, "flush_page_targets",
@@ -240,7 +249,16 @@ MUTANTS = [
      TLB, "            APIC_ID[cpu].load(Ordering::Acquire),\n            0x4000 | TLB_VECTOR as u32,",
      "            APIC_ID[0].load(Ordering::Acquire),\n            0x4000 | TLB_VECTOR as u32,"),
     ("responder acks without a full flush",
-     TLB, "            hw::flush_all();\n        });\n        prune_roots(self_index());", "        });\n        prune_roots(self_index());"),
+     TLB, "            hw::flush_all();\n            // Keep the owner", "            // Keep the owner"),
+    ("polling responder re-enables IRQ before pruning", TLB,
+     "            prune_roots(self_index());\n        });", "        });\n        prune_roots(self_index());"),
+    ("enrollment prune outside IRQ guard", TLB,
+     "                prune_roots(index);\n            });", "            });\n            prune_roots(index);"),
+    ("prune drops overflow before slot writes", PROTO, "if let Some(v) = plan[i] {",
+     "s.set_ovf(false); if let Some(v) = plan[i] {"),
+    ("prune overwrites slot zero", PROTO, "s.set(i, v);", "s.set(0, v);"),
+    ("prune loses SC slot publication", PROTO, "self.slots[i].store(v, Ordering::SeqCst);",
+     "self.slots[i].store(v, Ordering::Relaxed);"),
     ("polling responder skips bootstrap adoption", TLB,
      "hw::adopt_kernel_root(k, BOOTSTRAP_ROOT.load(Ordering::Acquire));", ""),
     ("responder samples bootstrap instead of published kernel root", TLB,
