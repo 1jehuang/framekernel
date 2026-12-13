@@ -208,8 +208,8 @@ def unique(spans, signature):
 METHODS = {
     'init_with': 'dbb444fb3f7dba0e7a8afeabb7281492de08623a6f1ccef16d7d24649cb72fea',
     'recover_probe_frame': '808af0e083628b86b390840f084b53497db63083085d332fb31baa1273fd6215',
-    'stale_dma_probe': '448952fe100f75be3bcdb6227221b99b45c6eb0fa94320ed39fbe9cb8be6d9d1',
-    'unmapped_dma_probe': 'f43e45de966e36f994fe5bf427472bfec48d6a33f109ba6543b0596eac9cd651',
+    'stale_dma_probe': '6ee5fa62187a6c2e3b443a5e781edf570abaec95417374c79fdc5c1cf9a1da92',
+    'unmapped_dma_probe': '8db420e01814b3a033b9fec6012fb4f723574f2cddb99c7873a94d74f0a58f98',
 }
 
 
@@ -224,7 +224,12 @@ def check(source):
     prefix = tokens(INIT_PREFIX)
     if init[0][:len(prefix)] != prefix:
         raise ValueError('expected disable, queue programming and enable acknowledgement')
-    checked = [wrapper]
+    scan = unique(root, 'fn probe_changed')
+    if scan[0] != tokens('''unsafe fn probe_changed(page: *const u8) -> bool {
+        (0..4096).any(|i| { unsafe { page.add(i).read_volatile() != 0 } })
+    }'''):
+        raise ValueError('expected full-page volatile NVMe probe observation')
+    checked = [wrapper, scan]
     for name, expected_hash in METHODS.items():
         method = unique(methods, 'fn ' + name)
         if hashlib.sha256('\0'.join(method[0]).encode()).hexdigest() != expected_hash:
@@ -241,6 +246,9 @@ def check(source):
 
 
 def mutations():
+    yield '(0..4096).any', '(0..4095).any'
+    yield 'page.add(i).read_volatile()', 'page.add(i).read()'
+    yield 'let touched = unsafe { super::probe_changed', 'let touched = false && unsafe { super::probe_changed'
     yield 'me.bulk.drain(keep..)', 'me.bulk.drain(keep..keep)'
     yield 'if me.claim.is_none()', 'if false'
     yield 'core::mem::forget(me.claim.take());', 'drop(me.claim.take());'

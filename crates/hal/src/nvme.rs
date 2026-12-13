@@ -167,6 +167,34 @@ fn reset_deadline_requires_an_observed_disabled_status() {
     }
 }
 
+/// Observe the entire zeroed probe frame, including the last byte. This
+/// detects nonzero residue, not writes that leave identical bytes behind.
+///
+/// # Safety
+/// `page` must remain readable and exclusively owned for all 4096 bytes.
+unsafe fn probe_changed(page: *const u8) -> bool {
+    (0..4096).any(|i| {
+        // SAFETY: the range is bounded by the caller's page allocation.
+        unsafe { page.add(i).read_volatile() != 0 }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn probe_detects_every_single_byte_change() {
+    let mut page = [0u8; 4096];
+    // SAFETY: this local array owns a complete page throughout the test.
+    unsafe {
+        assert!(!probe_changed(page.as_ptr()));
+        for i in 0..page.len() {
+            page[i] = 1;
+            assert!(probe_changed(page.as_ptr()), "missed byte {i}");
+            page[i] = 0;
+        }
+        assert!(!probe_changed(page.as_ptr()));
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod driver {
     extern crate alloc;
@@ -791,8 +819,7 @@ mod driver {
                 .submit_and_wait(&mut self.guard, self.bar0, self.dstrd, cmd);
             let f = self.recover_probe_frame(f)?;
             // SAFETY: as above; the frame is still ours (not yet freed).
-            let touched =
-                unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(f.addr() + 4)) } != 0;
+            let touched = unsafe { super::probe_changed(crate::phys::ptr::<u8>(f.addr())) };
             let faults = crate::iommu::poll_faults();
             mm::dealloc_frame(f);
             if !(granted_ok && wrote) {
@@ -826,8 +853,7 @@ mod driver {
                 .submit_and_wait(&mut self.guard, self.bar0, self.dstrd, cmd);
             let stray = self.recover_probe_frame(stray)?;
             // SAFETY: `stray` is our exclusively owned 4 KiB frame.
-            let touched =
-                unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(stray.addr() + 4)) } != 0;
+            let touched = unsafe { super::probe_changed(crate::phys::ptr::<u8>(stray.addr())) };
             let faults = crate::iommu::poll_faults();
             mm::dealloc_frame(stray);
             // The device may still report success (QEMU drops failed DMA
