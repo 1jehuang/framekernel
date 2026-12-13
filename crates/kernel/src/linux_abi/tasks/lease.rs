@@ -39,6 +39,13 @@ fn at<T, const N: usize>(a: &[T; N], i: usize) -> &T {
 static LEASE: [Lease; NCPU] = [const { Lease::new() }; NCPU];
 /// Root adoption owning this CPU's lease. Published under SCHED with the runqueue claim.
 static EPOCH: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
+/// Boot-wide assignment serials distinguish repeated runs of the same thread.
+/// Only take writes ASSIGN, under SCHED and before publishing the PID.
+static ASSIGN: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
+fn reserve(next: &AtomicU64) -> Option<u64> {
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+}
 /// Per CPU: tid of the leased thread (published by the lease pid).
 static TID: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 /// Per CPU: the owner wants the lease back at the next tick (a signal).
@@ -50,6 +57,7 @@ static MONO_LAG: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 /// A handed-back lease image for `reclaim`.
 #[derive(Clone, Copy)]
 pub(super) struct Handback {
+    serial: u64,
     epoch: u64,
     pub pid: i64,
     pub tid: u64,
@@ -181,7 +189,10 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         };
         let mut s = SCHED.lock();
         let domain = revalidate(&s, c, epoch, pid)?;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let serial = reserve(&NEXT)?;
         let t = p.runnable.remove(i)?;
+        at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);
         let (tid, regs, pml4) = (t.tid, t.regs, p.task.pml4);
         mm::set_current_domain(domain);
         at(&MONO_LAG, cpu).store(p.mono_lag, Ordering::Relaxed);
@@ -213,6 +224,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
     if pid == 0 {
         return false;
     }
+    let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed);
     let epoch = at(&EPOCH, cpu).load(Ordering::Relaxed);
     let tid = at(&TID, cpu).load(Ordering::Relaxed);
     at(&RECALL, cpu).store(false, Ordering::Relaxed);
@@ -230,7 +242,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
             let Some(mut s) = SCHED.try_lock() else {
                 return false;
             };
-            if !owns_completion(&s, epoch, cpu, pid, tid) {
+            if !owns_completion(&s, serial, epoch, cpu, pid, tid) {
                 return true;
             }
             // The initial BSP root has no running entry.
@@ -263,7 +275,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
         let Some(mut s) = SCHED.try_lock() else {
             return false;
         };
-        if !owns_completion(&s, epoch, cpu, pid, tid) {
+        if !owns_completion(&s, serial, epoch, cpu, pid, tid) {
             return true;
         }
         // The owner may have migrated between dropping SCHED and locking
@@ -286,6 +298,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
         // A reclaim waiting on this CPU gets the image through `SLOT`.
         let deposit = || {
             *at(&SLOT, cpu).lock() = Some(Handback {
+                serial,
                 epoch,
                 pid,
                 tid,
@@ -360,22 +373,35 @@ pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
     out
 }
 
-fn owns_completion(s: &Sched, epoch: u64, cpu: usize, pid: i64, tid: u64) -> bool {
+fn owns_completion(s: &Sched, serial: u64, epoch: u64, cpu: usize, pid: i64, tid: u64) -> bool {
     use super::root_drain::{owns_completion as verdict, pid_word};
     let active = s.life.lease_epoch;
     let current = s.rq.current_on(cpu);
+    let assigned = at(&ASSIGN, cpu).load(Ordering::Relaxed);
+    let fresh = verdict(assigned, serial, current, pid, tid);
     let allowed = verdict(active, epoch, current, pid, tid);
     if let Some((owner, thread)) = current {
+        hal::form_handback::check(
+            [
+                assigned,
+                serial,
+                pid_word(owner),
+                pid_word(pid),
+                thread,
+                tid,
+            ],
+            fresh,
+        );
         hal::form_handback::check(
             [active, epoch, pid_word(owner), pid_word(pid), thread, tid],
             allowed,
         );
     }
-    allowed
+    allowed && fresh
 }
 
 fn retire_handback(s: &mut Sched, cpu: usize, h: &Handback) -> bool {
-    if !owns_completion(s, h.epoch, cpu, h.pid, h.tid) {
+    if !owns_completion(s, h.serial, h.epoch, cpu, h.pid, h.tid) {
         return false;
     }
     s.rq.release_on(cpu, now_ns());
@@ -389,7 +415,11 @@ fn stale_handback_cannot_retire_reused_root_thread() {
     let mut s = super::reseed_tests::empty_sched();
     let (cpu, pid, tid) = (1, 1, 2);
     assert!(s.life.adopt(pid, 7, 0x1000));
+    let next = AtomicU64::new(u64::MAX - 2);
+    let serial = reserve(&next).unwrap();
+    at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);
     let old = Handback {
+        serial,
         epoch: s.life.lease_epoch,
         pid,
         tid,
@@ -398,8 +428,22 @@ fn stale_handback_cannot_retire_reused_root_thread() {
     };
     s.rq.run_on(cpu, (pid, tid), 1);
     assert!(!retire_handback(&mut s, 0, &old));
-    assert!(!owns_completion(&s, old.epoch, cpu, pid, tid + 1));
-    assert!(!owns_completion(&s, old.epoch, cpu, pid + 1, tid));
+    assert!(!owns_completion(
+        &s,
+        old.serial,
+        old.epoch,
+        cpu,
+        pid,
+        tid + 1
+    ));
+    assert!(!owns_completion(
+        &s,
+        old.serial,
+        old.epoch,
+        cpu,
+        pid + 1,
+        tid
+    ));
     assert_eq!(s.rq.current_on(cpu), Some((pid, tid)));
     let ticket = s.life.begin_drain(pid).unwrap();
     assert!(retire_handback(&mut s, cpu, &old));
@@ -413,6 +457,14 @@ fn stale_handback_cannot_retire_reused_root_thread() {
         ..old
     };
     assert!(retire_handback(&mut s, cpu, &new));
+    let serial = reserve(&next).unwrap();
+    assert_eq!(reserve(&next), None);
+    assert_eq!(reserve(&next), None);
+    at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);
+    s.rq.run_on(cpu, (pid, tid), 3);
+    assert!(!retire_handback(&mut s, cpu, &new));
+    assert_eq!(s.rq.current_on(cpu), Some((pid, tid)));
+    assert!(retire_handback(&mut s, cpu, &Handback { serial, ..new }));
     assert_eq!(s.rq.current_on(cpu), None);
 }
 
