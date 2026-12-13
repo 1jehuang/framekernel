@@ -14,7 +14,7 @@
 //! Teardown (step 4): every path that frees an address space or snapshots
 //! a process first calls [`reclaim`] with `SCHED` held. It flags each CPU
 //! leasing in that space (`WANT` + recall + resched IPI); the leasing CPU
-//! deposits its live image in `SLOT` without taking any lock and leaves the
+//! deposits its live image under only the `SLOT` lock and leaves the
 //! root, and `reclaim` waits until `HELD` shows it gone before returning
 //! the images (put back by freeze, dropped by exit/exec/kill).
 
@@ -297,14 +297,18 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
     loop {
         // A reclaim waiting on this CPU gets the image through `SLOT`.
         let deposit = || {
-            *at(&SLOT, cpu).lock() = Some(Handback {
+            let image = Handback {
                 serial,
                 epoch,
                 pid,
                 tid,
                 regs,
                 sig,
-            })
+            };
+            // Never acknowledge a collision: preserve the first image and
+            // stop before merge_step can clear PID or signal departure.
+            let accepted = super::root_drain::deposit_once(&mut *at(&SLOT, cpu).lock(), image);
+            assert!(accepted, "occupied lease handback slot");
         };
         match at(&LEASE, cpu).merge_step(deposit, &locked) {
             Merge::Retry => {}

@@ -159,3 +159,30 @@ mod tests {
         assert!(!owns(Some((i64::MIN, 0))));
     }
 }
+
+/// Caller holds the per-CPU slot lock. Refusal leaves the original image intact.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (*old(slot) is None),
+            *final(slot) == (if r { Some(image) } else { *old(slot) }),
+))]
+pub(super) fn deposit_once<T>(slot: &mut Option<T>, image: T) -> bool {
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(image);
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn outstanding_image_is_never_replaced() {
+    let mut slot = None;
+    assert!(deposit_once(&mut slot, (1, 7)));
+    assert!(!deposit_once(&mut slot, (1, 7)));
+    assert!(!deposit_once(&mut slot, (2, 9)));
+    assert_eq!(slot.take(), Some((1, 7)));
+    assert_eq!(slot.take(), None);
+    assert!(deposit_once(&mut slot, (2, 9)));
+    assert_eq!(slot.take(), Some((2, 9)));
+}

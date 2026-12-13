@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if slot.is_some() {|if false {|overwrite pending handback"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|current == kernel && held != kernel|held != kernel|lease acknowledges without CR3 readback"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|runnable == 0 && leased != 0|runnable == 0 && leased > 1|private futex misses sole leased sibling"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|_ => Destination::Retry,|_ => Destination::Dock,|stale dock consumes migrated lease"
