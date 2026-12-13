@@ -75,3 +75,23 @@ for branch in none some.pending some.fatal; do
     grep -Fxq "case $branch" <<<"$out" || { echo "$out" >&2; exit 1; }
 done
 echo 'NVMe retirement: rejected forgetting frames without disable acknowledgement'
+
+# Build both prerequisites from the checked files, not stale Lake objects.
+objects=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/nvme-lean.XXXXXXXX")
+trap 'rm -rf "$objects"' EXIT
+mkdir "$objects/RkProofs"
+export LEAN_PATH="$objects"
+for unit in NvmeClaim NvmeDisable NvmeRetirement; do
+    lean -DwarningAsError=true -o "$objects/RkProofs/$unit.olean" "RkProofs/$unit.lean"
+done
+printf 'import RkProofs.NvmeRetirement\n#print axioms RkProofs.NvmeRetirement.quarantine\n' |
+    lean --stdin | grep -Fx "'RkProofs.NvmeRetirement.quarantine' depends on axioms: [propext, Classical.choice, Quot.sound]"
+for rewrite in 's/(decide (poll n samples = some .disabled))/true/' \
+               's/disabled)) (xs.map Prod.snd)/disabled)) (xs.tail.map Prod.snd)/'; do
+    if out=$(sed "$rewrite" RkProofs/NvmeRetirement.lean | lean --stdin 2>&1); then
+        echo "NVMe claim adapter mutation survived: $rewrite" >&2
+        exit 1
+    fi
+    grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "NVMe claim adapter: rejected $rewrite"
+done
