@@ -11,7 +11,10 @@
 #   scripts/loom-ordering-mutants.sh          (hosted justrust build)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRATCH="${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/loom-ordering-mutants"
+SCRATCH=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/loom-ordering-mutants.XXXXXXXX")
+trap 'rm -rf "$SCRATCH"' EXIT
+builder=cargo
+if command -v justrust >/dev/null 2>&1; then builder=justrust; fi
 TEST=loom_orderings
 P=crates/hal/src/tlb_protocol.rs
 L=crates/kernel/src/lease_handshake.rs
@@ -57,7 +60,7 @@ EOF
 
 run() { # -> 0 pass, 1 test failure, 2 other error
   local out
-  if out=$(cd "$SCRATCH/ws" && justrust test -p modelcheck --release --test "$TEST" 2>&1); then
+  if out=$(cd "$SCRATCH/ws" && "$builder" test -p modelcheck --release --test "$TEST" 2>&1); then
     return 0
   fi
   if grep -qE "test result: FAILED|tests? failed" <<<"$out"; then return 1; fi
@@ -94,6 +97,5 @@ for m in "${REDUNDANT[@]}"; do
     *) echo "[loom-ord] FAIL redundant row build error" >&2; fail=1 ;;
   esac
 done
-rm -rf "$SCRATCH/ws"
 [[ $fail == 0 ]] && echo "[loom-ord] OK: every load-bearing SMP ordering is required by Loom"
 exit $fail

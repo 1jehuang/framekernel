@@ -16,6 +16,7 @@ run efi-descriptor-sites python3 scripts/verify-efi-descriptor-sites.py --selfte
 run mem-quota-sites python3 scripts/verify-mem-quota-sites.py --selftest
 run live-worker-host-tests python3 scripts/test-live-worker-host.py
 run live-worker-input-tests python3 scripts/test-live-worker-inputs.py
+run modelcheck-runner-tests python3 scripts/test-modelcheck-runner.py
 run worker-recovery-tests python3 scripts/test-worker-recovery.py
 run verify-hal-shells python3 scripts/verify-hal-shells.py
 run check-no-double-zero python3 scripts/check-no-double-zero.py

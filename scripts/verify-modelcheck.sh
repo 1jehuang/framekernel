@@ -34,9 +34,14 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-export MODELCHECK_ITERS="${MODELCHECK_ITERS:-20000}"
+export MODELCHECK_ITERS="${MODELCHECK_ITERS-20000}"
+unset RK_TEST_EXPECT_SCHEDULE_COUNT
 if command -v justrust >/dev/null 2>&1; then
-  justrust test -p modelcheck --release -- --test-threads=1
+  # A hosted test process need not inherit the local schedule budget.
+  log=$(mktemp "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/modelcheck-build.XXXXXXXX")
+  trap 'rm -f "$log"' EXIT
+  justrust test -p modelcheck --release --tests --no-run 2>&1 | tee "$log"
+  python3 scripts/run-modelcheck-binaries.py "$log"
 else
   cargo test -p modelcheck --release -- --test-threads=1
 fi
