@@ -828,16 +828,16 @@ mod thaw_tests {
             11
         );
         assert_eq!(sb.snapshots.lock().resolve(id, 8).err(), Some(-EPERM));
-        assert!(a.begin_drain(1));
-        a.finish_drain(1);
+        let ticket = a.begin_drain(1).unwrap();
+        assert!(a.finish_drain(ticket));
         assert_eq!(sa.snapshots.lock().allocate(), None);
         assert_eq!(sa.snapshots.lock().resolve(id, 7).err(), Some(-ENOENT));
         assert_eq!(
             sb.snapshots.lock().resolve(id, 7).unwrap().frozen_mono_ns,
             22
         );
-        assert!(b.begin_drain(1));
-        b.finish_drain(1);
+        let ticket = b.begin_drain(1).unwrap();
+        assert!(b.finish_drain(ticket));
     }
 
     #[test]

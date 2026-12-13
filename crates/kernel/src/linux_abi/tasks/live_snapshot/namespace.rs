@@ -47,8 +47,8 @@ mod tests {
             s.running[0] = Some((10, 1, false, (1, 3)));
         }
         ns_get(&mut peer, 1);
-        assert!(exiting.life.begin_drain(1));
-        exiting.finish_root_drain(1);
+        let ticket = exiting.life.begin_drain(1).unwrap();
+        exiting.finish_root_drain(ticket);
         assert_eq!(task_ns(&exiting, 10), None);
         assert!(exiting.ns_refs.is_empty());
         assert_eq!(task_ns(&peer, 10), Some(1));

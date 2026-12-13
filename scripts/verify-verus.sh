@@ -57,6 +57,11 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/procview_step.rs|crates/kernel/src/procview_step.rs|mem_view(after, limit, dst)|mem_view(after, dst, dst)|proc total depends on usage"
+  "crates/kernel/verus/pin_index.rs|crates/kernel/src/pin_index.rs|ops[j]->Pin_1 != stale|ops[j]->Pin_1 == stale|revoked pin can be reissued"
+  "crates/kernel/verus/shm_wb_plan.rs|crates/kernel/src/shm_wb_plan.rs|dirty: p.dirty \|\| keep_dirty_spec(ok, acked)|dirty: keep_dirty_spec(ok, acked)|retirement forgets racing write fault"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|epoch == ticket.epoch && owner|owner|drain accepts recycled PID in another lifetime"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|Some(owner) if owner == pid|Some(owner) if owner != pid|non-root issues drain ticket"
   "crates/hal/verus/kstack.rs|crates/hal/src/kstack.rs|pub(crate) const GUARDS_PER_AP: usize = 1 + 6 + 3;|pub(crate) const GUARDS_PER_AP: usize = 1 + 6 + 1;|AP guard capacity omits late registrations"
   "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|if rva as u64 + 8 > size_of_image as u64 {|if rva as u64 + 8 >= size_of_image as u64 {|DIR64 rejects last valid slot"
   "crates/hal/verus/mitigation_policy.rs|crates/hal/src/mitigation_policy.rs|pub const ARCH_CAP_TAA_NO: u64 = 1 << 8;|pub const ARCH_CAP_TAA_NO: u64 = 1 << 7;|wrong immunity bit suppresses VERW"

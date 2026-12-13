@@ -32,6 +32,8 @@ pub(super) fn sig_key(pid: i64) -> usize {
     ((pid as usize) << 4) | 3
 }
 
+mod root_drain;
+
 /// Root-owned state. A drain never resets another root's return CR3,
 /// charge binding, or identifier allocator, even for equal local root PIDs.
 struct RootLifetime {
@@ -77,16 +79,14 @@ impl RootLifetime {
         self.base = base;
         true
     }
-    fn begin_drain(&mut self, pid: i64) -> bool {
-        if self.root != Some(pid) || self.draining {
-            return false;
-        }
+    fn begin_drain(&mut self, pid: i64) -> Option<root_drain::Ticket> {
+        let ticket = root_drain::issue(self.root, self.lease_epoch, self.draining, pid)?;
         self.draining = true;
-        true
+        Some(ticket)
     }
-    fn finish_drain(&mut self, pid: i64) {
-        if !(self.draining && self.root == Some(pid)) {
-            return;
+    fn finish_drain(&mut self, ticket: root_drain::Ticket) -> bool {
+        if !root_drain::accepts(self.root, self.lease_epoch, self.draining, ticket) {
+            return false;
         }
         if let Some(store) = self.snapshots.take() {
             store.end_session();
@@ -98,6 +98,7 @@ impl RootLifetime {
         self.base = 0;
         self.root_domain = mm::DEFAULT_DOMAIN;
         self.draining = false;
+        true
     }
 }
 
@@ -512,8 +513,10 @@ fn ns_put(s: &mut Sched, ns: u64) {
 impl Sched {
     // Only after the root's APs are quiescent and its address spaces retired.
     // Reset in place: constructing a whole Sched would overflow the syscall stack.
-    fn finish_root_drain(&mut self, pid: i64) {
-        self.life.finish_drain(pid);
+    fn finish_root_drain(&mut self, ticket: root_drain::Ticket) {
+        if !self.life.finish_drain(ticket) {
+            return;
+        }
         debug_assert!(self.parked.is_empty());
         self.mm_share.clear();
         self.rq.reset();
@@ -2090,7 +2093,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     release_vfork(&mut s, cur);
     let pid = cur.pid;
     s.life.futexes.purge(pid);
-    if s.life.begin_drain(pid) {
+    if let Some(ticket) = s.life.begin_drain(pid) {
         // Let every AP retire its task and go idle before tearing down.
         // Linux SIGKILLs every survivor when a pid namespace's init exits
         // (zap_pid_ns_processes): a task that never blocks (a retry loop,
@@ -2142,7 +2145,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             cur.task.owns_pml4 = false;
         }
         cur.task.pml4 = 0;
-        s.finish_root_drain(pid);
+        s.finish_root_drain(ticket);
         return SyscallAction::Exit(status);
     }
     if let Some(&(_, pp, _, _)) = s.running.iter().flatten().find(|e| e.0 == pid) {
@@ -2696,8 +2699,8 @@ mod reseed_tests {
         assert_eq!(wake_in_root(&mut a, 0x5004, 2, 1), 1);
         assert!(a.life.futexes.take_woken(10, 11));
         assert!(!b.life.futexes.take_woken(10, 11));
-        assert!(a.life.begin_drain(1));
-        a.finish_root_drain(1);
+        let ticket = a.life.begin_drain(1).unwrap();
+        a.finish_root_drain(ticket);
         assert_eq!(wake_in_root(&mut b, 0x5004, 1, 1), 1);
         assert!(b.life.futexes.take_woken(10, 11));
     }
@@ -2756,8 +2759,8 @@ mod reseed_tests {
         assert_eq!(signal_real_pid(&sender, &mut b, 10, 10), Some(0));
         assert!(!take_remote_signals(&mut a, &mut target_a));
         assert_eq!(signal_real_pid(&sender, &mut a, 10, 12), Some(0));
-        assert!(a.life.begin_drain(1));
-        a.finish_root_drain(1);
+        let ticket = a.life.begin_drain(1).unwrap();
+        a.finish_root_drain(ticket);
         assert!(a.life.adopt(1, 7, 0x1000));
         assert!(!take_remote_signals(&mut a, &mut target_a));
         assert!(crate::sigmail::may_have_mail(&HINT_B));
@@ -2767,18 +2770,42 @@ mod reseed_tests {
     }
 
     #[test]
+    fn foreign_drain_cannot_reset_scheduler_with_identical_pid_and_base() {
+        let (mut a, mut b) = (empty_sched(), empty_sched());
+        assert!(a.life.adopt(1, 7, 0x1000));
+        assert!(b.life.adopt(1, 7, 0x1000));
+        assert!(b.life.begin_drain(2).is_none());
+        let foreign = a.life.begin_drain(1).unwrap();
+        let own = b.life.begin_drain(1).unwrap();
+        assert!(b.life.begin_drain(1).is_none());
+        b.rq.enqueue((1, 0));
+        b.zombies.push((1, 3000, 9, 3000));
+        let epoch = b.life.lease_epoch;
+        b.finish_root_drain(foreign);
+        assert_eq!(b.life.lease_epoch, epoch);
+        assert!(b.life.draining);
+        assert!(b.life.snapshots.is_some());
+        assert_eq!(b.zombies.len(), 1);
+        assert_eq!(b.rq.pick_next(1), Some((1, 0)));
+        b.zombies.clear();
+        b.finish_root_drain(own);
+        assert_eq!(b.life.lease_epoch, 0);
+        assert!(b.life.snapshots.is_none());
+    }
+
+    #[test]
     fn draining_root_preserves_peer_lifetime() {
         let (mut victim, mut peer) = (empty_sched(), empty_sched());
         assert!(victim.life.adopt(1, 7, 0x1000));
         assert!(peer.life.adopt(1, 9, 0x2000));
         let first = peer.life.ids.alloc().unwrap();
         assert_eq!(victim.life.ids.alloc(), Some(first));
-        assert!(victim.life.begin_drain(1));
+        let ticket = victim.life.begin_drain(1).unwrap();
         assert!(!victim.life.adopt(2, 3, 0x3000));
         peer.rq.enqueue((1, 0));
         peer.pids.spawn(1).unwrap();
         peer.zombies.push((1, first, 9, first));
-        victim.finish_root_drain(1);
+        victim.finish_root_drain(ticket);
         assert_eq!(lease::admitting_domain(&peer), Some(9));
         assert_eq!(peer.rq.pick_next(1), Some((1, 0)));
         assert_eq!(peer.pids.used(), 1);
