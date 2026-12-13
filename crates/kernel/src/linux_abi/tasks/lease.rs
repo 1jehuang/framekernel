@@ -61,6 +61,7 @@ static MERGING: [SpinLock<()>; NCPU] = [const { SpinLock::new(()) }; NCPU];
 /// A handed-back lease image for `reclaim`.
 #[derive(Clone, Copy)]
 pub(super) struct Handback {
+    cpu: usize,
     serial: u64,
     epoch: u64,
     pub pid: i64,
@@ -283,7 +284,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
                 // Parked: hand back here. Gone (exited): the thread died
                 // with its process.
                 if let Some(p) = s.parked.get_mut(&pid) {
-                    put_back(&mut p.proc, tid, regs, sig);
+                    put_back(&mut p.proc, cpu, tid, regs, sig);
                 }
                 s.rq.release_on(cpu, now_ns());
                 s.rq.remove((pid, tid));
@@ -316,7 +317,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
             Destination::Retry => return false,
         };
         let Some(target) = target else { return false };
-        put_back(target, tid, regs, sig);
+        put_back(target, cpu, tid, regs, sig);
         s.rq.release_on(cpu, now_ns());
         s.rq.remove((pid, tid));
         true
@@ -325,6 +326,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
         // A reclaim waiting on this CPU gets the image through `SLOT`.
         let deposit = || {
             let image = Handback {
+                cpu,
                 serial,
                 epoch,
                 pid,
@@ -438,7 +440,7 @@ fn owns_completion(s: &Sched, serial: u64, epoch: u64, cpu: usize, pid: i64, tid
 }
 
 fn retire_handback(s: &mut Sched, cpu: usize, h: &Handback) -> bool {
-    if !owns_completion(s, h.serial, h.epoch, cpu, h.pid, h.tid) {
+    if h.cpu != cpu || !owns_completion(s, h.serial, h.epoch, cpu, h.pid, h.tid) {
         return false;
     }
     s.rq.release_on(cpu, now_ns());
@@ -456,6 +458,7 @@ fn stale_handback_cannot_retire_reused_root_thread() {
     let serial = reserve(&next).unwrap();
     at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);
     let old = Handback {
+        cpu,
         serial,
         epoch: s.life.lease_epoch,
         pid,
@@ -493,6 +496,8 @@ fn stale_handback_cannot_retire_reused_root_thread() {
         epoch: s.life.lease_epoch,
         ..old
     };
+    assert!(!retire_handback(&mut s, cpu, &Handback { cpu: 2, ..new }));
+    assert_eq!(s.rq.current_on(cpu), Some((pid, tid)));
     assert!(retire_handback(&mut s, cpu, &new));
     let serial = reserve(&next).unwrap();
     assert_eq!(reserve(&next), None);
@@ -508,19 +513,23 @@ fn stale_handback_cannot_retire_reused_root_thread() {
 /// Put [`reclaim`]ed images back into their process (freeze).
 pub(super) fn restore(p: &mut ProcessContext, hs: Vec<Handback>) {
     for h in hs {
-        put_back(p, h.tid, h.regs, h.sig);
+        assert_eq!(p.pid, h.pid, "wrong lease process");
+        put_back(p, h.cpu, h.tid, h.regs, h.sig);
     }
 }
 
-fn put_back(p: &mut ProcessContext, tid: u64, regs: Option<UserRegs>, sig: u64) {
-    if let Some(i) = p.leased.iter().position(|e| e.1.tid == tid) {
-        let (_, mut t) = p.leased.swap_remove(i);
-        if let Some(r) = regs {
-            t.regs = r;
-        }
-        t.sig_pending |= sig;
-        p.runnable.push_back(t);
+fn put_back(p: &mut ProcessContext, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) {
+    let i = p
+        .leased
+        .iter()
+        .position(|e| super::root_drain::matches_record(e.0, e.1.tid, cpu, tid))
+        .expect("missing lease record");
+    let (_, mut t) = p.leased.swap_remove(i);
+    if let Some(r) = regs {
+        t.regs = r;
     }
+    t.sig_pending |= sig;
+    p.runnable.push_back(t);
 }
 
 /// Syscall entry on a leasing CPU: rewind the call so the owner re-issues

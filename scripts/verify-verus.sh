@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|record_cpu == cpu && record_tid == tid|record_tid == tid|lease restore ignores originating CPU"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|    pid == 0 && held != 0 && kernel != 0|    held != 0 && kernel != 0|lease departure before PID clear"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|cpu != 0 && cpu < limit && pid == 0 && held == 0 && !want && !occupied|cpu != 0 && cpu < limit && pid == 0 && held == 0 && !want|AP starts over unconsumed handback"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|cpu != 0 && cpu < limit|cpu != 0 && cpu <= limit|AP index aliases first slot"

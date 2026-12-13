@@ -30,3 +30,27 @@ theorem returned_after_moves {α : Type} (image : α) (log : List (Target × α)
   exact transfer_once image log before after (lookup s dock parked) misses
     (by simp [lookup, ok]) found
 end LeaseMigration
+
+namespace LeaseMigration
+open FormLang.Isa FormLang.Experiments.LeaseHandback
+
+/-- Abstract process-side search after the two Form checks. The CPU is
+    carried outside Form. This models selection, not the Rust swap_remove. -/
+def selectRecord (records : List (Nat × Nat)) (cpu tid : Nat) :=
+  records.find? (fun r => r.1 == cpu && r.2 == tid)
+
+theorem selected_owner (life serial : MSt) (records : List (Nat × Nat))
+    (cpu : Nat) (record : Nat × Nat)
+    (live : result life = 1) (fresh : result serial = 1)
+    (sameTid : serial.regs 5 = life.regs 5)
+    (found : selectRecord records cpu (life.regs 5) = some record) :
+    record = (cpu, life.regs 4) ∧ record = (cpu, serial.regs 4) ∧
+    life.regs 0 = life.regs 1 ∧ serial.regs 0 = serial.regs 1 := by
+  obtain ⟨_, hl, pl⟩ := (accepts_iff life _ rfl).mp live
+  obtain ⟨_, hs, ps⟩ := (accepts_iff serial _ rfl).mp fresh
+  have eq := List.find?_some found
+  simp only [Bool.and_eq_true, beq_iff_eq] at eq
+  simp only [Option.some.injEq, Prod.mk.injEq] at pl ps
+  exact ⟨Prod.ext eq.1 (eq.2.trans pl.2.symm),
+    Prod.ext eq.1 (eq.2.trans (sameTid.symm.trans ps.2.symm)), hl, hs⟩
+end LeaseMigration
