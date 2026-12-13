@@ -194,14 +194,44 @@ pub fn retry_pages(pages: &[u64], committed: bool) -> &[u64] {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+    pub open spec fn finish_batch(p: Pg, index: u64, retry: Seq<u64>, committed: bool) -> Pg {
+        Pg { wb: 0, dirty: p.dirty || retry.contains(index), clean: p.clean || committed, ..p }
+    }
+
     /// Lift the batch result to an arbitrary resident page: if this copy took
     /// it, failed publication cannot retire its outstanding obligation.
     pub proof fn no_lost_write_copy_outcome(p: Pg, index: u64, taken: Seq<u64>,
         retry: Seq<u64>, committed: bool)
         requires inv(p), p.wb == 2, taken.contains(index),
             !committed ==> retry == taken, committed ==> retry.len() == 0,
-        ensures inv(Pg { wb: 0, dirty: p.dirty || retry.contains(index), clean: p.clean || committed, ..p }),
+        ensures inv(finish_batch(p, index, retry, committed)),
     {}
+
+    /// A new dirty mark belongs to the next batch even if the old batch
+    /// revokes its translation and publishes successfully. Model one fault
+    /// on either side of the unmap pass (a read represents no new mark).
+    /// On failed protection zap already models re-recording the whole batch,
+    /// so no additional retry slice is needed on that path.
+    pub proof fn batch_retirement_exact(
+        p: Pg, index: u64, taken: Seq<u64>, retry: Seq<u64>,
+        before_write: bool, before_writable: bool, ok: bool, acked: bool,
+        after_write: bool, after_writable: bool, committed: bool,
+    )
+        requires
+            inv(p), p.wb == 0, p.dirty, taken.contains(index),
+            if ok && acked && !committed { retry == taken } else { retry.len() == 0 },
+        ensures ({
+            let before = fault(take(p), before_write, before_writable);
+            let after = fault(zap(before, ok, acked), after_write, after_writable);
+            let done = finish_batch(after, index, retry, committed);
+            &&& inv(done)
+            &&& done.wb == 0
+            &&& (!done.dirty <==> ok && acked && committed
+                && !(before_write && before_writable) && !(after_write && after_writable))
+            &&& (!done.dirty ==> done.clean && !done.w)
+        }),
+    {}
+
 }
 
 #[cfg(test)]
