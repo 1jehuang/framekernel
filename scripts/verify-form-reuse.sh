@@ -16,6 +16,8 @@ for call in ('unsafe { form_frame_zero(word_index(dst as u64)) }',
         raise SystemExit('review Form shim word conversion: ' + call)
 
 checks = {
+    'FormEntryCS': ('RkProofs.FormEntryCS', ['low_bits', 'user_branch'],
+                    'rdLE 1 m a % 4 = rdLE', 'rdLE 1 m (a + 1) % 4 = rdLE'),
     'FormFrameBridge': ('RkProofs.FormFrameBridge', ['same_bytes'],
                         '256 ^ (x % 8)', '256 ^ (x % 7)'),
     'UpstreamKScrub': ('UpstreamKScrub', ['scrub_frames', 'tenant_reuse'],
