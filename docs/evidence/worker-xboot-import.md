@@ -2,11 +2,44 @@
 
 ## Local 1 GiB workspace gate
 
+At `9c1497d9`, six scaled boots passed with VT-d and interrupt remapping.
+Fetching the pinned base took 0.928 s of 4.453 s staging. From replacement
+userspace readiness to validated RPC 2 took 4.780 s, including verification
+of 1,072,693,248 base bytes and 1,048,576 snapshot bytes. Restored worker
+3000 matched the original. Wrong key, runtime-visible key, peer principal
+and modified dispatcher all refused import. The DMA ledger was 50/4096 on
+each boot. Snapshot SHA-256:
+`7dfd5dd51208f59d0adb55339f05a9e54dcf0d7bef56b9a84dbde0c4cf36ea59`.
+
 Set `XBOOT_SCALE=1` when invoking `scripts/run-qemu-worker-xboot.sh` with
 `WORKER_ROOT`, `OWNER_EFI` and `PEER_EFI`. Use matching QEMU-only EFI images
-built with `RK_REQUIRE_IOMMU=0` and features `jcode-workload,xboot-principal`
+built with `RK_REQUIRE_IOMMU=1` and features `jcode-workload,xboot-principal`
 (owner) or `jcode-workload,xboot-peer` (peer). The workload feature raises
-the root tar sector ceiling. Each guest uses 16 GiB, one vCPU and no NIC.
+the root tar sector ceiling from 2,000,000 to 8,388,608 sectors. The smaller
+cold-test images cannot mount the scaled archive. Each scaled guest uses
+16 GiB, one vCPU, restricted QEMU networking, e1000e and NVMe behind VT-d.
+Each boot must report interrupt remapping and translation on the same unit,
+separate device domains, a blocked NVMe probe, and a bounded DMA ledger.
+This is a local recovery test without a tenant memory quota. It does not
+replace the quota-protected service test or a physical host-loss experiment.
+
+From a clean checkout with `WORKER_ROOT` exported as an absolute path:
+
+```bash
+set -euo pipefail
+export RK_REQUIRE_IOMMU=1
+scripts/build-usertests.sh
+pair=$(mktemp -d "$PWD/target/worker-pair.XXXXXXXX")
+for role in principal peer; do
+  rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi \
+    --features "jcode-workload,xboot-$role"
+  cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$pair/$role.efi"
+  cp target/x86_64-unknown-uefi/release/boot_uefi.pdb "$pair/$role.pdb"
+  scripts/verify-entry-asm.py --with-usercopy "$pair/$role.efi" "$pair/$role.pdb"
+done
+XBOOT_SCALE=1 OWNER_EFI="$pair/principal.efi" PEER_EFI="$pair/peer.efi" \
+  scripts/run-qemu-worker-xboot.sh
+```
 
 The producer host seeds 1,023 files of 1 MiB into its immutable base.
 For the scaled run, the harness pins the SHA-256 of the exact producer boot tar
