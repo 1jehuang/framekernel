@@ -359,7 +359,9 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     // holds every thread (THREAD-SMP step 4).
     lease::recall_into(&mut s, cur);
     for pid in order.iter().copied() {
-        lease::recall_parked(&mut s, pid);
+        if !lease::recall_parked(&mut s, pid) {
+            return SyscallAction::Return(-EBUSY);
+        }
     }
     // MAP_SHARED memory: file pages are written back into the frozen files
     // (`vfs.snapshot`); anonymous objects are snapshotted copy-on-write

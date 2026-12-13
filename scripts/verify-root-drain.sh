@@ -34,32 +34,37 @@ def confined(text):
         'move-only handback consumed by restore or discard. struct Handback {',
         'fn discard(s: &mut Sched, pml4: u64, pid: i64) { drop(reclaim(&s.life, &mut s.rq, pml4, pid)); }',
         "fn recall_into(s: &mut SpinLockGuard<'static, Sched>, p: &mut ProcessContext) { "
-        'let Sched { life, rq, .. } = &mut **s; let hs = reclaim(life, rq, p.task.pml4, p.pid); restore(p, hs); }',
-        "fn recall_parked(s: &mut SpinLockGuard<'static, Sched>, pid: i64) { "
+        'let Sched { life, rq, .. } = &mut **s; restore_owner(life, rq, p); }',
+        "fn recall_parked(s: &mut SpinLockGuard<'static, Sched>, pid: i64) -> bool { "
         '// Hold the same parked entry throughout the wait. Reclaim has no '
         '// access to the parked map, so it cannot replace or remove the owner. '
         'let Sched { life, rq, parked, .. } = &mut **s; '
-        'let Some(p) = parked.get_mut(&pid) else { return; }; '
-        'let hs = reclaim(life, rq, p.proc.task.pml4, pid); restore(&mut p.proc, hs); }',
+        'let Some(p) = parked.get_mut(&pid) else { return false; }; '
+        'if p.proc.pid != pid { return false; } restore_owner(life, rq, &mut p.proc); true }',
         'fn reclaim(life: &RootLifetime, rq: &mut RunQueue, pml4: u64, pid: i64)',
         'if h.pid != pid || !retire_handback(life, rq, c, &h)',
         'matches_claim(&s.life, &s.rq, serial, epoch, cpu, pid, tid)',
-    )) and 'pub(super) fn reclaim(' not in text and 'pub(super) fn restore(' not in text
+    )) and 'pub(super) fn reclaim(' not in text and 'pub(super) fn restore_owner(' not in text
 
+freeze = ' '.join(Path('crates/kernel/src/linux_abi/tasks/live_snapshot.rs').read_text().split())
+if freeze.count('if !lease::recall_parked(&mut s, pid) { return SyscallAction::Return(-EBUSY); }') != 1:
+    raise SystemExit('review missing parked snapshot owner')
 if not confined(lease):
     raise SystemExit('review scheduler handback confinement')
 for old, new in (
+    ('if p.proc.pid != pid', 'if false'),
+    ('if h.pid != pid ||', 'if false ||'),
     ('struct Handback {', '#[derive(Clone)] struct Handback {'),
     ('fn reclaim(', 'pub(super) fn reclaim('),
-    ('restore(p, hs);', 's.unlocked(|| restore(p, hs));'),
+    ('restore_owner(life, rq, p);', 's.unlocked(|| restore_owner(life, rq, p));'),
     ('let Some(p) = parked.get_mut(&pid)', 's.unlocked(|| ()); let Some(p) = parked.get_mut(&pid)'),
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 4 adapter mutations')
+print('Handback confinement: rejected 6 adapter mutations')
 for clause, count in (
     ('super::root_drain::matches_record(e.0, e.1.tid, cpu, tid)', 1),
-    ('assert_eq!(p.pid, h.pid, "wrong lease process"); put_back(p, h.cpu, h.tid, h.regs, h.sig);', 1),
+    ('fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext) { for h in reclaim(life, rq, p.task.pml4, p.pid) { put_back(p, h.cpu, h.tid, h.regs, h.sig); } }', 1),
     ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, cpu, tid, regs, sig); if dest == Destination::Dock { s.rq.note_handback(pid); } finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());', 1),
     ('finish_return(&mut s.rq, cpu, pid, tid, parked, now_ns());', 1),
     ('rq.release_on(cpu, now); rq.remove((pid, tid)); if parked && rq.is_blocked((pid, 0)) { rq.enqueue((pid, 0)); }', 1),

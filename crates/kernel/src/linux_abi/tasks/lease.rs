@@ -605,26 +605,29 @@ pub(super) fn discard(s: &mut Sched, pml4: u64, pid: i64) {
 /// The caller supplies the exclusively borrowed dock process.
 pub(super) fn recall_into(s: &mut SpinLockGuard<'static, Sched>, p: &mut ProcessContext) {
     let Sched { life, rq, .. } = &mut **s;
-    let hs = reclaim(life, rq, p.task.pml4, p.pid);
-    restore(p, hs);
+    restore_owner(life, rq, p);
 }
 
-pub(super) fn recall_parked(s: &mut SpinLockGuard<'static, Sched>, pid: i64) {
+pub(super) fn recall_parked(s: &mut SpinLockGuard<'static, Sched>, pid: i64) -> bool {
     // Hold the same parked entry throughout the wait. Reclaim has no
     // access to the parked map, so it cannot replace or remove the owner.
     let Sched {
         life, rq, parked, ..
     } = &mut **s;
     let Some(p) = parked.get_mut(&pid) else {
-        return;
+        return false;
     };
-    let hs = reclaim(life, rq, p.proc.task.pml4, pid);
-    restore(&mut p.proc, hs);
+    if p.proc.pid != pid {
+        return false;
+    }
+    restore_owner(life, rq, &mut p.proc);
+    true
 }
 
-fn restore(p: &mut ProcessContext, hs: Vec<Handback>) {
-    for h in hs {
-        assert_eq!(p.pid, h.pid, "wrong lease process");
+/// No caller can pair a captured batch with a different process. Reclaim
+/// filters by this borrow's PID before retiring each runqueue claim.
+fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext) {
+    for h in reclaim(life, rq, p.task.pml4, p.pid) {
         put_back(p, h.cpu, h.tid, h.regs, h.sig);
     }
 }
@@ -994,4 +997,24 @@ fn handback_after_owner_parks_wakes_only_that_owner() {
     assert_eq!(rq.pick_next_on(0, 11), Some((7, 0)));
     assert!(rq.is_blocked((8, 0)));
     assert_eq!(rq.wake(WaitOn::PipeReadable(42)), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn freeze_requires_exact_parked_owner() {
+    // Match the static scheduler guard lifetime without touching global SCHED.
+    let lock = Box::leak(Box::new(SpinLock::new(super::reseed_tests::empty_sched())));
+    let mut s = lock.lock();
+    assert!(!recall_parked(&mut s, 7));
+    let mut parked = super::take_spare(&mut s);
+    let mut p = ProcessContext::new(8, crate::vfs::CowVfs::new(4096));
+    p.pid = 8;
+    p.task.pml4 = 0;
+    parked.proc.0 = Some(p);
+    s.parked.insert(7, parked);
+    assert!(!recall_parked(&mut s, 7));
+    let parked = s.parked.remove(&7).unwrap();
+    s.parked.insert(8, parked);
+    assert!(recall_parked(&mut s, 8));
+    s.parked.clear();
 }
