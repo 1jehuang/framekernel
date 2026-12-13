@@ -71,10 +71,10 @@ pub(crate) static MOVE_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic:
 pub(crate) static MOVE_PHASE: AtomicU32 = AtomicU32::new(0);
 ''')
 p = Path('crates/hal/src/tlb.rs'); s = p.read_text()
-a = '    let mut ok = shootdown(&mut generation, &mut a, va, SPINS);'
-assert s.count(a) == 1 and s.count('va, SPINS);') == 2
-p.write_text(s.replace('va, SPINS);', 'va, budget);').replace('    let mut ok = shootdown(', '''    let budget = if crate::percpu::MOVE_PHASE.load(Ordering::Acquire) == 2 { 4096 } else { SPINS };
-    let mut ok = shootdown('''))
+a = '    let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);'
+assert s.count(a) == 1
+p.write_text(s.replace(a, '''    let budget = if crate::percpu::MOVE_PHASE.load(Ordering::Acquire) == 2 { 4096 } else { SPINS };
+''' + a.replace('va, SPINS,', 'va, budget,')))
 PY
 unset CARGO_TARGET_DIR; export SMP=4 CARGO_NET_OFFLINE=true
 mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
