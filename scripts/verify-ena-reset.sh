@@ -63,3 +63,14 @@ if out=$(sed 's/else none$/else some i/' "$model" | lean --stdin 2>&1); then
 fi
 grep -Fq 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'ENA request: rejected reuse after failure'
+
+model=RkProofs/EnaLlq.lean
+audit=$({ cat "$model"; printf '\n#print axioms EnaLlq.word_safe\n#print axioms EnaLlq.words_disjoint\n'; } | lean -DwarningAsError=true --stdin)
+grep -Fx "'EnaLlq.word_safe' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+grep -Fx "'EnaLlq.words_disjoint' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+if out=$(sed 's/slot.val \* 128 +/slot.val * 120 +/' "$model" | lean --stdin 2>&1); then
+    echo 'ENA LLQ overlapping stride survived' >&2
+    exit 1
+fi
+[[ $(grep -Fc 'error: omega could not prove the goal' <<<"$out") == 2 ]] || { echo "$out" >&2; exit 1; }
+echo 'ENA LLQ: rejected overlapping store stride'

@@ -16,6 +16,33 @@ RINGS = ('aq', 'acq', 'aenq', 'tx_sq', 'tx_cq', 'rx_sq', 'rx_cq', 'mmio_resp')
 AUX = ('host', 'rss_get', 'rss_set', 'probe')
 
 CONTRACTS = {
+    'LLQ admission': '''let llq_tx = match mem_bar {
+            Some(bar) if llq_on => nic
+                .admin(|id, ph| admin_create_sq_llq(id, ph, tx_cq_idx, depth))
+                .map(|c| (bar, c)),
+            _ => Err("ENA LLQ unavailable"),
+        };
+        let tx = match llq_tx {
+            Ok((bar, c)) => {
+                let off = parse_create_sq_llq_offset(&c) as u64;
+                nic.llq_base = slots::llq_ring_base(bar, off)
+                    .ok_or("ENA LLQ descriptor ring outside aligned window")?;
+                Ok(c)
+            }
+            Err(_) => nic.admin(|id, ph| {
+                admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth)
+            }),
+        };''',
+    'LLQ offset': '''pub fn parse_create_sq_llq_offset(c: &AdminCompletion) -> u32 {
+    get_u32(&c.raw, 16)
+}''',
+    'LLQ store': '''fn llq_write_entry(dst: u64, entry: &[u8; LLQ_ENTRY_SIZE]) {
+    for (i, w) in entry.chunks_exact(8).enumerate() {
+        let v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u64>(dst + 8 * i as u64), v) };
+    }
+    unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+}''',
     'own_take': '''fn own_take(map: &mut [u64; ENA_RING_DEPTH / 64], id: u16) -> bool {
     let ok = slots::tx_accept(id, own_test(map, id as usize));
     if ok {
@@ -255,6 +282,9 @@ def check(source):
         if sha256(normalize(source[start:end]).encode()).hexdigest() != expected:
             raise ValueError(f'review ENA adapter: {name}')
     production = normalize(source).partition(normalize('#[cfg(test)] mod tests {'))[0]
+    store = 'llq_write_entry(self.llq_base + (slot * LLQ_ENTRY_SIZE) as u64, &e);'
+    if production.count(normalize(store)) != 2 or production.count('llq_base') != 7:
+        raise ValueError('review ENA LLQ base use and store sites')
     for label, contract in CONTRACTS.items():
         if production.count(normalize(contract)) != 1:
             raise ValueError(f'{label}: expected one exact production contract in {ENA.name}')
@@ -266,6 +296,11 @@ def check(source):
 
 
 def mutants():
+    yield 'slots::llq_ring_base(bar, off)', 'Some(bar + off)'
+    yield 'let off = parse_create_sq_llq_offset(&c)', 'let off = 0'
+    yield 'dst + 8 * i as u64', 'dst + 7 * i as u64'
+    yield 'entry.chunks_exact(8)', 'entry.chunks_exact(7)'
+    yield 'nic.llq_base = slots::', 'nic.llq_base = 0; nic.llq_base = slots::'
     yield 'self.next_cmd_id = slots::after_reply(cmd_id, c.cmd_id, 0x0fff);', 'self.next_cmd_id = Some(cmd_id);'
     yield 'if c.cmd_id != cmd_id {', 'if false {'
     yield 'Err("ENA admin command timed out")', 'self.next_cmd_id = Some(1); Err("timeout")'

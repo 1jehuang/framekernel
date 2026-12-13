@@ -604,7 +604,7 @@ pub fn decode_acq_entry(e: &AdminEntry, phase: bool) -> Option<AdminCompletion> 
 /// LLQ (low-latency queue, device-placement TX) geometry this driver supports:
 /// inline header, 128 B entries, 2 descriptors before the header (meta + data),
 /// multiple descriptors per entry. Linux's default configuration.
-pub const LLQ_ENTRY_SIZE: usize = 128;
+pub use slots::LLQ_ENTRY_SIZE;
 pub const LLQ_DESCS_BEFORE_HEADER: usize = 2;
 pub const LLQ_MAX_HEADER: usize = LLQ_ENTRY_SIZE - LLQ_DESCS_BEFORE_HEADER * TX_DESC_SIZE;
 const LLQ_HEADER_INLINE: u16 = 1;
@@ -618,7 +618,7 @@ const PLACEMENT_DEV: u8 = 3;
 pub const ENA_MEM_BAR: u8 = 2;
 /// Device-provided LLQ ring offsets are untrusted: the ring must lie within this
 /// prefix of the memory BAR (Linux ENA devices place rings in the first MiBs).
-pub const LLQ_BAR_WINDOW: u64 = 16 << 20;
+pub use slots::LLQ_BAR_WINDOW;
 
 /// Device LLQ capabilities from `GET_FEATURE(LLQ)` (`ena_admin_feature_llq_desc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -786,7 +786,7 @@ fn llq_write_entry(dst: u64, entry: &[u8; LLQ_ENTRY_SIZE]) {
         // SAFETY: `dst` is `llq_base + slot * LLQ_ENTRY_SIZE` with slot < ring depth;
         // init admitted `llq_base` as the device-memory BAR plus a device offset
         // whose whole ring lies inside `LLQ_BAR_WINDOW`, so every 8-byte aligned
-        // store here hits this device's own LLQ ring MMIO.
+        // store lies in the admitted prefix. BAR mapping and size are trusted.
         unsafe { core::ptr::write_volatile(crate::phys::ptr::<u64>(dst + 8 * i as u64), v) };
     }
     // SAFETY: `sfence` has no memory-safety preconditions; it drains the stores
@@ -1485,19 +1485,22 @@ impl Ena {
         let llq_tx = match mem_bar {
             Some(bar) if llq_on => nic
                 .admin(|id, ph| admin_create_sq_llq(id, ph, tx_cq_idx, depth))
-                .and_then(|c| {
-                    let off = parse_create_sq_llq_offset(&c) as u64;
-                    if off + depth as u64 * LLQ_ENTRY_SIZE as u64 > LLQ_BAR_WINDOW {
-                        return Err("ENA LLQ descriptor offset outside admitted window");
-                    }
-                    nic.llq_base = bar + off;
-                    Ok(c)
-                }),
+                .map(|c| (bar, c)),
             _ => Err("ENA LLQ unavailable"),
         };
-        let tx = llq_tx.or_else(|_| {
-            nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth))
-        });
+        let tx = match llq_tx {
+            Ok((bar, c)) => {
+                // CREATE_SQ succeeded. Invalid geometry must abort bring-up
+                // and reset, not create a second queue on the same CQ.
+                let off = parse_create_sq_llq_offset(&c) as u64;
+                nic.llq_base = slots::llq_ring_base(bar, off)
+                    .ok_or("ENA LLQ descriptor ring outside aligned window")?;
+                Ok(c)
+            }
+            Err(_) => nic.admin(|id, ph| {
+                admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth)
+            }),
+        };
         let c = match tx {
             Ok(c) => c,
             Err(e) => {
@@ -2160,6 +2163,26 @@ mod tests {
                 Ok(route)
             );
         }
+    }
+
+    #[test]
+    fn llq_ring_never_crosses_window_or_direct_map() {
+        let base = 0x8000_0000;
+        let bytes = (ENA_RING_DEPTH * LLQ_ENTRY_SIZE) as u64;
+        let last = LLQ_BAR_WINDOW - bytes;
+        let top = 255u64 << 39;
+        assert_eq!(slots::llq_ring_base(base, last), Some(base + last));
+        assert_eq!(slots::llq_ring_base(top - bytes, 0), Some(top - bytes));
+        assert_eq!(slots::llq_ring_base(top - bytes, 8), None);
+        assert_eq!(slots::llq_ring_base(0, 0), None);
+        for shift in 1..8 {
+            assert_eq!(slots::llq_ring_base(base, shift), None);
+            assert_eq!(slots::llq_ring_base(base + shift, 0), None);
+        }
+        for off in [last + 8, u32::MAX as u64, u64::MAX - 7] {
+            assert_eq!(slots::llq_ring_base(base, off), None);
+        }
+        assert_eq!(slots::llq_ring_base(u64::MAX - 7, 8), None);
     }
 
     #[test]

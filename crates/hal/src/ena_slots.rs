@@ -361,3 +361,31 @@ pub(crate) fn after_reply(issued: u16, reply: u16, cap: u16) -> Option<u16> {
         None
     }
 }
+
+/// Policy ceiling, not a measurement of the physical BAR aperture.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const LLQ_BAR_WINDOW: u64 = 16_777_216;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const LLQ_ENTRY_SIZE: usize = 128;
+
+/// Reject unaligned volatile u64 destinations and any ring extending beyond
+/// the low 255 PML4 slots mirrored in the high half. The firmware/device
+/// contract must separately supply a mapped BAR covering this prefix.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_some() <==> (bar > 0 && bar % 8 == 0 && off % 8 == 0
+        && off as int + 32768 <= 16777216
+        && bar as int + off as int + 32768 <= 255 * 549755813888),
+    r.is_some() ==> r.unwrap() == bar + off && r.unwrap() % 8 == 0,
+))]
+pub(crate) fn llq_ring_base(bar: u64, off: u64) -> Option<u64> {
+    let bytes = (ENA_RING_DEPTH * LLQ_ENTRY_SIZE) as u64;
+    let limit = 255 * 549_755_813_888u64;
+    if bar == 0 || bar % 8 != 0 || off % 8 != 0 || off > LLQ_BAR_WINDOW - bytes {
+        return None;
+    }
+    if bar > limit - bytes - off {
+        return None;
+    }
+    Some(bar + off)
+}
