@@ -93,3 +93,48 @@ theorem retire_once (life serial : MSt) (pre post : List (Nat × Nat))
   have nd := List.nodup_cons.mp (p.nodup_iff.mp unique)
   exact ⟨by rw [← l]; exact p, by rw [← s]; exact nd.1, nd.2⟩
 end LeaseMigration
+
+namespace LeaseMigration
+open FormLang.Isa FormLang.Experiments.LeaseHandback
+
+/-- Per-process serialized record histories. Failed admissions stutter;
+    teardown clears all records. This does not model lock acquisition. -/
+inductive Reachable : List (Nat × Nat) → Prop where
+  | empty : Reachable []
+  | lend {rs cpu tid} : Reachable rs →
+      (∀ r ∈ rs, r.1 ≠ cpu ∧ r.2 ≠ tid) → Reachable (rs ++ [(cpu, tid)])
+  | take {pre post r} : Reachable (pre ++ r :: post) → Reachable (survivors pre post)
+
+theorem projection {rs} (h : Reachable rs) (f : Nat × Nat → Nat)
+    (axis : f = Prod.fst ∨ f = Prod.snd) : (rs.map f).Nodup := by
+  induction h with
+  | empty => simp
+  | @lend rs cpu tid _ guard ih =>
+    rw [List.map_append, List.nodup_append]
+    refine ⟨ih, by simp, ?_⟩
+    intro a ha b hb
+    obtain ⟨r, hr, rfl⟩ := List.mem_map.mp ha
+    simp at hb
+    subst b
+    rcases axis with rfl | rfl
+    · exact (guard r hr).1
+    · exact (guard r hr).2
+  | @take pre post r _ ih =>
+    have nd := ((conserve pre post r).map f).nodup_iff.mp ih
+    exact (List.nodup_cons.mp nd).2
+
+theorem reachable_retire (life serial : MSt) (pre post : List (Nat × Nat))
+    (cpu : Nat) (record : Nat × Nat)
+    (live : result life = 1) (fresh : result serial = 1)
+    (sameTid : serial.regs 5 = life.regs 5)
+    (history : Reachable (pre ++ record :: post))
+    (found : selectRecord (pre ++ record :: post) cpu (life.regs 5) = some record) :
+    Reachable (survivors pre post) ∧ cpu ∉ (survivors pre post).map Prod.fst ∧
+    serial.regs 4 ∉ (survivors pre post).map Prod.snd := by
+  obtain ⟨_, s, _⟩ := selected_owner life serial _ cpu record live fresh sameTid found
+  have perm := conserve pre post record
+  have c := (perm.map Prod.fst).nodup_iff.mp (projection history _ (.inl rfl))
+  have t := (perm.map Prod.snd).nodup_iff.mp (projection history _ (.inr rfl))
+  rw [s] at c t
+  exact ⟨.take history, (List.nodup_cons.mp c).1, (List.nodup_cons.mp t).1⟩
+end LeaseMigration

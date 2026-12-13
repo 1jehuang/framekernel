@@ -208,6 +208,16 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         ) {
             return None;
         }
+        // The dock and SCHED stay locked through insertion. Check both
+        // projections before consuming a serial or removing the runnable.
+        let candidate = p.runnable.get(i)?.tid;
+        if !p
+            .leased
+            .iter()
+            .all(|(owner, t)| super::root_drain::distinct_record(*owner, t.tid, cpu, candidate))
+        {
+            return None;
+        }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let serial = reserve(&NEXT)?;
         let t = p.runnable.remove(i)?;

@@ -221,3 +221,21 @@ fn only_idle_ap_can_start_a_lease() {
 pub(super) fn matches_record(record_cpu: usize, record_tid: u64, cpu: usize, tid: u64) -> bool {
     record_cpu == cpu && record_tid == tid
 }
+
+/// A process cannot lend the same thread twice or have two records on one AP.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (owner != cpu && saved != candidate),
+))]
+pub(super) fn distinct_record(owner: usize, saved: u64, cpu: usize, candidate: u64) -> bool {
+    owner != cpu && saved != candidate
+}
+
+#[cfg(test)]
+#[test]
+fn admission_needs_both_free_cpu_and_free_thread() {
+    assert!(!distinct_record(1, 7, 1, 7));
+    assert!(!distinct_record(1, 7, 1, 8));
+    assert!(!distinct_record(1, 7, 2, 7));
+    assert!(distinct_record(1, 7, 2, 8));
+}
