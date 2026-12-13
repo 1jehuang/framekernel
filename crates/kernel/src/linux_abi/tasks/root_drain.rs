@@ -373,7 +373,7 @@ pub(super) fn record_index<T: Record>(xs: &[(usize, T)], owner: i64, pid: i64, c
         decreases xs@.len() - i,
     ))]
     while i < xs.len() {
-        let entry = &xs[i];
+        let entry = xs.get(i)?;
         if matches_record(owner, entry.0, entry.1.saved_tid(), pid, cpu, tid) {
             return Some(i);
         }
@@ -413,7 +413,7 @@ pub(super) fn can_lend<T: Record>(xs: &[(usize, T)], cpu: usize, tid: u64) -> bo
         decreases xs@.len() - n,
     ))]
     while n < xs.len() {
-        let e = &xs[n];
+        let Some(e) = xs.get(n) else { return false };
         if !distinct_record(e.0, e.1.saved_tid(), cpu, tid) {
             return false;
         }
