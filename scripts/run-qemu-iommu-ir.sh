@@ -29,5 +29,5 @@ grep -q 'lacks interrupt remapping' "$LOG" && { echo "FAIL: unit reported no IR"
 grep -q 'invalidation queue error' "$LOG" && { echo "FAIL: QI error" >&2; exit 1; }
 [[ $rc -eq 0 ]] || { echo "FAIL: kernel suite rc=$rc" >&2; exit 1; }
 python3 "$ROOT/scripts/check-nvme-irq.py" "$LOG"
-python3 "$ROOT/scripts/check-dma-ledger.py" "$LOG"
+python3 "$ROOT/scripts/check-dma-ledger.py" "$LOG" --backend VT-d
 echo "PASS: VT-d interrupt remapping on (deny-by-default IRTEs, compat blocked), remapped NVMe MSI-X live, suite rc=0"

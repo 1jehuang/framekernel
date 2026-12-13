@@ -8,7 +8,7 @@ cp scripts/check-dma-ledger.py "$d/scripts/"
 cp scripts/run-qemu-{iommu,amd-iommu}.sh "$d/scripts/"
 cat > "$d/scripts/run-qemu.sh" <<'MOCK'
 #!/usr/bin/env bash
-printf '%s\n' 'IOMMU: VT-d unit 0 at test translating' 'IOMMU: attached test to domain' 'IOMMU ok: VT-d blocked NVMe DMA to unmapped frame' "$ROWS"
+printf '%s\n' "$ROWS"
 exit "${BOOT_RC:-0}"
 MOCK
 chmod +x "$d/scripts/run-qemu.sh"
@@ -25,42 +25,67 @@ for ending in '' $'\r' $'\r\r\n'; do
 done
 printf '%s\r\n' "$good" > "$d/framed"
 python3 scripts/check-dma-ledger.py "$d/framed"
-check 0 "$good" '64/4096'
-check 0 '[verdict] dma_ledger=0/1' '0/1'
-check 0 '[verdict] dma_ledger=0/18446744073709551615' '0/18446744073709551615'
-for n in 0/18446744073709551616 18446744073709551616/1 0/100000000000000000000; do
-  check 1 "[verdict] dma_ledger=$n" 'malformed DMA ledger'
-done
-for n in 65/4096 2/1; do check 1 "[verdict] dma_ledger=$n" 'excessive retained grants'; done
-for n in 0/0 01/4096 3/64junk; do check 1 "[verdict] dma_ledger=$n" 'malformed DMA ledger'; done
-for rows in '' "$good dma_ledger=1/4096" "$good"$'\n'"$good"; do check 1 "$rows" 'expected one verdict'; done
-BOOT_RC=1 check 1 "$good" 'kernel boot rc=1'
 printf '#!/bin/sh\n/usr/bin/tee "$@" || exit 1\nexit 1\n' > "$d/bin/tee"; chmod +x "$d/bin/tee"
-PATH="$d/bin:$PATH" check 1 "$good" 'serial log not retained'
-runner=run-qemu-amd-iommu.sh
 export AMD_IOMMU_MODE=amd AMD_IOMMU_LOG="$d/amd.serial"
-amd=$'IOMMU: AMD-Vi unit 0 at test translating\nIOMMU: attached test to domain 1 (AMD-Vi)\nIOMMU ok: AMD-Vi blocked NVMe DMA to unmapped frame\nP0 DMA pin\nAMD-Vi unit at test lacks interrupt remapping'
 drain='[rust-kernel] DMA drain: user and device claims refused at counts 2 and 1'
-for bad in '' "$drain FAILED" "$drain"$'\n'"$drain"; do
-  check 1 "$amd"$'\n'"$bad"$'\n'"$good" 'missing or ambiguous DMA drain receipt'
-done
-amd="$amd"$'\n'"$drain"$'\r'
-check 1 "$amd" 'expected one verdict'
-check 1 "$amd"$'\n[verdict] dma_ledger=65/4096' 'excessive retained grants'
-amd="$amd"$'\n'"$good"
-check 0 "$amd" 'PASS: AMD-Vi'
-BOOT_RC=1 check 1 "$amd" 'kernel boot rc=1'
-PATH="$d/bin:$PATH" check 1 "$amd" 'serial log not retained'
 boot='[rust-kernel] legacy BIOS boot via Multiboot2 (high half: image at 0xffff800000100000)'
 for runner in run-qemu-iommu.sh run-qemu-amd-iommu.sh; do
-  rows=$good
-  if [[ $runner == run-qemu-amd-iommu.sh ]]; then rows=$amd; fi
+  backend=VT-d other=AMD-Vi nvme=00:03.0 suffix='' faults=1
+  unit='[rust-kernel] IOMMU: VT-d unit 0 at 0xfed90000 translating (4-level, include_all=false, 1 fault regs)'
+  if [[ $runner == run-qemu-amd-iommu.sh ]]; then
+    backend=AMD-Vi other=VT-d nvme=00:04.0 suffix=' (AMD-Vi)' faults=255
+    unit='[rust-kernel] IOMMU: AMD-Vi unit at 0xfed80000 lacks interrupt remapping (no IVRS IOAPIC entry); device interrupts NOT isolated
+[rust-kernel] IOMMU: AMD-Vi unit 0 at 0xfed80000 translating (4-level, devtab 2 pages, select_all=false)'
+  fi
+  pci="[pci] $nvme 1b36:0010 class 010802 bar0=0xfebd4000"
+  nic="[rust-kernel] IOMMU: attached 00:02.0 to domain 1$suffix"
+  disk="[rust-kernel] IOMMU: attached $nvme to domain 2$suffix"
+  fault="[rust-kernel] IOMMU ok: $backend blocked NVMe DMA to unmapped frame ($faults fault(s) recorded)"
+  verdict="[verdict] iommu=$backend attached=2 dma_ledger=64/4096 nvme_ok=1 nvme_disabled=0"
+  printf -v prefix '%s\r\n' "$pci" "$unit" "$nic" "$disk" "$fault" \
+    '[rust-kernel] P0 DMA pin: deferred free until last IOMMU revocation passed'
+  if [[ $backend == AMD-Vi ]]; then
+    for bad in '' "$drain FAILED" "$drain"$'\n'"$drain"; do
+      check 1 "$prefix$bad"$'\n'"$verdict" 'missing or ambiguous DMA drain receipt'
+    done
+  fi
+  prefix+="$drain"$'\r\n'
+  rows="$prefix$verdict"
+  check 0 "$rows" 'PASS:'
+  inconsistent='FAIL: inconsistent IOMMU receipt'
+  for field in "iommu=$backend" attached=2 nvme_ok=1 nvme_disabled=0; do
+    check 1 "${rows/$field/}" "$inconsistent"
+    check 1 "$rows $field" "$inconsistent"
+  done
+  wrong_disk=${disk%"$suffix"}
+  if [[ -z $suffix ]]; then wrong_disk+=' (AMD-Vi)'; fi
+  for bad in "${rows/iommu=$backend/iommu=$other}" "${rows/attached=2/attached=1}" \
+             "${rows/nvme_ok=1/nvme_ok=0}" "${rows/nvme_disabled=0/nvme_disabled=1}" \
+             "${rows/"$pci"/}" "$pci"$'\n'"$rows" "diagnostic: $rows" \
+             "${rows/"$pci"/"${pci/$nvme/00:05.0}"}" \
+             "${rows/"$disk"/}" "$rows"$'\n'"$disk" "${rows/"$disk"/"$wrong_disk"}" \
+             "${rows/attached $nvme/attached 00:02.0}" "${rows/domain 2/domain 1}" \
+             "${rows/domain 2/domain 0}" "${rows/domain 2/domain 65536}" \
+             "${rows/"$fault"/}" "$rows"$'\n'"$fault" "${rows/"$fault"/"$fault FAILED"}" \
+             "${rows/ok: $backend/ok: $other}" "${rows/($faults fault/(0 fault}" \
+             "${rows/($faults fault/(18446744073709551616 fault}" \
+             "${prefix/"$fault"/}$verdict"$'\n'"$fault"; do
+    check 1 "$bad" "$inconsistent"
+  done
+  for n in 0/1 0/18446744073709551615; do check 0 "${rows/64\/4096/$n}" "$n"; done
+  for n in 0/18446744073709551616 18446744073709551616/1 0/100000000000000000000 0/0 01/4096 3/64junk; do
+    check 1 "${prefix}[verdict] dma_ledger=$n" 'malformed DMA ledger'
+  done
+  for n in 65/4096 2/1; do check 1 "${prefix}[verdict] dma_ledger=$n" 'excessive retained grants'; done
+  for bad in '' "$good dma_ledger=1/4096" "$good"$'\n'"$good"; do check 1 "$prefix$bad" 'expected one verdict'; done
+  BOOT_RC=1 check 1 "$rows" 'kernel boot rc=1'
+  PATH="$d/bin:$PATH" check 1 "$rows" 'serial log not retained'
   check 0 "$boot"$'\r\n'"$rows" 'PASS:' --bios
   for bad in '' "${boot/ffff8000/00000000}" "$boot"$'\n'"$boot" "$boot FAILED"; do
     check 1 "$bad"$'\n'"$rows" 'expected one complete BIOS' --bios
   done
 done
-echo 'PASS: synthetic BIOS identity, VT-d ledger and Intel/AMD capture controls'
+echo 'PASS: synthetic BIOS identity, DMA ledger and Intel/AMD IOMMU receipt controls'
 irq='[rust-kernel] NVMe irq_live=true polls=0 irq_cmds=12 irq_wakes=0 device_irqs=10'
 printf '%s\r\n' "$irq" > "$d/irq"
 python3 scripts/check-nvme-irq.py "$d/irq"
