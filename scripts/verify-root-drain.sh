@@ -15,6 +15,9 @@ for clause in (
         raise SystemExit('review scheduler drain adapter: ' + clause)
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 for clause, count in (
+    ('match scan_owner(&s, c) { Some(pid) => (pid, s.life.lease_epoch),', 1),
+    ('let domain = admitting_domain(s)?; if !super::root_drain::scan_valid(s.life.lease_epoch, epoch, scan_owner(s, cpu), pid) { return None; } Some(domain)', 1),
+    ('let mut s = SCHED.lock(); let domain = revalidate(&s, c, epoch, pid)?; let t = p.runnable.remove(i)?;', 1),
     ('let active = s.life.lease_epoch; let current = s.rq.current_on(cpu); let allowed = verdict(active, epoch, current, pid, tid); if let Some((owner, thread)) = current { hal::form_handback::check( [active, epoch, pid_word(owner), pid_word(pid), thread, tid], allowed, ); } allowed', 1),
     ('if !owns_completion(&s, epoch, cpu, pid, tid) {', 2),
     ('if !owns_completion(s, h.epoch, cpu, h.pid, h.tid) { return false; } s.rq.release_on(cpu, now_ns()); s.rq.remove((h.pid, h.tid));', 1),

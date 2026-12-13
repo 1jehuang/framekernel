@@ -19,3 +19,12 @@ LC_ALL=C awk '/^\[rust-kernel\] thread lease teardown:/ {
   } END { exit !(seen == 1 && valid == 1) }' "$LOG" ||
   { echo "FAIL: lease teardown" >&2; exit 1; }
 echo "PASS: thread leases under -smp 4: $line"
+# A startup probe alone cannot establish execution by a live leased thread.
+if [[ ,${FEATURES:-}, == *,hal/form-leaf,* ]]; then
+  tr -d '\r' < "$LOG" | awk '/^Form handback: SysV probe passed$/ {boot++}
+    /^Form handback: live AP verdict matched$/ {if (boot != 1) exit 1; live++}
+    END {if (boot != 1 || live != 1) exit 1}' || {
+      echo 'FAIL: missing, duplicate or unordered Form lease verdict' >&2; exit 1;
+    }
+  echo 'PASS: Form matched live AP lease verdict'
+fi

@@ -9,6 +9,19 @@ unsafe extern "sysv64" {
 
 #[inline]
 pub fn check(words: [u64; 6], expected: bool) {
+    compare(words, expected);
+    #[cfg(form_leaf_linked)]
+    if expected {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+        if !REPORTED.load(Ordering::Relaxed) && !REPORTED.swap(true, Ordering::Relaxed) {
+            crate::serial_write_str("Form handback: live AP verdict matched\n");
+        }
+    }
+}
+
+#[inline]
+fn compare(words: [u64; 6], expected: bool) {
     #[cfg(form_leaf_linked)]
     {
         let [active, epoch, owner, pid, thread, tid] = words;
@@ -24,12 +37,12 @@ pub fn check(words: [u64; 6], expected: bool) {
 #[cfg(form_leaf_linked)]
 pub(crate) fn probe() {
     let valid = [3, 3, u64::MAX, u64::MAX, 7, 7];
-    check(valid, true);
-    check([0; 6], false);
+    compare(valid, true);
+    compare([0; 6], false);
     for i in 0..6 {
         let mut changed = valid;
         changed[i] ^= 1;
-        check(changed, false);
+        compare(changed, false);
     }
     crate::serial_write_str("Form handback: SysV probe passed\n");
 }

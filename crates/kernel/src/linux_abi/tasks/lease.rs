@@ -95,6 +95,41 @@ pub(super) fn admitting_domain(s: &Sched) -> Option<u8> {
         .map(|_| s.life.root_domain)
 }
 
+// A dock lookup drops SCHED. Neither the PID nor the owner CPU identifies
+// a lifetime if a drain and adoption intervene before we reacquire SCHED.
+fn scan_owner(s: &Sched, cpu: usize) -> Option<i64> {
+    at(&s.running, cpu)
+        .map(|entry| entry.0)
+        .or(if cpu == 0 { s.life.root } else { None })
+}
+
+fn revalidate(s: &Sched, cpu: usize, epoch: u64, pid: i64) -> Option<u8> {
+    let domain = admitting_domain(s)?;
+    if !super::root_drain::scan_valid(s.life.lease_epoch, epoch, scan_owner(s, cpu), pid) {
+        return None;
+    }
+    Some(domain)
+}
+
+#[cfg(test)]
+#[test]
+fn scan_cannot_cross_root_adoption_or_owner_change() {
+    let mut s = super::reseed_tests::empty_sched();
+    assert!(s.life.adopt(1, 7, 0x1000));
+    let old = s.life.lease_epoch;
+    assert_eq!(revalidate(&s, 0, old, 1), Some(7));
+    s.running[1] = Some((2, 1, false, (0, 2)));
+    assert_eq!(revalidate(&s, 1, old, 2), Some(7));
+    s.running[1] = None;
+    assert_eq!(revalidate(&s, 1, old, 2), None);
+    let ticket = s.life.begin_drain(1).unwrap();
+    assert_eq!(revalidate(&s, 0, old, 1), None);
+    s.finish_root_drain(ticket);
+    assert!(s.life.adopt(1, 7, 0x1000));
+    assert_eq!(revalidate(&s, 0, old, 1), None);
+    assert_eq!(revalidate(&s, 0, s.life.lease_epoch, 1), Some(7));
+}
+
 /// `ap_dispatch` found no process for this AP: lease a sibling thread of a
 /// process running elsewhere. No lock held on entry. Returns the image to
 /// enter and its root.
@@ -108,18 +143,15 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         if c == cpu {
             continue;
         }
-        let pid = {
+        let (pid, epoch) = {
             let s = SCHED.lock();
             if s.life.root.is_none() || s.life.draining {
                 return None;
             }
             // The session root runs on the BSP without a `running` entry
             // until it first switches; the dock pid check below confirms.
-            match at(&s.running, c)
-                .map(|e| e.0)
-                .or(if c == 0 { s.life.root } else { None })
-            {
-                Some(pid) => pid,
+            match scan_owner(&s, c) {
+                Some(pid) => (pid, s.life.lease_epoch),
                 None => {
                     at(&MISS, 0).fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -148,7 +180,7 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
             continue;
         };
         let mut s = SCHED.lock();
-        let domain = admitting_domain(&s)?;
+        let domain = revalidate(&s, c, epoch, pid)?;
         let t = p.runnable.remove(i)?;
         let (tid, regs, pml4) = (t.tid, t.regs, p.task.pml4);
         mm::set_current_domain(domain);
