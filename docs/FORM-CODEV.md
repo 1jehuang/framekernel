@@ -84,7 +84,12 @@ and both mismatch branches to a common assertion block ending in `ud2`.
 The worker image compares the second result to constant zero. It is not
 evidence of a successful live lease. The SMP4 gate requires two dynamic
 comparisons in the boot copy as well as the live serial marker. These are
-compiler-specific byte checks, not a proof of the caller's data flow.
+compiler-specific byte checks. For the dynamic profile, `StackMov` decodes
+all 12 preceding stores. `CallerStack.verdict` derives the modeled RAX
+condition from the pre-store registers for each array, assuming stable
+reads, the indicated pointer and wrapper bounds. `bounds` proves the two
+arrays disjoint and aligned given 160 bytes of aligned stack space. Neither
+stack translation nor the origin of the source registers is proved.
 
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,
 not just the parked-map key, alongside CPU and TID. The four-vCPU guest

@@ -174,6 +174,18 @@ if out=$(sed 's/t.r 7 + 40/t.r 7 + 32/' RkProofs/ArrayNative.lean | lake env lea
 fi
 grep -Fq 'Application type mismatch' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form array decision rejected owner TID substituted for reply TID'
+lake build RkProofs.StackMov RkProofs.ArrayNative >/dev/null
+lean -DwarningAsError=true RkProofs/StackMov.lean
+caller=$({ cat RkProofs/CallerStack.lean; for t in verdict bounds shared; do echo "#print axioms CallerStack.$t"; done; } | lake env lean -DwarningAsError=true --stdin)
+for t in verdict bounds; do
+    grep -Fx "'CallerStack.$t' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$caller"
+done
+grep -Fx "'CallerStack.shared' depends on axioms: [propext, Quot.sound]" <<<"$caller"
+if out=$(sed 's/0x24, 0x98/0x24, 0x90/' RkProofs/StackMov.lean | lean --stdin 2>&1); then
+    echo 'colliding assignment TID stores survived' >&2; exit 1
+fi
+grep -iq 'decide.*proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form caller rejected colliding assignment TID stores'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"

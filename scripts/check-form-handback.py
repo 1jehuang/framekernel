@@ -78,6 +78,14 @@ if args.efi:
         # Pin the two known optimized caller windows. The non-leasing worker
         # constant-folds freshness to false; never accept that in the SMP test.
         # Byte evidence only: no claim about reachability or stack provenance.
+        stack = model.with_name('StackMov.lean')
+        literal = re.search(r'def bytes : List Nat :=\s*\[([0-9a-fx,\s]+)\]', stack.read_text())
+        if not literal:
+            raise SystemExit('missing stack store declaration')
+        stores = bytes(int(x.strip(), 0) for x in literal[1].split(','))
+        if len(stores) != 72:
+            raise SystemExit('unexpected paired store length')
+
         def paired(text, dynamic):
             first = bytes.fromhex('488d7c2440 e8')
             mid = bytes.fromhex('4889442430 0fb6cb 48894c2438 4839c8')
@@ -92,6 +100,8 @@ if args.efi:
                 return pos + n + int.from_bytes(text[pos:pos+n], 'little', signed=True)
             hits = []
             for m in re.finditer(re.escape(first), text):
+                if dynamic and text[m.start()-len(stores):m.start()] != stores:
+                    continue
                 a = m.end()
                 b = a + 4 + len(mid)
                 c = b + width + len(second)
@@ -109,7 +119,13 @@ if args.efi:
                         text[fail+7:fail+23] == bytes.fromhex('4889442428 48c74424202d000000 4c8d') and
                         text[fail+28:fail+41] == bytes.fromhex('488d542430 4c8d442438 31c9 e8') and
                         text[fail+45:fail+47] == b'\x0f\x0b'):
-                    hits.append((a-2, a, b-1, b, c-2, c, d-2, d-1, d, fail+45))
+                    checks = [a-2, a, b-1, b, c-2, c, d-2, d-1, d, fail+45]
+                    if dynamic:
+                        # Eight disp8 stores, followed by four disp32 stores.
+                        start = m.start() - len(stores)
+                        checks.extend(start + i for i in range(4, 40, 5))
+                        checks.extend(start + i for i in range(44, 72, 8))
+                    hits.append(checks)
             return hits
 
         sites = paired(image, True)
@@ -124,4 +140,4 @@ if args.efi:
             bad[index] ^= 1
             if paired(bad, True) or paired(bad, False):
                 raise SystemExit(f'paired Form caller mutation survived at {index}')
-        print(f'linked Form caller: {mode}; 10 mutations rejected')
+        print(f'linked Form caller: {mode}; {len(sites[0])} mutations rejected')
