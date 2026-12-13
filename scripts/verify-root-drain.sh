@@ -6,8 +6,9 @@ python3 - <<'PY'
 from pathlib import Path
 s = ' '.join(Path('crates/kernel/src/linux_abi/tasks.rs').read_text().split())
 for clause in (
+    'assert!( s.life.adopt(proc.pid, mm::current_domain(), paging::active_pml4()), "scheduler root epoch unavailable" );',
     'if root_drain::must_recall(nonpriv, proc.runnable.len(), proc.leased.len()) { let mut scheduler = SCHED.lock(); lease::recall_into(&mut scheduler, proc); if proc.runnable.is_empty() { return FutexWait::Act(SyscallAction::Return(-EAGAIN)); } } let shared = nonpriv && proc.runnable.is_empty();',
-    'static NEXT: AtomicU64 = AtomicU64::new(1); let Ok(epoch) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |e| e.checked_add(1)) else { return false; }; self.lease_epoch = epoch;',
+    'static NEXT: AtomicU64 = AtomicU64::new(1); let Ok(epoch) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, root_drain::next_serial) else { return false; }; self.lease_epoch = epoch;',
     'let ticket = root_drain::issue(self.root, self.lease_epoch, self.draining, pid)?; self.draining = true; Some(ticket)',
     'fn finish_drain(&mut self, ticket: root_drain::Ticket) -> bool { if !root_drain::accepts(self.root, self.lease_epoch, self.draining, ticket) { return false; }',
     'fn finish_root_drain(&mut self, ticket: root_drain::Ticket) { if !self.life.finish_drain(ticket) { return; }',
@@ -51,7 +52,7 @@ for clause, count in (
     ('let image = Handback { cpu, serial, epoch, pid, tid, regs, sig, };', 1),
     ('let accepted = super::root_drain::deposit_once(&mut *at(&SLOT, cpu).lock(), image); assert!(accepted, "occupied lease handback slot");', 1),
     ('at(&SLOT,', 3),
-    ('next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) .ok()', 1),
+    ('next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, super::root_drain::next_serial) .ok()', 1),
     ('if !owns_completion(&s, serial, epoch, cpu, pid, tid) {', 2),
     ('if h.cpu != cpu || !owns_completion(s, h.serial, h.epoch, cpu, h.pid, h.tid) { return false; } s.rq.release_on(cpu, now_ns()); s.rq.remove((h.pid, h.tid));', 1),
 ):

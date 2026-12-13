@@ -19,6 +19,23 @@ verus! {
     }
 }
 
+/// fetch_update issues the old value. Reserve zero for idle and MAX for
+/// sticky exhaustion; neither may appear in a ticket or assignment.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Some(n) => 0 < current < u64::MAX && n == current + 1,
+        None => current == 0 || current == u64::MAX,
+    },
+))]
+pub(super) fn next_serial(current: u64) -> Option<u64> {
+    if current == 0 || current == u64::MAX {
+        None
+    } else {
+        Some(current + 1)
+    }
+}
+
 /// Preserve all PID bits, including the sign bit, in the handback word.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == pid as u64,))]

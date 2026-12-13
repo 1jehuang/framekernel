@@ -70,7 +70,7 @@ impl RootLifetime {
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let Ok(epoch) =
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |e| e.checked_add(1))
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, root_drain::next_serial)
         else {
             return false;
         };
@@ -812,11 +812,12 @@ pub(crate) fn session_usage_ns() -> Option<u64> {
 fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
     if s.life.root.is_none() {
         crate::tenant_ledger::check_session_domain(crate::tenant_ledger::cpu_session_kind());
-    }
-    if s.life.root.is_none()
-        && s.life
-            .adopt(proc.pid, mm::current_domain(), paging::active_pml4())
-    {
+        // Callers cannot proceed without an owned root. Exhaustion of the
+        // boot-wide epoch space is terminal, not an untracked session.
+        assert!(
+            s.life.adopt(proc.pid, mm::current_domain(), paging::active_pml4()),
+            "scheduler root epoch unavailable"
+        );
         // Single-CPU usage so far; from here on tasks are charged per CPU.
         let (u, k) = crate::stats::cpu_usage_cycles();
         SESSION_CPU_BASE_NS.store(

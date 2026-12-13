@@ -5,11 +5,11 @@ namespace RootDrain
 
 def cap : Nat := 2^64 - 1
 
-def issue (n : Nat) : Option Nat := if n < cap then some n else none
+def issue (n : Nat) : Option Nat := if 0 < n ∧ n < cap then some n else none
 
 def advance (n : Nat) : Bool → Nat
   | false => n
-  | true => if n < cap then n + 1 else n
+  | true => if 0 < n ∧ n < cap then n + 1 else n
 
 theorem monotone (n : Nat) (events : List Bool) : n ≤ events.foldl advance n := by
   induction events generalizing n with
@@ -37,4 +37,9 @@ theorem stale (n old fresh : Nat) (pid : Int) (events : List Bool)
 theorem exhausted (events : List Bool) : issue (events.foldl advance cap) = none := by
   have h := monotone cap events
   simp [issue, Nat.not_lt.mpr h]
+theorem idle_rejected (events : List Bool) : issue (events.foldl advance 0) = none := by
+  induction events with
+  | nil => simp [issue]
+  | cons e es ih => cases e <;> simpa [advance] using ih
+
 end RootDrain

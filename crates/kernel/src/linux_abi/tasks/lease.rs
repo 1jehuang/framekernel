@@ -43,7 +43,7 @@ static EPOCH: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 /// Only take writes ASSIGN, under SCHED and before publishing the PID.
 static ASSIGN: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 fn reserve(next: &AtomicU64) -> Option<u64> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, super::root_drain::next_serial)
         .ok()
 }
 /// Per CPU: tid of the leased thread (published by the lease pid).
@@ -502,6 +502,9 @@ fn stale_handback_cannot_retire_reused_root_thread() {
     let mut s = super::reseed_tests::empty_sched();
     let (cpu, pid, tid) = (1, 1, 2);
     assert!(s.life.adopt(pid, 7, 0x1000));
+    let zero = AtomicU64::new(0);
+    assert_eq!(reserve(&zero), None);
+    assert_eq!(zero.load(Ordering::Relaxed), 0);
     let next = AtomicU64::new(u64::MAX - 2);
     let serial = reserve(&next).unwrap();
     at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);
