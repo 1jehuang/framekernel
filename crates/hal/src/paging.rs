@@ -317,7 +317,7 @@ mod x86_64 {
             assert!(crate::tlb::flush_all_cpus(), "identity map TLB shootdown");
         }
         // install_stack_guards ended with an all-CPU shootdown; every AP adopts
-        // the kernel root in its IPI handler, so the direct map is live on all
+        // the kernel root before acknowledging, so the direct map is live on all
         // online CPUs and every later root copies the kernel half.
         crate::phys::enable_direct_map();
         // The low identity map is gone from every root.

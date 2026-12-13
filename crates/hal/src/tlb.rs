@@ -459,8 +459,17 @@ impl Responder for X86Responder {
         GEN.read()
     }
     fn flush_all(&mut self) {
+        // Polling and lock-wait responders can beat the IPI. Sample the
+        // published root after read_gen, and switch before flushing and
+        // acknowledging, regardless of which path noticed the request.
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-        hw::flush_all();
+        hw::irq_off(|| {
+            let k = KERNEL_ROOT.load(Ordering::SeqCst);
+            if k != 0 {
+                hw::adopt_kernel_root(k, BOOTSTRAP_ROOT.load(Ordering::Acquire));
+            }
+            hw::flush_all();
+        });
         prune_roots(self_index());
     }
     fn ack(&mut self, cpu: usize, generation: u64) {
@@ -847,12 +856,6 @@ pub fn service_pending() {
 /// IPI handler entry (called from the `TLB_VECTOR` interrupt stub).
 pub extern "sysv64" fn handle_ipi() {
     let me = self_index();
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    let k = KERNEL_ROOT.load(Ordering::SeqCst);
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    if k != 0 && me < MAX_CPUS {
-        hw::adopt_kernel_root(k, BOOTSTRAP_ROOT.load(Ordering::Acquire));
-    }
     // Verus (`tlb_pin::may_answer`): never answers while this CPU is pinned.
     if me < MAX_CPUS && crate::tlb_pin::may_answer(me, MAX_CPUS, PINNED[me].load(Ordering::Acquire))
     {

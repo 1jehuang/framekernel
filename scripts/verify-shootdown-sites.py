@@ -83,7 +83,10 @@ BODIES = [
     (TLB, "impl Initiator for X86", "send_ipi", [r"APIC_ID\[cpu\]\.load", r"0x4000 \| TLB_VECTOR as u32"]),
     (TLB, "impl Initiator for X86", "local_flush", [r"plan_local\(hw::caps\(\), va, hw::current_pcid\(\)\)", r"hw::exec\(op\)"]),
     (TLB, "impl Responder for X86Responder", "read_gen", [r"^\s*GEN\.read\(\)\s*$"]),
-    (TLB, "impl Responder for X86Responder", "flush_all", [r"hw::flush_all\(\);"]),
+    (TLB, "impl Responder for X86Responder", "flush_all", [
+        r"hw::irq_off\(\|\| \{\s*let k = KERNEL_ROOT\.load\(Ordering::SeqCst\);\s*"
+        r"if k != 0 \{\s*hw::adopt_kernel_root\(k, BOOTSTRAP_ROOT\.load\(Ordering::Acquire\)\);\s*\}\s*"
+        r"hw::flush_all\(\);\s*\}\);\s*prune_roots\(self_index\(\)\);" ]),
     (TLB, "impl Responder for X86Responder", "ack", [r"^\s*GEN\.ack\(cpu, generation\);\s*$"]),
     (TLB, None, "wants_ipi", [r"online && \(!user_only \|\| user\(\)\) && \(root == 0 \|\| holds\(\)\)"]),
     (TLB, None, "flush_page_targets",
@@ -229,7 +232,12 @@ MUTANTS = [
      TLB, "            APIC_ID[cpu].load(Ordering::Acquire),\n            0x4000 | TLB_VECTOR as u32,",
      "            APIC_ID[0].load(Ordering::Acquire),\n            0x4000 | TLB_VECTOR as u32,"),
     ("responder acks without a full flush",
-     TLB, "        hw::flush_all();\n        prune_roots(self_index());", "        prune_roots(self_index());"),
+     TLB, "            hw::flush_all();\n        });\n        prune_roots(self_index());", "        });\n        prune_roots(self_index());"),
+    ("polling responder skips bootstrap adoption", TLB,
+     "hw::adopt_kernel_root(k, BOOTSTRAP_ROOT.load(Ordering::Acquire));", ""),
+    ("responder samples bootstrap instead of published kernel root", TLB,
+     "let k = KERNEL_ROOT.load(Ordering::SeqCst);\n            if k != 0 {",
+     "let k = BOOTSTRAP_ROOT.load(Ordering::SeqCst);\n            if k != 0 {"),
     ("pinned CPU answers from the IPI handler",
      TLB, "    if me < MAX_CPUS && crate::tlb_pin::may_answer(me, MAX_CPUS, PINNED[me].load(Ordering::Acquire))\n    {",
      "    if me < MAX_CPUS\n    {"),
