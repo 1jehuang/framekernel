@@ -565,4 +565,77 @@ pub proof fn lemma_no_reissue_while_held(span: Set<u64>, ops: Seq<LOp>, f: u64)
     lemma_pick(life_run(life_init(span), ops).a);
 }
 
+pub open spec fn pin_count(l: Life, f: u64) -> nat {
+    if l.pins.contains_key(f) { l.pins[f] } else { 0 }
+}
+
+pub open spec fn releases_pin(op: LOp, f: u64) -> bool {
+    match op {
+        LOp::Unpin { f: target, .. } => target == f,
+        _ => false,
+    }
+}
+
+/// Count requests, not successes: even counting spurious unpins gives a
+/// conservative lower bound independent of the intermediate allocator states.
+pub open spec fn unpins(ops: Seq<LOp>, f: u64) -> nat
+    decreases ops.len(),
+{
+    if ops.len() == 0 { 0 } else {
+        unpins(ops.drop_last(), f) + if releases_pin(ops.last(), f) { 1nat } else { 0nat }
+    }
+}
+
+pub proof fn lemma_pin_delta(l: Life, op: LOp, f: u64)
+    requires life_inv(l),
+    ensures ({
+        let t = life_step(l, op);
+        let added = match op {
+            LOp::Pin { f: target, ok } => target == f && ok && l.a.live.contains(f)
+                && !l.extra.contains_key(f),
+            _ => false,
+        };
+        let removed = releases_pin(op, f) && l.pins.contains_key(f);
+        &&& pin_count(t, f) + (if removed { 1nat } else { 0nat })
+            == pin_count(l, f) + (if added { 1nat } else { 0nat })
+        &&& t.deferred.contains(f) <==> pin_count(t, f) > 0 && (l.deferred.contains(f)
+            || match op {
+                LOp::Free { f: target, .. } => target == f,
+                _ => false,
+            })
+    }),
+{
+    match op {
+        LOp::Unpin { f: target, .. } => {
+            if target == f && l.pins.contains_key(f) { assert(l.pins[f] > 0); }
+        }
+        _ => {}
+    }
+}
+
+/// Every prefix with fewer matching unpins than the initial hold count
+/// still protects the original frame, even across unrelated frees or migration.
+pub proof fn lemma_pin_interval(l: Life, ops: Seq<LOp>, f: u64)
+    requires life_inv(l), unpins(ops, f) < pin_count(l, f),
+    ensures ({
+        let t = life_run(l, ops);
+        &&& life_inv(t)
+        &&& pin_count(t, f) + unpins(ops, f) >= pin_count(l, f)
+        &&& t.a.live.contains(f) && pick(t.a) != Some(f)
+        &&& l.deferred.contains(f) ==> t.deferred.contains(f)
+    }),
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        let pre = life_run(l, ops.drop_last());
+        lemma_pin_interval(l, ops.drop_last(), f);
+        lemma_life_step(pre, ops.last());
+        lemma_pin_delta(pre, ops.last(), f);
+    }
+    let t = life_run(l, ops);
+    assert(pin_count(t, f) + unpins(ops, f) >= pin_count(l, f));
+    assert(t.pins.contains_key(f));
+    lemma_pick(t.a);
+}
+
 } // verus!
