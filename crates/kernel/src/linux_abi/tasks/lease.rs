@@ -1059,3 +1059,52 @@ fn freeze_requires_exact_parked_owner() {
     assert!(recall_parked(&mut s, 8));
     s.parked.clear();
 }
+
+// Sequential protocol trace under caller serialization, not a weak-memory proof.
+// Tags stand for distinct live images even if both root and PID are reused.
+#[cfg(kani)]
+#[kani::proof]
+fn prove_two_round_lease_slot() {
+    use super::root_drain::deposit_once;
+
+    fn round(lease: &Lease, slot: &mut Option<u8>, tag: u8) {
+        let (root, pid, requested): (u64, u64, bool) = kani::any();
+        kani::assume(root != 0 && pid != 0);
+        lease.publish(pid, root);
+        let retry = lease.merge_step(|| unreachable!(), || false);
+        assert!(retry == Merge::Retry);
+        assert!(lease.leased() == pid && !lease.settled(root));
+        assert!(lease.held_pid.load(Ordering::Relaxed) == pid && slot.is_none());
+        if requested {
+            assert!(lease.request(root, pid));
+        }
+        let mut ordinary = None;
+        let result = lease.merge_step(
+            || assert!(deposit_once(slot, tag)),
+            || {
+                ordinary = Some(tag);
+                true
+            },
+        );
+        assert!(lease.leased() == 0 && !lease.settled(root));
+        assert!(lease.merge_step(|| unreachable!(), || unreachable!()) == Merge::None);
+        lease.left();
+        assert!(lease.settled(root));
+        assert!(!lease.request(root, pid));
+        if requested {
+            assert!(result == Merge::Slot && ordinary.is_none());
+            lease.finish();
+            assert!(slot.take() == Some(tag));
+        } else {
+            assert!(result == Merge::Locked && ordinary == Some(tag));
+        }
+        assert!(slot.take().is_none());
+        assert!(lease.held.load(Ordering::Acquire) == 0);
+        assert!(!lease.want.load(Ordering::Acquire));
+    }
+
+    let lease = Lease::new();
+    let mut slot = None;
+    round(&lease, &mut slot, 1);
+    round(&lease, &mut slot, 2);
+}

@@ -5,12 +5,12 @@
 //! path-included. The model drives it in the order
 //! `linux_abi::tasks::lease` uses:
 //!
-//! * a lessee CPU publishes a lease under the owner's dock, runs on the
+//! * a lessee CPU publishes a lease under the dock and `SCHED`, runs on the
 //!   leased root, then hands back with `merge_step`. The ordinary path
 //!   takes the dock then `SCHED` with `try_lock` only. The lessee answers
 //!   recall by itself (its tick) or never (a Ring 3 spin until recalled,
 //!   modeled as "keep running until `want`").
-//! * a reclaimer (exit / exec / kill teardown) takes the dock, then
+//! * a reclaimer (exit / exec / kill teardown) optionally takes the dock, then
 //!   `SCHED`, runs `request` / wait for `settled` / `finish`, takes the
 //!   slot, and then frees the root.
 //!
@@ -24,7 +24,7 @@
 //! Mutants (must fail): `left` before leaving the root, a blocking `SCHED`
 //! lock in the hand-back (deadlock against a reclaimer holding it), the
 //! reclaimer not waiting for `settled`, and publishing after the dock is
-//! released (the reclaimer misses the lease).
+//! released, or after `SCHED` alone is released (a parked reclaimer misses it).
 
 #[path = "../../kernel/src/lease_handshake.rs"]
 pub mod lease_handshake;
@@ -49,6 +49,8 @@ mod tests {
         blocking_sched: bool,
         no_wait: bool,
         publish_late: bool,
+        sched_only: bool,
+        after_sched: bool,
     }
 
     /// Lessee CPUs (each leasing a sibling thread of the same process).
@@ -77,14 +79,18 @@ mod tests {
     fn lessee(w: &World, m: Mut, i: usize) {
         {
             let _d = w.dock.lock().unwrap();
-            // Under the dock the process is still live.
-            if w.freed.load(SeqCst) {
-                return;
-            }
             {
                 let _s = w.sched.lock().unwrap();
+                // Revalidate while holding both locks: a parked reclaimer
+                // need not acquire the dock to invalidate the old scan.
+                if w.freed.load(SeqCst) {
+                    return;
+                }
+                if !m.publish_late && !m.after_sched {
+                    w.lease[i].publish(PID, ROOT);
+                }
             }
-            if !m.publish_late {
+            if m.after_sched {
                 w.lease[i].publish(PID, ROOT);
             }
         }
@@ -111,7 +117,11 @@ mod tests {
         }
         loop {
             let r = w.lease[i].merge_step(
-                || *w.slot[i].lock().unwrap() = Some(42 + i as u64),
+                || {
+                    let mut slot = w.slot[i].lock().unwrap();
+                    assert!(slot.is_none(), "lease slot overwritten");
+                    *slot = Some(42 + i as u64);
+                },
                 || {
                     if m.blocking_sched {
                         w.needs_dock[i].store(true, SeqCst);
@@ -161,7 +171,7 @@ mod tests {
     }
 
     fn reclaimer(w: &World, m: Mut) {
-        let _d = w.dock.lock().unwrap();
+        let _d = (!m.sched_only).then(|| w.dock.lock().unwrap());
         let _s = w.sched.lock().unwrap();
         // As `lease::reclaim`: flag every CPU first, then wait for each.
         let mine: [bool; N] = core::array::from_fn(|c| w.lease[c].request(ROOT, PID));
@@ -230,7 +240,12 @@ mod tests {
                     42 + i as u64,
                     "deposited image lost"
                 );
+            } else {
+                assert_eq!(w.reclaimed[i].load(SeqCst), 0, "phantom image");
             }
+            assert!(w.slot[i].lock().unwrap().is_none());
+            assert!(!w.lease[i].want.load(SeqCst));
+            assert_eq!(w.lease[i].held.load(SeqCst), 0);
             assert_eq!(w.lease[i].leased(), 0);
         }
     }
@@ -245,6 +260,24 @@ mod tests {
     #[test]
     fn lease_reclaim_handshake() {
         check(Mut::default());
+    }
+
+    #[test]
+    #[should_panic(expected = "lease root lifetime:")]
+    fn mutant_publish_after_sched_before_dock_release() {
+        check(Mut {
+            sched_only: true,
+            after_sched: true,
+            ..Mut::default()
+        });
+    }
+
+    #[test]
+    fn parked_reclaimer_needs_only_sched() {
+        check(Mut {
+            sched_only: true,
+            ..Mut::default()
+        });
     }
 
     #[test]
