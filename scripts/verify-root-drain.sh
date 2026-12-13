@@ -191,7 +191,21 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.LeaseRecordSpin RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+lake build RkProofs.LeaseClaimSpin RkProofs.LeaseRecordSpin RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+claim=RkProofs/LeaseClaimSpin.lean
+{ cat "$claim"; echo '#print axioms LeaseClaimSpin.visible'; } | lake env lean -DwarningAsError=true --stdin |
+    grep -Fx "'LeaseClaimSpin.visible' depends on axioms: [propext, Classical.choice, Quot.sound]"
+while IFS='|' read -r mutation signature; do
+    if out=$(sed "$mutation" "$claim" | lake env lean --stdin 2>&1); then
+        echo "Form claim mutant survived: $mutation" >&2; exit 1
+    fi
+    grep -Fq "$signature" <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Form claim: rejected $mutation"
+done <<'CLAIMS'
+s/(change c tag .captured)/(change c tag .free)/|Reach.capture ih.right live
+s/(xs ++ \[i\])/xs/|Reach.lend current free
+s/(decode (load t i))/(decode (load t 0))/|Edit c (decode (readB (buf t.hw 0)
+CLAIMS
 lake build RkProofs.SysVDisp8 RkProofs.PairedRestore >/dev/null
 args_audit=$({ cat RkProofs/HandbackArgs.lean; echo '#print axioms HandbackArgs.decodedRegisters'; echo '#print axioms HandbackArgs.inputRegs'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'HandbackArgs.decodedRegisters' depends on axioms: [propext]" <<<"$args_audit"
