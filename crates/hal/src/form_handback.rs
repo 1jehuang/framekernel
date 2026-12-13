@@ -21,14 +21,23 @@ pub fn check_pair(root: [u64; 6], allowed: bool, assignment: [u64; 6], fresh: bo
     }
 }
 
+// Keep the array-to-register boundary independently inspectable in EFI.
+// A SysV reference arrives in RDI; the linked gate checks the six loads
+// and tail transfer to the exact Form emission, not just its presence.
+#[cfg(form_leaf_linked)]
+#[inline(never)]
+extern "sysv64" fn invoke(words: &[u64; 6]) -> u64 {
+    let [active, epoch, owner, pid, thread, tid] = *words;
+    // SAFETY: six scalar SysV arguments, no caller memory arguments. The
+    // emitted leaf uses only its own stack saves and returns in RAX.
+    unsafe { rk_form_handback(active, epoch, owner, pid, thread, tid) }
+}
+
 #[inline]
 fn compare(words: [u64; 6], expected: bool) {
     #[cfg(form_leaf_linked)]
     {
-        let [active, epoch, owner, pid, thread, tid] = words;
-        // SAFETY: six scalar SysV arguments, no caller memory arguments. The
-        // emitted leaf uses only its own stack saves and returns in RAX.
-        let got = unsafe { rk_form_handback(active, epoch, owner, pid, thread, tid) };
+        let got = invoke(&words);
         assert_eq!(got, u64::from(expected), "Form handback mismatch");
     }
     #[cfg(not(form_leaf_linked))]

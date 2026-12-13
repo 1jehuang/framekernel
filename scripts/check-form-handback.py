@@ -37,3 +37,36 @@ if args.efi:
         if unique(corrupt) or unique(image + code):
             raise SystemExit('Form handback corruption or duplication survived')
         print(f'linked Form handback: {len(code)} bytes match')
+
+        # Supported optimized Rust SysV adapter, starting with &words in RDI.
+        # Save word zero in RAX until all loads through RDI have completed.
+        # Fail closed on different lowering. This is a byte-level tripwire,
+        # not a disassembly or proof about indirect control flow.
+        loads = bytes.fromhex(
+            '48 8b 07 '     # rax <- [rdi]
+            '48 8b 77 08 '  # rsi <- [rdi+8]
+            '48 8b 57 10 '  # rdx <- [rdi+16]
+            '48 8b 4f 18 '  # rcx <- [rdi+24]
+            '4c 8b 47 20 '  # r8  <- [rdi+32]
+            '4c 8b 4f 28 '  # r9  <- [rdi+40]
+            '48 89 c7 e9'   # rdi <- rax; jmp rel32
+        )
+
+        def adapter(text):
+            start = text.find(loads)
+            if start < 0 or start != text.rfind(loads):
+                return None
+            end = start + len(loads) + 4
+            if end > len(text) or end + int.from_bytes(text[end-4:end], 'little', signed=True) != offset:
+                return None
+            return start
+
+        entry = adapter(image)
+        if entry is None:
+            raise SystemExit('missing, duplicate or redirected Form SysV adapter')
+        for index in (2, 6, 10, 14, 18, 22, 25, 26, 27):
+            bad = bytearray(image)
+            bad[entry + index] ^= 1
+            if adapter(bad) is not None:
+                raise SystemExit(f'Form adapter mutation survived at byte {index}')
+        print('linked Form handback: six SysV loads and tail jump match; 9 mutations rejected')
