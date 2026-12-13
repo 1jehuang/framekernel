@@ -42,8 +42,9 @@ contract stated over symbolic register / stack / GS state:
     Rust runs with IF=0 apart from bracketed `sti; hlt; cli`).
 
 The calls are matched in order to the `call {x}` / `x = sym path` operands in
-the naked_asm! source, and the full binary instruction sequence of each stub
-is compared to its source mnemonics, so source and binary cannot drift.
+the naked_asm! source. Direct targets must start at the unique expected native
+procedure in the matching PDB. Mnemonic checks alone do not bind operands;
+we still trust the symbol records, disassembler and callee contracts.
 
 usage: scripts/verify-entry-asm.py [--build] [EFI [PDB]]
 """
@@ -217,6 +218,13 @@ def load_functions(efi, pdb):
     code = {i for i, (name, _v) in secs.items() if name in (".text", ".kentry")}
     fns = sorted({(secs[int(s)][1] + int(o), n, secs[int(s)][0])
                   for n, _f, s, o in syms if int(s) in code})
+    from pathlib import Path
+    extract = runpy.run_path(os.path.join(ROOT, 'scripts/linked_functions.py'))['extract']
+    PROCEDURES.clear()
+    CALLNAME.clear()
+    for section, offset, length, name in extract(Path(pdb)):
+        if section in code and secs[section][0] == '.text':
+            PROCEDURES.setdefault(secs[section][1] + offset, []).append(name)
     for va, n, _s in fns:
         CALLNAME[va] = n
     out = {}
@@ -353,6 +361,26 @@ def addr_of(st, op):
 
 
 RIP_COMMENT = [""]
+PROCEDURES = {}
+HANDLERS = {
+    "handle_ipi": "hal::tlb::handle_ipi",
+    "handle_resched_ipi": "hal::percpu::handle_resched_ipi",
+    **{name: "hal::syscall::x86_64::" + name for name in
+       ("dispatch_syscall", "preempt_user", "user_trap")},
+    **{name: "hal::trap::x86_64::" + name for name in (
+        "handle_breakpoint", "handle_page_fault", "db_lost_user_frame", "device_irq_handler",
+        "handle_kernel_tick", "handle_lapic_timer", "handle_double_fault", "handle_cpu_exception",
+        "handle_general_protection")},
+}
+
+
+def check_target(txt, callee):
+    match = re.fullmatch(r"call\s+(0x[0-9a-f]+)", txt)
+    need(match and callee in HANDLERS, f"unrecognized direct handler call: {txt} ({callee})")
+    names = PROCEDURES.get(int(match[1], 16), [])
+    need(names == [HANDLERS[callee]], f"{txt}: expected {HANDLERS[callee]}, found {names}")
+
+
 CALLNAME = {}  # absolute address -> PDB public (mangled) name
 
 
@@ -907,6 +935,7 @@ class Checker:
         if k >= len(scalls) or not scalls[k] or scalls[k].group(1) not in syms:
             raise Fail(f"binary call #{k} has no matching `call {{sym}}` in the source")
         callee = syms[scalls[k].group(1)]
+        check_target(s.insns[st.pc][1], callee)
         if callee not in s.spec["call_seq"]:
             raise Fail(f"callee {callee} lacks a contract")
         rsp = st.r["rsp"]
@@ -1288,12 +1317,19 @@ def db_spec(smap, slots):
 
 # --------------------------------------------------------------- driver ---
 def compare_source(name, text, insns):
-    srcins, _ = naked_src(text, name)
+    srcins, syms = naked_src(text, name)
     b = [t.split()[0] if t.split()[0] != "lock" else "lock" for _, t in insns]
     sm = [x.split()[0] for x in srcins]
     sm = ["jcc" if x.startswith("j") and x != "jmp" else x for x in sm]
     b = ["jcc" if x.startswith("j") and x != "jmp" else x for x in b]
     need(sm == b, f"{name}: binary mnemonics differ from naked_asm! source\n src={sm}\n bin={b}")
+
+    # Include statically unreachable calls, not only explored paths.
+    for src, (_, txt) in zip(srcins, insns, strict=True):
+        if src.startswith("call "):
+            operand = re.fullmatch(r"call \{(\w+)\}", src)
+            need(operand and operand[1] in syms, f"unbound call {src}")
+            check_target(txt, syms[operand[1]])
 
 
 # Mutation self-test: each mutant of the real binary instruction stream must be
@@ -1330,7 +1366,16 @@ def _invert_dispatch(ins, width="QWORD"):
     return ins[:i] + [(a, "jne" + branch[2:])] + ins[i+1:]
 
 
+def _redirect_call(ins):
+    # Retain all mnemonics, branch structure and call order. Redirect to a
+    # real but different handler that has its own valid entry contract.
+    target, = (va for va, names in PROCEDURES.items() if names == [HANDLERS["preempt_user"]])
+    return _sub("call ", f"call   {target:#x}")(ins)
+
+
 MUTANTS = [
+    ("syscall redirected to preempt_user", "syscall_entry", _redirect_call),
+    ("page fault redirected to preempt_user", "isr_page_fault", _redirect_call),
     ("kernel debug trap takes user continuation", "isr_db", lambda ins: _invert_dispatch(ins, "BYTE")),
     *(("kernel fault enters user_trap", name, _invert_dispatch) for name in FAULT_VECTORS),
     ("kernel tick enters preemption", "isr_lapic_timer", _invert_dispatch),
