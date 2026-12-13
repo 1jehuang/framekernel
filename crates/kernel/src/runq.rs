@@ -33,6 +33,8 @@ pub enum WaitOn {
     PipeWritable(usize),
     /// A child of this pid changed state (exit/stop).
     ChildOf(i64),
+    /// A leased sibling returned to this running process. Ring-only event.
+    Handback(i64),
     /// The vfork child `pid` exec'd or exited.
     VforkDone(i64),
     /// futex word `(address space, uaddr)`.
@@ -228,6 +230,17 @@ impl RunQueue {
     /// that started its check at `since` must re-check instead of sleeping.
     pub fn woken_since(&self, on: &[WaitOn], since: u64) -> bool {
         self.ring.woken_since(|k| on.contains(&k), since)
+    }
+
+    /// The owner might already have checked its runnable siblings but not
+    /// committed the wait. Publish under SCHED after restoring the image.
+    pub fn note_handback(&mut self, pid: i64) {
+        self.note_wake(Some(WaitOn::Handback(pid)));
+    }
+
+    pub fn retry_before_block(&self, pid: i64, on: &[WaitOn], since: u64) -> bool {
+        self.ring
+            .woken_since(|k| k == WaitOn::Handback(pid) || on.contains(&k), since)
     }
 
     /// Drop `t` from `blocked` and its indexes.
@@ -680,6 +693,19 @@ mod tests {
         rq.remove((1000, 1));
         assert_eq!(rq.next_deadline(), Some(1_000_001));
         assert_eq!(rq.wake(WaitOn::PipeReadable(10)), 0);
+    }
+
+    #[test]
+    fn handback_invalidates_only_the_owners_pending_sleep() {
+        let mut rq = RunQueue::new();
+        let since = rq.ring.seq();
+        rq.note_handback(7);
+        let wait = [WaitOn::PipeReadable(8)];
+        assert!(rq.retry_before_block(7, &wait, since));
+        assert!(!rq.retry_before_block(8, &wait, since));
+        assert!(!rq.retry_before_block(7, &wait, rq.ring.seq()));
+        rq.wake(wait[0]);
+        assert!(rq.retry_before_block(8, &wait, since));
     }
 
     #[test]

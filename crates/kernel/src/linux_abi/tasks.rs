@@ -1223,7 +1223,7 @@ fn switch_out_body(
     let key = (cur.pid, 0);
     let cpu = hal::percpu::cpu_id();
     // Before this CPU's own IO wake below, which must not count as missed.
-    let raced = block.is_some_and(|(on, _)| s.rq.woken_since(on, syscall_wake_seq(cpu)));
+    let raced = block.is_some_and(|(on, _)| s.rq.retry_before_block(cur.pid, on, syscall_wake_seq(cpu)));
     s.rq.wake(IO);
     drain_pipe_wakes(&mut s);
     if let Some((on, deadline)) = block {

@@ -328,6 +328,9 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
         };
         let Some(target) = target else { return false };
         put_back(target, cpu, tid, regs, sig);
+        if dest == Destination::Dock {
+            s.rq.note_handback(pid);
+        }
         finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());
         true
     };

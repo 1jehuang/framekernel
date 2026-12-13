@@ -6,6 +6,7 @@ python3 - <<'PY'
 from pathlib import Path
 s = ' '.join(Path('crates/kernel/src/linux_abi/tasks.rs').read_text().split())
 for clause in (
+    's.rq.retry_before_block(cur.pid, on, syscall_wake_seq(cpu))',
     'self.cpu_base_ns = 0;',
     's.life.cpu_base_ns = crate::clock::tsc_to_ns(u.saturating_add(k));',
     'self.life.root?; self.rq.charge(now); Some(crate::cpu_acct::charge_step( self.life.cpu_base_ns, 0, self.rq.total_cpu_ns(), ))',
@@ -20,6 +21,13 @@ for clause in (
     if s.count(clause) != 1:
         raise SystemExit('review scheduler drain adapter: ' + clause)
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
+runq = ' '.join(Path('crates/kernel/src/runq.rs').read_text().split())
+for fragment in (
+    'fn note_handback(&mut self, pid: i64) { self.note_wake(Some(WaitOn::Handback(pid))); }',
+    'self.ring .woken_since(|k| k == WaitOn::Handback(pid) || on.contains(&k), since)',
+):
+    if runq.count(fragment) != 1:
+        raise SystemExit('review handback wake adapter: ' + fragment)
 def confined(text):
     # Source drift guard, not a proof about Rust aliases or guard lowering.
     return all(text.count(fragment) == 1 for fragment in (
@@ -52,7 +60,7 @@ print('Handback confinement: rejected 4 adapter mutations')
 for clause, count in (
     ('super::root_drain::matches_record(e.0, e.1.tid, cpu, tid)', 1),
     ('assert_eq!(p.pid, h.pid, "wrong lease process"); put_back(p, h.cpu, h.tid, h.regs, h.sig);', 1),
-    ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, cpu, tid, regs, sig); finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());', 1),
+    ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, cpu, tid, regs, sig); if dest == Destination::Dock { s.rq.note_handback(pid); } finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());', 1),
     ('finish_return(&mut s.rq, cpu, pid, tid, parked, now_ns());', 1),
     ('rq.release_on(cpu, now); rq.remove((pid, tid)); if parked && rq.is_blocked((pid, 0)) { rq.enqueue((pid, 0)); }', 1),
     ('match scan_owner(&s, c) { Some(pid) => (pid, s.life.lease_epoch),', 1),
@@ -103,7 +111,7 @@ for text, clause in (
     if text.count(clause) != 1:
         raise SystemExit('review same-AP publication adapter: ' + clause)
 PY
-scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,cpu_acct}.rs crates/hal/verus/spinlock_plan.rs
+scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,cpu_acct,wake_ring}.rs crates/hal/verus/spinlock_plan.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 timing=RkProofs/ExclusiveTime.lean
