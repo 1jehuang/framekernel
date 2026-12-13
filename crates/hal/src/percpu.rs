@@ -397,6 +397,36 @@ pub fn dispatch_override() -> u64 {
     CPU_TENANT[cpu_id()].load(Ordering::Acquire)
 }
 
+/// Run a synchronous, CPU-pinned launcher callback under its issued identity.
+/// Does not replace the Ring 3 gate or mitigation checks.
+pub fn with_dispatch_tenant<R>(tenant: u64, run: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_cpu_tenant(self.0);
+        }
+    }
+    assert!(session_step::dispatched(tenant).is_some());
+    let _restore = Restore(dispatch_override());
+    set_cpu_tenant(tenant);
+    run()
+}
+
+#[test]
+fn nested_dispatch_restores_raw_override() {
+    let prior = dispatch_override();
+    let result = with_dispatch_tenant(42, || {
+        let result = with_dispatch_tenant(MAX_TENANT, || {
+            assert_eq!(gate_tenant(cpu_id()), MAX_TENANT);
+            Err::<(), _>(7)
+        });
+        assert_eq!(gate_tenant(cpu_id()), 42);
+        result
+    });
+    assert_eq!(result, Err(7));
+    assert_eq!(dispatch_override(), prior);
+}
+
 /// Tenant the next gate on `cpu` claims for: the dispatched task's, else the
 /// session tenant.
 pub fn gate_tenant(cpu: usize) -> u64 {

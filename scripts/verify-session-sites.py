@@ -58,7 +58,9 @@ def main():
     tasks = Path('crates/kernel/src/linux_abi/tasks.rs').read_text()
     lease = Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text()
     for source, anchor in [
-        (tasks, 'self.gate_identity = hal::percpu::session_tenant();'),
+        (Path('crates/kernel/src/lib.rs').read_text(),
+         'let status = hal::percpu::with_dispatch_tenant(tenant, || {\n        stats::user(|| {\n            hal::syscall::enter_user_mode('),
+        (tasks, 'self.gate_identity = hal::percpu::gate_tenant(hal::percpu::cpu_id());'),
         (tasks, 'self.gate_identity = hal::percpu::NO_TENANT;'),
         (tasks, 'hal::percpu::set_cpu_tenant(self.gate_identity);'),
         (tasks, 'Self(mm::current_domain(), hal::percpu::dispatch_override())'),

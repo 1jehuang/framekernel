@@ -79,7 +79,7 @@ impl RootLifetime {
         self.root = Some(pid);
         self.root_domain = domain;
         // One trusted BSP launcher; never derive this from a guest PID.
-        self.gate_identity = hal::percpu::session_tenant();
+        self.gate_identity = hal::percpu::gate_tenant(hal::percpu::cpu_id());
         self.base = base;
         true
     }

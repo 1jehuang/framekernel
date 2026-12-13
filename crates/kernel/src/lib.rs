@@ -294,8 +294,10 @@ fn run_fixture_as(
         path,
         hal::mm::heap_in_use() / 1024
     );
-    let status = stats::user(|| {
-        hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, linux_abi::handle_syscall)
+    let status = hal::percpu::with_dispatch_tenant(tenant, || {
+        stats::user(|| {
+            hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, linux_abi::handle_syscall)
+        })
     });
     elf::unload_elf(loaded);
     let process = linux_abi::take_current_process().expect("fixture context");

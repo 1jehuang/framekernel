@@ -23,8 +23,10 @@ adoption. AP process and thread-lease dispatch install that captured Ring 3
 gate identity and restore the previous raw override on scope exit. Saving
 the resolved identity instead would freeze an idle CPU's session fallback.
 `SessionChain.ap_scope` models intervening session advances assuming a
-non-migrating scope and no competing override writer. The BSP still uses
-the session fallback. This is not independent multi-root admission.
+non-migrating scope and no competing override writer. The BSP fixture pins
+its issued identity around user entry; adoption reads the effective gate,
+not a later global publication. Unscoped boot paths retain session fallback.
+This is not independent multi-root admission.
 
 A `Sched` now owns one `RootLifetime`: the root PID, caller's return PML4, charge domain, drain state and PID/TID allocator. Root exit resets scheduler bookkeeping in that instance, not a global PID counter. `draining_root_preserves_peer_lifetime` exercises the production adoption, drain and reset on two host-side scheduler instances with the **same** root PID. After one drains, the other can still dispatch, retains its zombie and PID charge, and allocates the next PID without reuse. The PML4 values in this test are identifiers, not hardware page tables.
 
