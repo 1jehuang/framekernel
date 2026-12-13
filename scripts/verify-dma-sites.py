@@ -35,6 +35,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 IOMMU = "crates/hal/src/iommu.rs"
 MM = "crates/hal/src/mm.rs"
+GUARD = "crates/hal/src/dmaguard.rs"
 
 # sink regex -> {(file, fn): reason}
 ALLOWED = {
@@ -148,11 +149,18 @@ def check(srcs):
                     window = src[prev:src.find("\n", pos)]
                     if "dma_isolation::" + why[5:] not in window:
                         errs.append(f"{f}:{line}: dma_unpin in `{name}` not conditioned on dma_isolation::{why[5:]}")
+    guard = strip_comments(srcs[GUARD])
+    coverage = [' '.join(guard[a:b+1].split()) for n, a, b in fn_spans(guard) if n == 'covers_frame']
+    if coverage != ['fn covers_frame(addr: u64) -> bool { addr % crate::dmaguard_step::PAGE == 0 && slot(addr).is_some() }']:
+        errs.append('review DMA frame coverage decision')
     io = strip_comments(srcs[IOMMU])
     sp = {n: (a, b) for n, a, b in fn_spans(io)}
     if "map_dma" in sp:
         body = io[sp["map_dma"][0]:sp["map_dma"][1]]
         p, h = body.find("dma_pin("), body.find("hw::map(")
+        gate = 'if !crate::dmaguard::covers_frame(frame.addr()) { return Err("DMA map without guard coverage"); }'
+        if p < 0 or gate not in ' '.join(body[:p].split()):
+            errs.append("map_dma must reject missing DMA guard coverage before pinning")
         if p < 0 or h < 0 or p > h:
             errs.append("map_dma no longer pins before hw::map")
     if "unmap_dma" in sp:
@@ -183,6 +191,10 @@ def check(srcs):
 
 
 MUTANTS = [
+    ("uncovered aligned frame accepted",
+     GUARD, "&& slot(addr).is_some()", "|| slot(addr).is_some()"),
+    ("device grant before exclusion table publication",
+     IOMMU, "if !crate::dmaguard::covers_frame(frame.addr()) {", "if false {"),
     ("failed map unpins while the device may still translate",
      IOMMU, "        if crate::dma_isolation::unpin_after_failed_map(still) {\n            crate::mm::dma_unpin(frame.addr());\n        }",
      "        crate::mm::dma_unpin(frame.addr());"),

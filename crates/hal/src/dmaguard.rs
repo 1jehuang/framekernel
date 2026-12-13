@@ -135,6 +135,13 @@ fn slot(addr: u64) -> Option<(&'static AtomicU64, u64)> {
     Some((&t[i], s))
 }
 
+/// Device grants must have a published tag, even before the first device
+/// starts. The table is immutable after publication; dma_pin still performs
+/// the atomic exclusion claim against concurrent user mappings.
+pub(crate) fn covers_frame(addr: u64) -> bool {
+    addr % crate::dmaguard_step::PAGE == 0 && slot(addr).is_some()
+}
+
 /// Before mapping `addr` into a user address space. Frames outside the
 /// table (e.g. before `install`) are never DMA-pinned: `claim_dma` refuses
 /// them once a table exists.

@@ -1928,6 +1928,9 @@ pub fn map_dma(
     frame: &crate::mm::PhysFrame,
     write: bool,
 ) -> Result<(), &'static str> {
+    if !crate::dmaguard::covers_frame(frame.addr()) {
+        return Err("DMA map without guard coverage");
+    }
     // Pin first: from here until a completed revocation the frame can never be
     // freed to another owner, with or without IOMMU translation.
     if !crate::mm::dma_pin(frame) {

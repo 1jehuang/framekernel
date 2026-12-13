@@ -2382,6 +2382,17 @@ mod tests {
     }
 
     #[test]
+    fn device_map_requires_published_tags() {
+        let f = PhysFrame::from_raw(MIN_ALLOC_ADDR);
+        for write in [false, true] {
+            assert_eq!(
+                crate::iommu::map_dma(&crate::pci::PciDevice::EMPTY, &f, write),
+                Err("DMA map without guard coverage")
+            );
+        }
+    }
+
+    #[test]
     fn dma_pinned_frames_are_never_reissued_until_unpinned() {
         let mut info = BootInfo::empty();
         info.push_usable_region(MIN_ALLOC_ADDR, 2 * PAGE_SIZE);
