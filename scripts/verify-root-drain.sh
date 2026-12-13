@@ -333,6 +333,21 @@ fi
 grep -Fq 'Tactic `decide` proved' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form rejected surviving pending walks and wrong-CPU drain'
 lake build RkProofs.TableDrain >/dev/null
+recovery=RkProofs/TlbRecovery.lean
+audit=$({ cat "$recovery"; echo '#print axioms TlbRecovery.dirty_persists'; echo '#print axioms TlbRecovery.fresh_recovery_clears'; } | lake env lean -DwarningAsError=true --stdin)
+for theorem in dirty_persists fresh_recovery_clears; do
+    grep -Fx "'TlbRecovery.$theorem' depends on axioms: [propext]" <<<"$audit"
+done
+for m in 's/if let .recovering := s then .clean else s/.clean/' \
+    's/| .fail => .dirty/| .fail => s/' \
+    's/| .commit true true =>/| .commit _ true =>/' \
+    's/| .commit true true =>/| .commit true _ =>/'; do
+    if out=$(sed "$m" "$recovery" | lake env lean --stdin 2>&1); then
+        echo "TLB recovery mutant survived: $m" >&2; exit 1
+    fi
+    grep -Eq 'unsolved goals|type mismatch|rfl.*failed' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "TLB recovery rejected $m"
+done
 coverage=RkProofs/TableCoverage.lean
 audit=$({ cat "$coverage"; echo '#print axioms StackAlias.Publish.Enrollment.reuse'; echo '#print axioms StackAlias.Publish.Enrollment.reuseFromAdmission'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'StackAlias.Publish.Enrollment.reuse' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
