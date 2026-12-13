@@ -1,6 +1,8 @@
 //! Bind drain completion to a single scheduler lifetime, not a reusable PID.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
+use alloc::vec::Vec;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) struct Ticket {
@@ -283,6 +285,23 @@ fn only_idle_ap_can_start_a_lease() {
             );
         }
     }
+}
+
+/// An out-of-bounds index leaves every record untouched. On success the old tail
+/// fills the hole unless the selected record was itself the tail.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        i >= old(xs)@.len() ==> r.is_none() && final(xs)@ == old(xs)@,
+        i < old(xs)@.len() ==> r == Some(old(xs)@[i as int]) && final(xs)@.len() + 1 == old(xs)@.len(),
+        forall|j:int| 0 <= j < final(xs)@.len() ==> #[trigger] final(xs)@[j] ==
+            if j == i { old(xs)@.last() } else { old(xs)@[j] },
+))]
+pub(super) fn remove_at<T>(xs: &mut Vec<T>, i: usize) -> Option<T> {
+    if i >= xs.len() {
+        return None;
+    }
+    Some(xs.swap_remove(i))
 }
 
 /// A returned image belongs to the exact process, CPU and thread.

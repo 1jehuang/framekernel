@@ -57,7 +57,7 @@ def confined(text):
         'if let Some(r) = regs { t.regs = r; } t.sig_pending |= sig; p.runnable.push_back(t); }',
         'fn take_saved( leased: &mut Vec<(usize, SavedThread)>, owner: i64, pid: i64, cpu: usize, tid: u64, '
         ') -> Option<SavedThread> { let i = leased.iter().position(|e| { '
-        'super::root_drain::matches_record(owner, e.0, e.1.tid, pid, cpu, tid) })?; Some(leased.swap_remove(i).1) }',
+        'super::root_drain::matches_record(owner, e.0, e.1.tid, pid, cpu, tid) })?; Some(super::root_drain::remove_at(leased, i)?.1) }',
     )) and 'pub(super) fn reclaim(' not in text and 'pub(super) fn restore_owner(' not in text
 
 freeze = ' '.join(Path('crates/kernel/src/linux_abi/tasks/live_snapshot.rs').read_text().split())
@@ -71,7 +71,7 @@ for old, new in (
     ('p.leased.push((cpu, t));', 'p.leased.push((0, t));'),
     ('.expect("missing lease record")', '.unwrap()'),
     ('take_saved(&mut p.leased, p.pid, pid', 'take_saved(&mut p.leased, pid, pid'),
-    ('leased.swap_remove(i)', 'leased.swap_remove(0)'),
+    ('remove_at(leased, i)', 'remove_at(leased, 0)'),
     ('t.sig_pending |= sig;', 't.sig_pending = sig;'),
     ('p.runnable.push_back(t);', 'p.runnable.push_front(t);'),
     ('if h.pid != pid ||', 'if false ||'),

@@ -664,7 +664,7 @@ fn take_saved(
     let i = leased.iter().position(|e| {
         super::root_drain::matches_record(owner, e.0, e.1.tid, pid, cpu, tid)
     })?;
-    Some(leased.swap_remove(i).1)
+    Some(super::root_drain::remove_at(leased, i)?.1)
 }
 
 // One serialized owner edit. Distinct records mirror the admission guard.

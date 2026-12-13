@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|Some(xs.swap_remove(i))|Some(xs.swap_remove(0))|lease removes first peer instead of selected record"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if i >= xs.len() {|if i > xs.len() {|lease accepts one-past-end record"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|Some(xs.swap_remove(i))|Some(xs.remove(i))|lease shifts peers instead of moving only tail"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|while i < 4 {|while i < 3 {|ENA skips RX head alias check"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|while j < 6 {|while j < 5 {|ENA skips RX interrupt alias check"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|if d[i] != 0 \&\& d[i] == d[j]|if d[i] == d[j]|ENA rejects unused optional doorbells"
