@@ -117,7 +117,7 @@ for text, clause in (
     if text.count(clause) != 1:
         raise SystemExit('review same-AP publication adapter: ' + clause)
 PY
-scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,cpu_acct,wake_ring}.rs crates/hal/verus/{spinlock_plan,tlb_ack}.rs
+scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,cpu_acct,wake_ring}.rs crates/hal/verus/{spinlock_plan,tlb_ack,tlb_retire}.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 timing=RkProofs/ExclusiveTime.lean
@@ -318,6 +318,20 @@ if out=$(sed 's/if n = 2 then reuse/if n = 3 then reuse/' "$race" | lake env lea
 fi
 grep -Fq 'Tactic `decide` proved' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form rejected permission widening and wrong reuse interval'
+lake build RkProofs.WalkDrain >/dev/null
+table=RkProofs/TableDrain.lean
+audit=$({ cat "$table"; echo '#print axioms StackAlias.Publish.batchQuiescent'; echo '#print axioms StackAlias.Publish.exposureCases'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'StackAlias.Publish.batchQuiescent' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+grep -Fx "'StackAlias.Publish.exposureCases' depends on axioms: [propext]" <<<"$audit"
+if out=$(sed 's/| .full => ⟨0, false⟩/| .full => ⟨s.pending, false⟩/' RkProofs/WalkDrain.lean | lake env lean --stdin 2>&1); then
+    echo 'pending walks survived full invalidation' >&2; exit 1
+fi
+grep -Fq 'Application type mismatch' <<<"$out" || { echo "$out" >&2; exit 1; }
+if out=$(sed 's/if cpu = c then/if cpu ≠ c then/' "$table" | lake env lean --stdin 2>&1); then
+    echo 'wrong CPU drained' >&2; exit 1
+fi
+grep -Fq 'Tactic `decide` proved' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form rejected surviving pending walks and wrong-CPU drain'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"

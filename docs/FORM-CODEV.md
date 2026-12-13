@@ -279,3 +279,15 @@ checks alone are insufficient: an old parent read followed by a read of a
 repurposed child yields a writable leaf even though the initial, detached
 and final coherent walks all fault. This is a model witness, not evidence
 that the kernel reuses a table while an old walk can still reference it.
+
+`WalkDrain.lean` mirrors Form experiment `4c44cf0`. `TableDrain.lean`
+tracks one detached child per proof, permitting cached routes to start
+new walks even after unlink. `batchQuiescent` uses an initiator flush and
+per-target responder witnesses to derive zero pending references and no
+cached route on every exposed CPU. It permits arbitrary detached starts
+and finishes between transitions and after the last observation. It assumes
+all exposed remote CPUs are covered, no in-memory parent route is restored,
+and a full invalidation finishes or cancels pending references (including
+A/D writes) as well as clearing cached routes. This is a sufficient hardware
+contract, not a proof that hardware or the production coverage predicate
+satisfies it. The Rust queue proof separately enforces the release gate.
