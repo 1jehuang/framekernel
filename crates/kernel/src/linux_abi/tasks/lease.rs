@@ -322,7 +322,17 @@ pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
 }
 
 fn owns_completion(s: &Sched, epoch: u64, cpu: usize, pid: i64, tid: u64) -> bool {
-    super::root_drain::owns_completion(s.life.lease_epoch, epoch, s.rq.current_on(cpu), pid, tid)
+    use super::root_drain::{owns_completion as verdict, pid_word};
+    let active = s.life.lease_epoch;
+    let current = s.rq.current_on(cpu);
+    let allowed = verdict(active, epoch, current, pid, tid);
+    if let Some((owner, thread)) = current {
+        hal::form_handback::check(
+            [active, epoch, pid_word(owner), pid_word(pid), thread, tid],
+            allowed,
+        );
+    }
+    allowed
 }
 
 fn retire_handback(s: &mut Sched, cpu: usize, h: &Handback) -> bool {

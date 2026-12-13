@@ -15,7 +15,7 @@ for clause in (
         raise SystemExit('review scheduler drain adapter: ' + clause)
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 for clause, count in (
-    ('super::root_drain::owns_completion(s.life.lease_epoch, epoch, s.rq.current_on(cpu), pid, tid)', 1),
+    ('let active = s.life.lease_epoch; let current = s.rq.current_on(cpu); let allowed = verdict(active, epoch, current, pid, tid); if let Some((owner, thread)) = current { hal::form_handback::check( [active, epoch, pid_word(owner), pid_word(pid), thread, tid], allowed, ); } allowed', 1),
     ('if !owns_completion(&s, epoch, cpu, pid, tid) {', 2),
     ('if !owns_completion(s, h.epoch, cpu, h.pid, h.tid) { return false; } s.rq.release_on(cpu, now_ns()); s.rq.remove((h.pid, h.tid));', 1),
 ):
@@ -59,14 +59,8 @@ echo 'Form handback: rejected active epoch bypass'
 if [[ $(uname -sm) == 'Linux x86_64' ]]; then
   d=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/handback.XXXXXXXX")
   trap 'rm -rf "$d"' EXIT
-  cat > "$d/Emit.lean" <<'LEAN'
-import RkProofs.FormHandback
-def main (args : List String) : IO Unit := do
-  match FormLang.Experiments.LeaseHandback.native with
-  | .ok b => IO.FS.writeBinFile args.head! b
-  | .error e => throw (IO.userError e)
-LEAN
-  lake env lean --run "$d/Emit.lean" "$d/guard.bin"
+  lake env lean --run EmitHandback.lean "$d/guard.bin"
+  python3 ../../scripts/check-form-handback.py "$d/guard.bin"
   cd "$d"
   printf '.text\n.global guard\nguard:\n.incbin "guard.bin"\n' > guard.S
   cc -O2 -Wl,-z,noexecstack guard.S -x c -o check - <<'C'

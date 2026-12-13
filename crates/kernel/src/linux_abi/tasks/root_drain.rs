@@ -11,6 +11,19 @@ pub(super) struct Ticket {
 #[cfg(verus_keep_ghost)]
 verus! {
     pub(super) closed spec fn identity(t: Ticket) -> (i64, u64) { (t.pid, t.epoch) }
+
+    proof fn pid_word_injective(a: i64, b: i64)
+        ensures (a as u64 == b as u64) <==> (a == b),
+    {
+        assert((a as u64 == b as u64) <==> (a == b)) by(bit_vector);
+    }
+}
+
+/// Preserve all PID bits, including the sign bit, in the handback word.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == pid as u64,))]
+pub(super) fn pid_word(pid: i64) -> u64 {
+    pid as u64
 }
 
 #[inline]

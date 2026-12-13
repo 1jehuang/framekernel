@@ -1,0 +1,35 @@
+//! Shadow the scheduler's present-slot verdict. Rust remains authoritative.
+#[cfg(form_leaf_linked)]
+core::arch::global_asm!(include_str!("form_handback.S"));
+
+#[cfg(form_leaf_linked)]
+unsafe extern "sysv64" {
+    fn rk_form_handback(active: u64, epoch: u64, owner: u64, pid: u64, thread: u64, tid: u64) -> u64;
+}
+
+#[inline]
+pub fn check(words: [u64; 6], expected: bool) {
+    #[cfg(form_leaf_linked)]
+    {
+        let [active, epoch, owner, pid, thread, tid] = words;
+        // SAFETY: six scalar SysV arguments, no caller memory arguments. The
+        // emitted leaf uses only its own stack saves and returns in RAX.
+        let got = unsafe { rk_form_handback(active, epoch, owner, pid, thread, tid) };
+        assert_eq!(got, u64::from(expected), "Form handback mismatch");
+    }
+    #[cfg(not(form_leaf_linked))]
+    let _ = (words, expected);
+}
+
+#[cfg(form_leaf_linked)]
+pub(crate) fn probe() {
+    let valid = [3, 3, u64::MAX, u64::MAX, 7, 7];
+    check(valid, true);
+    check([0; 6], false);
+    for i in 0..6 {
+        let mut changed = valid;
+        changed[i] ^= 1;
+        check(changed, false);
+    }
+    crate::serial_write_str("Form handback: SysV probe passed\n");
+}

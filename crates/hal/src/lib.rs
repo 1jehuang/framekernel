@@ -50,6 +50,7 @@ pub mod dmaguard_step;
 pub mod dmar;
 pub mod e1000;
 pub mod ena;
+pub mod form_handback;
 pub mod form_leaf;
 pub(crate) mod frame_bitmap;
 pub(crate) mod frame_bump;
@@ -254,6 +255,8 @@ mod arch {
 /// Initialize early hardware (serial console).
 pub fn init() {
     arch::init_serial();
+    #[cfg(form_leaf_linked)]
+    form_handback::probe();
 }
 
 static SERIAL_TX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

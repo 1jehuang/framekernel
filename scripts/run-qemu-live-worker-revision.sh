@@ -29,7 +29,9 @@ case "${LIVE_FORM_LEAF:-0}" in
     export PATH="$PATH:$HOME/.elan/bin"
     export RK_FORM_LEAF_DIR="$run/form-objects"
     (cd proofs/lean
-     lake build RkProofs.FormFrameBridge >/dev/null
+     lake build RkProofs.FormFrameBridge RkProofs.HandbackNative >/dev/null
+     lake env lean --run EmitHandback.lean "$run/handback.bin"
+     python3 ../../scripts/check-form-handback.py "$run/handback.bin"
      cd .lake/packages/form-lang
      git rev-parse HEAD > "$run/form-revision"
      bash scripts/x64-obj.sh "$RK_FORM_LEAF_DIR")
@@ -41,6 +43,7 @@ RK_REQUIRE_IOMMU=$require_iommu rustup run stable cargo build --release --featur
 export PEER_EFI="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/boot-uefi.efi" PEER_WORKER_BIN="$worker"
 if [[ ${LIVE_FORM_LEAF:-0} == 1 ]]; then
   python3 scripts/verify-form-leaf.py --objects "$RK_FORM_LEAF_DIR" --efi "$PEER_EFI"
+  python3 scripts/check-form-handback.py "$run/handback.bin" --efi "$PEER_EFI"
 fi
 if [[ ${LIVE_TRANSPORT:-internal} == host ]]; then
   python3 scripts/linked-inventory.py "$PEER_EFI" "$(dirname "$PEER_EFI")/boot_uefi.pdb" \
