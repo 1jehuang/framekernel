@@ -379,9 +379,10 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
         hw.link_up()
     );
     let mut nic = smol_net::E1000Nic::new(hw);
-    if cfg!(feature = "host-worker-probe") {
+    if cfg!(feature = "xboot-principal") {
         // Restricted QEMU slirp intentionally advertises no DHCP router.
-        // Only its on-link guestfwd endpoint is used, never DNS or boot HTTP.
+        // Recovery fixtures need no network services. The host-worker probe
+        // uses only its on-link guestfwd endpoint, never DNS or boot HTTP.
         let cfg = smol_net::Ipv4Config {
             addr: [10, 0, 2, 15],
             prefix: 24,
