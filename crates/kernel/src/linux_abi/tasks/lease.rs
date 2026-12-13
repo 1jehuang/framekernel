@@ -450,6 +450,44 @@ fn retire_handback(s: &mut Sched, cpu: usize, h: &Handback) -> bool {
 
 #[cfg(test)]
 #[test]
+fn handback_preserves_all_other_leases() {
+    for chosen in 1..=4 {
+        let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+        for cpu in 1..=4 {
+            let tid = 10 + cpu as u64;
+            let mut regs = UserRegs::default();
+            regs.rax = tid;
+            p.leased.push((
+                cpu,
+                SavedThread {
+                    tid,
+                    regs,
+                    sig_blocked: 0,
+                    sig_pending: tid,
+                    wait_deadline: None,
+                    child_tidptr: 0,
+                    flags: 0,
+                },
+            ));
+        }
+        let mut regs = UserRegs::default();
+        regs.rax = 99;
+        let tid = 10 + chosen as u64;
+        put_back(&mut p, chosen, tid, Some(regs), 0x100);
+        assert_eq!(p.runnable.len(), 1);
+        let t = p.runnable.front().unwrap();
+        assert_eq!((t.tid, t.regs.rax, t.sig_pending), (tid, 99, tid | 0x100));
+        assert_eq!(p.leased.len(), 3);
+        for cpu in (1..=4).filter(|&c| c != chosen) {
+            let (_, t) = p.leased.iter().find(|e| e.0 == cpu).unwrap();
+            let id = 10 + cpu as u64;
+            assert_eq!((t.tid, t.regs.rax, t.sig_pending), (id, id, id));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn stale_handback_cannot_retire_reused_root_thread() {
     let mut s = super::reseed_tests::empty_sched();
     let (cpu, pid, tid) = (1, 1, 2);

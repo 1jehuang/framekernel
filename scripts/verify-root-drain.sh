@@ -99,6 +99,7 @@ import RkProofs.FormRecall
 #print axioms LeaseMigration.delayed_after_moves
 #print axioms LeaseMigration.returned_after_moves
 #print axioms LeaseMigration.selected_owner
+#print axioms LeaseMigration.retire_once
 #print axioms FormLang.Experiments.LeaseHandback.nativeDecision
 #print axioms FormLang.Experiments.LeaseHandback.decoded
 LEAN
@@ -178,6 +179,13 @@ if out=$(sed 's/r.1 == cpu/r.1 == r.1/' RkProofs/FormMigration.lean | lake env l
 fi
 grep -Fq 'record.fst = (cpu, life.regs 4).fst' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form migration: rejected CPU-blind restore'
+grep -Fx "'LeaseMigration.retire_once' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+if out=$(sed 's/pre ++ last :: rest.reverse/pre ++ rest.reverse/' RkProofs/FormMigration.lean | lake env lean --stdin 2>&1); then
+    echo 'lost final lease survived' >&2
+    exit 1
+fi
+grep -Fq '(rest.reverse ++ [last]).Perm rest.reverse' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form migration: rejected lost final lease'
 grep -Fx "'FormLang.Experiments.LeaseRecall.nativeRecall' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
 if out=$(sed 's/sub one leased/sub one shared/' RkProofs/FormRecall.lean | lake env lean --stdin 2>&1); then
     echo 'private recall ignored lease count' >&2

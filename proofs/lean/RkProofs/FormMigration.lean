@@ -54,3 +54,42 @@ theorem selected_owner (life serial : MSt) (records : List (Nat × Nat))
   exact ⟨Prod.ext eq.1 (eq.2.trans pl.2.symm),
     Prod.ext eq.1 (eq.2.trans (sameTid.symm.trans ps.2.symm)), hl, hs⟩
 end LeaseMigration
+
+namespace LeaseMigration
+open FormLang.Isa FormLang.Experiments.LeaseHandback
+
+/-- With the vector split at the selected element, move the final element
+    into its place, unless the selected element itself was last. -/
+def survivors {α : Type} (pre post : List α) : List α :=
+  match post.reverse with
+  | [] => pre
+  | last :: rest => pre ++ last :: rest.reverse
+
+theorem conserve {α : Type} (pre post : List α) (chosen : α) :
+    (pre ++ chosen :: post).Perm (chosen :: survivors pre post) := by
+  apply List.perm_middle.trans
+  apply List.Perm.cons
+  unfold survivors
+  have h := List.reverse_reverse post
+  cases e : post.reverse with
+  | nil => rw [e] at h; simp [← h]
+  | cons last rest =>
+    rw [e, List.reverse_cons] at h
+    rw [← h]
+    exact List.Perm.append_left pre List.perm_append_comm
+
+/-- The split represents the index returned by position. Uniqueness is a
+    caller premise. No Rust allocation, locking or payload semantics assumed. -/
+theorem retire_once (life serial : MSt) (pre post : List (Nat × Nat))
+    (cpu : Nat) (record : Nat × Nat)
+    (live : result life = 1) (fresh : result serial = 1)
+    (sameTid : serial.regs 5 = life.regs 5)
+    (unique : (pre ++ record :: post).Nodup)
+    (found : selectRecord (pre ++ record :: post) cpu (life.regs 5) = some record) :
+    (pre ++ record :: post).Perm ((cpu, life.regs 4) :: survivors pre post) ∧
+    (cpu, serial.regs 4) ∉ survivors pre post ∧ (survivors pre post).Nodup := by
+  obtain ⟨l, s, _⟩ := selected_owner life serial _ cpu record live fresh sameTid found
+  have p := conserve pre post record
+  have nd := List.nodup_cons.mp (p.nodup_iff.mp unique)
+  exact ⟨by rw [← l]; exact p, by rw [← s]; exact nd.1, nd.2⟩
+end LeaseMigration
