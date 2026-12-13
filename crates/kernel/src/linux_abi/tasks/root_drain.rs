@@ -40,3 +40,45 @@ pub(super) fn accepts(root: Option<i64>, epoch: u64, draining: bool, ticket: Tic
         None => false,
     }
 }
+
+/// A lease completion must still belong to the same lifetime and thread.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (epoch != 0 && active == epoch && current == Some((pid, tid))),
+))]
+pub(super) fn owns_completion(
+    active: u64,
+    epoch: u64,
+    current: Option<(i64, u64)>,
+    pid: i64,
+    tid: u64,
+) -> bool {
+    match current {
+        Some((p, t)) => epoch != 0 && active == epoch && p == pid && t == tid,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owns_completion;
+
+    #[test]
+    fn completion_requires_matching_nonzero_epoch() {
+        let owns = |active, epoch| owns_completion(active, epoch, Some((0, 0)), 0, 0);
+        assert!(!owns(0, 0));
+        assert!(!owns(0, 1));
+        assert!(!owns(1, u64::MAX));
+        assert!(owns(1, 1));
+        assert!(owns(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn completion_requires_exact_current_thread() {
+        let owns = |current| owns_completion(1, 1, current, i64::MIN, u64::MAX);
+        assert!(owns(Some((i64::MIN, u64::MAX))));
+        assert!(!owns(None));
+        assert!(!owns(Some((i64::MAX, u64::MAX))));
+        assert!(!owns(Some((i64::MIN, 0))));
+    }
+}

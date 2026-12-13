@@ -322,7 +322,7 @@ pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
 }
 
 fn owns_completion(s: &Sched, epoch: u64, cpu: usize, pid: i64, tid: u64) -> bool {
-    epoch != 0 && s.life.lease_epoch == epoch && s.rq.current_on(cpu) == Some((pid, tid))
+    super::root_drain::owns_completion(s.life.lease_epoch, epoch, s.rq.current_on(cpu), pid, tid)
 }
 
 fn retire_handback(s: &mut Sched, cpu: usize, h: &Handback) -> bool {
@@ -348,6 +348,10 @@ fn stale_handback_cannot_retire_reused_root_thread() {
         sig: 0,
     };
     s.rq.run_on(cpu, (pid, tid), 1);
+    assert!(!retire_handback(&mut s, 0, &old));
+    assert!(!owns_completion(&s, old.epoch, cpu, pid, tid + 1));
+    assert!(!owns_completion(&s, old.epoch, cpu, pid + 1, tid));
+    assert_eq!(s.rq.current_on(cpu), Some((pid, tid)));
     let ticket = s.life.begin_drain(pid).unwrap();
     assert!(retire_handback(&mut s, cpu, &old));
     s.finish_root_drain(ticket);

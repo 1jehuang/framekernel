@@ -13,6 +13,14 @@ for clause in (
 ):
     if s.count(clause) != 1:
         raise SystemExit('review scheduler drain adapter: ' + clause)
+lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
+for clause, count in (
+    ('super::root_drain::owns_completion(s.life.lease_epoch, epoch, s.rq.current_on(cpu), pid, tid)', 1),
+    ('if !owns_completion(&s, epoch, cpu, pid, tid) {', 2),
+    ('if !owns_completion(s, h.epoch, cpu, h.pid, h.tid) { return false; } s.rq.release_on(cpu, now_ns()); s.rq.remove((h.pid, h.tid));', 1),
+):
+    if lease.count(clause) != count:
+        raise SystemExit('review lease ownership adapter: ' + clause)
 PY
 scripts/verify-verus.sh --roots crates/kernel/verus/root_drain.rs
 cd proofs/lean
@@ -25,3 +33,44 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
+lake build RkProofs.LeaseLifetime
+if out=$(sed 's/requireEq nonzero active reply/requireEq nonzero reply reply/' RkProofs/FormHandback.lean | lake env lean --stdin 2>&1); then
+    echo 'Form handback bypass survived' >&2
+    exit 1
+fi
+grep -Eq 'Not a definitional equality|not definitionally equal|omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form handback: rejected active epoch bypass'
+# Native SysV differential on Linux. Never installed as a scheduler entry point.
+if [[ $(uname -sm) == 'Linux x86_64' ]]; then
+  d=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/handback.XXXXXXXX")
+  trap 'rm -rf "$d"' EXIT
+  cat > "$d/Emit.lean" <<'LEAN'
+import RkProofs.FormHandback
+def main (args : List String) : IO Unit := do
+  match FormLang.Experiments.LeaseHandback.native with
+  | .ok b => IO.FS.writeBinFile args.head! b
+  | .error e => throw (IO.userError e)
+LEAN
+  lake env lean --run "$d/Emit.lean" "$d/guard.bin"
+  cd "$d"
+  printf '.text\n.global guard\nguard:\n.incbin "guard.bin"\n' > guard.S
+  cc -O2 -Wl,-z,noexecstack guard.S -x c -o check - <<'C'
+#include <stdint.h>
+#include <stdio.h>
+typedef uint64_t W;
+extern W guard(W,W,W,W,W,W);
+int main(void) {
+    W values[] = {0, 1, 2, INT64_MAX, (W)INT64_MAX+1, UINT64_MAX};
+    for (unsigned i=0; i<46656; ++i) {
+        W a[6]; unsigned n=i;
+        for (unsigned j=0; j<6; ++j, n/=6) a[j]=values[n%6];
+        W expected=a[1]!=0 && a[0]==a[1] && a[2]==a[3] && a[4]==a[5];
+        if (guard(a[0],a[1],a[2],a[3],a[4],a[5])!=expected) {
+            fprintf(stderr,"handback mismatch case %u\n",i); return 1;
+        }
+    }
+    puts("Form x64 handback: 46656 boundary tuples passed");
+}
+C
+  ./check
+fi
