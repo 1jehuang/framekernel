@@ -353,6 +353,8 @@ MUTANTS=(
   "crates/kernel/verus/shm_cover.rs|crates/kernel/src/shm_cover.rs|                    seen.push(r);|                    seen.push(0);|successful mapper visit records the wrong root"
   "crates/kernel/verus/shm_cover.rs|crates/kernel/src/shm_cover.rs|let outcome = visit(i, r);|let outcome = visit(0, r);|duplicate root visited using the wrong slot"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|len != 0 \&\& va >= first|va >= first|empty unaligned KPTI span authorizes its enclosing page"
+  "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|status & DESC_DD != 0 && faults > 0|faults > 0|e1000 fault substitutes for TX completion"
+  "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|status & DESC_DD != 0 && faults > 0|status & DESC_DD != 0|e1000 TX completion substitutes for fault"
   "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|if n == 0 \|\| n > BUF_SIZE {|if n == 0 \|\| n >= BUF_SIZE {|TX drops a frame exactly filling one slot"
   "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|len > BUF_SIZE {|len >= BUF_SIZE {|RX drops a valid frame exactly filling one slot"
   "crates/hal/verus/ipi_bucket.rs|crates/hal/src/ipi_bucket.rs|Err(v) => l = v,|Err(_v) => { k = 0; break }|IPI refill that loses the last CAS gives up (lost refill, 3c6b5c4)"

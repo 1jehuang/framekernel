@@ -34,9 +34,18 @@ pub const BUFS_PER_FRAME: usize = 4096 / BUF_SIZE;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const BUF_FRAMES: usize = RING_LEN / BUFS_PER_FRAME;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-pub const DESC_DD: u8 = 1 << 0;
+pub const DESC_DD: u8 = 1;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RX_EOP: u8 = 1 << 1;
+
+/// Require independent descriptor completion and attributed remapping evidence.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r <==> (status & 1u8 != 0 && faults != 0),
+))]
+pub fn probe_complete(status: u8, faults: usize) -> bool {
+    status & DESC_DD != 0 && faults > 0
+}
 
 /// Size of the e1000 register BAR (BAR0, 128 KiB).
 #[cfg_attr(verus_keep_ghost, verus_verify)]

@@ -189,8 +189,23 @@ def check(srcs):
     errs, seen = user_claims(srcs[PAGING]), set()
     # Source tripwire, not a proof of device event semantics. Drain all
     # records, but neither backend may credit a peer's event to a probe.
-    if strip_comments(srcs[E1000]).count('faults += crate::iommu::poll_faults_for(&self.dev, f.addr(), false);') != 1:
-        errs.append('review e1000 read fault attribution')
+    # Pin the complete volatile adapter, including the submitted index,
+    # initialization of DD, bounded wait and timeout-before-recycle order.
+    from hashlib import sha256
+    nic = strip_comments(srcs[E1000])
+    probes = [' '.join(nic[a:b+1].split()) for name, a, b in fn_spans(nic)
+              if name == 'stale_dma_probe' and 'poll_faults' in nic[a:b+1]]
+    if len(probes) != 1 or sha256(probes[0].encode()).hexdigest() != (
+            'dc33729a1ab99215f6a33e7c50c2a5628466aead93e912e4b2ab964d3399770f'):
+        errs.append('review e1000 TX probe completion and quarantine')
+    for name, refusal in [('transmit', 'Err("e1000 TX quarantined")'), ('tx_ready', 'false')]:
+        bodies = [' '.join(nic[a:b+1].split()) for fn, a, b in fn_spans(nic)
+                  if fn == name and 'self.tx_next' in nic[a:b+1]]
+        if len(bodies) != 1 or not bodies[0].partition('{')[2].strip().startswith(
+                'if self.quarantined_tx.is_some() { return ' + refusal + '; }'):
+            errs.append('review e1000 TX quarantine: ' + name)
+    if nic.count('self.quarantined_tx') != 4:
+        errs.append('review e1000 TX quarantine lifetime')
     fault_src = ' '.join(strip_comments(srcs[IOMMU]).split())
     for required in (
         'hw::poll_faults(Some((source_id(dev.bus, dev.dev, dev.func), page, write)))',
@@ -276,6 +291,10 @@ def check(srcs):
 
 
 MUTANTS = [
+    ('e1000 credits old DD', E1000, 'probe_complete(c[12], faults)', 'probe_complete(cur[12], faults)'),
+    ('e1000 timeout returns slot', E1000, 'let mut completed = false;', 'let mut completed = true;'),
+    ('e1000 timeout releases frame', E1000, 'self.quarantined_tx = Some(f);', 'mm::dealloc_frame(f);'),
+    ('e1000 readiness ignores quarantine', E1000, 'if self.quarantined_tx.is_some() {\n            return false;', 'if false {\n            return false;'),
     ('e1000 credits unrelated events', E1000, 'faults += crate::iommu::poll_faults_for(&self.dev, f.addr(), false);', 'faults += crate::iommu::poll_faults();'),
     ('AMD substitutes page fault', IOMMU, 'amd_matches(expected, sid, code)', 'amd_matches(expected, sid, 2)'),
     ('VT-d drops upper address', IOMMU, 'sid, lo & !4095, hi', 'sid, lo & PTE_ADDR_MASK, hi'),

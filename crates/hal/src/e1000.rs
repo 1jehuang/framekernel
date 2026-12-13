@@ -108,6 +108,8 @@ pub struct E1000 {
     tx_next: usize,
     /// RX stopped: a slot's buffer lost its DMA grant (see `ring::rx_plan`).
     rx_halted: bool,
+    /// No reset protocol: retain the probe and stop TX after an ambiguous completion.
+    quarantined_tx: Option<PhysFrame>,
     tx_packets: u64,
     rx_packets: u64,
     /// Owning device: every descriptor target is checked against its grants.
@@ -185,6 +187,7 @@ impl E1000 {
             rx_next: 0,
             tx_next: 0,
             rx_halted: false,
+            quarantined_tx: None,
             tx_packets: 0,
             rx_packets: 0,
             dev: *dev,
@@ -292,6 +295,9 @@ impl E1000 {
 
     /// Copy one Ethernet frame into the next TX slot and ring the tail doorbell.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+        if self.quarantined_tx.is_some() {
+            return Err("e1000 TX quarantined");
+        }
         let len = ring::tx_len(frame.len()).ok_or("e1000 frame length out of range")?;
         let i = self.tx_next;
         // SAFETY: `i < RING_LEN`; descriptor lies within the owned TX ring frame.
@@ -324,6 +330,9 @@ impl E1000 {
 
     /// Whether the next TX slot is free.
     pub fn tx_ready(&self) -> bool {
+        if self.quarantined_tx.is_some() {
+            return false;
+        }
         // SAFETY: Descriptor index bounded by RING_LEN within owned TX ring frame.
         let cur = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.tx_ring, self.tx_next)) };
         cur[12] & DESC_DD != 0
@@ -393,6 +402,9 @@ impl E1000 {
     /// it must be blocked by the IOMMU (fault recorded). Returns faults.
     /// Call only while remapping translates this device.
     pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
+        if self.quarantined_tx.is_some() {
+            return Err("e1000 TX quarantined");
+        }
         let f = mm::alloc_frame().ok_or("OOM allocating e1000 stale probe frame")?;
         if crate::iommu::map_dma(&self.dev, &f, false).is_err() {
             mm::dealloc_frame(f);
@@ -420,14 +432,22 @@ impl E1000 {
         self.tx_next = ring::next(i);
         self.wr(REG_TDT, self.tx_next as u32);
         let mut faults = 0;
+        let mut completed = false;
         for _ in 0..2_000_000u32 {
             faults += crate::iommu::poll_faults_for(&self.dev, f.addr(), false);
             // SAFETY: as above.
             let c = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.tx_ring, i)) };
-            if c[12] & DESC_DD != 0 && faults > 0 {
+            if ring::probe_complete(c[12], faults) {
+                completed = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        // A remapping fault alone is not a descriptor writeback. Do not
+        // synthesize DD or recycle the frame on an ambiguous timeout.
+        if !completed {
+            self.quarantined_tx = Some(f);
+            return Err("e1000 stale probe: missing TX completion or fault (TX quarantined)");
         }
         // Point the slot back at its own granted buffer (still marked free).
         let mut t = encode_tx_desc(buf_addr(&self.tx_bufs, i), 0);
@@ -440,9 +460,6 @@ impl E1000 {
         }
         if !refused {
             return Err("e1000 stale probe: gate admitted a revoked frame");
-        }
-        if faults == 0 {
-            return Err("e1000 stale probe: forced DMA recorded no IOMMU fault");
         }
         Ok(faults)
     }
@@ -491,6 +508,16 @@ impl E1000 {
 mod tests {
     use super::ring::RX_EOP;
     use super::*;
+
+    #[test]
+    fn stale_tx_requires_writeback_and_fault() {
+        for status in 0..=u8::MAX {
+            for faults in [0, 1, 255, usize::MAX] {
+                assert_eq!(ring::probe_complete(status, faults), status % 2 == 1 && faults != 0);
+            }
+        }
+        assert!(!ring::probe_complete(encode_tx_desc(4096, 64)[12], 1));
+    }
 
     #[test]
     fn tx_desc_layout() {
