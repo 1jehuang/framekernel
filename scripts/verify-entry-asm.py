@@ -271,14 +271,12 @@ def load_functions(efi, pdb):
     entry_end = next(secs[i][1] + size for i, name, _, size in spans if name == '.kentry')
     extract = reader('linked_functions')
     PROCEDURES.clear()
-    CALLNAME.clear()
+    ENTRY_START.clear()
     for section, offset, length, name in extract(Path(pdb)):
         if section in code and secs[section][0] == '.text':
             if not 0 < length <= code[section] - offset:
                 raise ValueError(f"procedure exceeds .text: {name}")
             PROCEDURES.setdefault(secs[section][1] + offset, []).append(name)
-    for va, n, _s in fns:
-        CALLNAME[va] = n
     out = {}
     for k, (va, n, sec) in enumerate(fns):
         m = re.search(r"(?:syscall|trap)6x86_64\d+(\w+)$", n)
@@ -295,6 +293,7 @@ def load_functions(efi, pdb):
             ['objdump', '-dwz', '-j', sec, '-M', 'intel', f'--start-address={va}',
              f'--stop-address={end}', efi], text=True)
         out[m.group(1)] = decode_interval(dis, va, end)
+        ENTRY_START[m.group(1)] = va
     return out
 
 
@@ -421,7 +420,7 @@ def check_target(txt, callee):
     need(names == [HANDLERS[callee]], f"{txt}: expected {HANDLERS[callee]}, found {names}")
 
 
-CALLNAME = {}  # absolute address -> PDB public (mangled) name
+ENTRY_START = {}  # decoded .kentry stub -> absolute start address
 
 
 def size_of(op):
@@ -805,8 +804,8 @@ class Checker:
                         pc = nxt
                         continue
                     if mn == "jmp" and tgt not in s.idx and s.spec.get("tail"):
-                        need(s.spec["tail"] in CALLNAME.get(tgt, ""),
-                             f"tail jump to {CALLNAME.get(tgt, hex(tgt))}, not {s.spec['tail']}")
+                        need(tgt == ENTRY_START.get(s.spec['tail']),
+                             f"tail jump to {tgt:#x}, not {s.spec['tail']}")
                         s.end(st, "tailjmp")
                         break
                     if tgt not in s.idx:
@@ -1413,7 +1412,17 @@ def _redirect_call(ins):
     return _sub("call ", f"call   {target:#x}")(ins)
 
 
+def _redirect_debug(ins):
+    target = ENTRY_START['isr_exc_db']
+    hit, = [i for i, (_, t) in enumerate(ins)
+            if t.split() == ['jmp', hex(target)]]
+    out = list(ins)
+    out[hit] = (ins[hit][0], f"jmp    {ENTRY_START['isr_exc_de']:#x}")
+    return out
+
+
 MUTANTS = [
+    ("debug continuation redirected to divide error", "isr_db", _redirect_debug),
     ("syscall redirected to preempt_user", "syscall_entry", _redirect_call),
     ("page fault redirected to preempt_user", "isr_page_fault", _redirect_call),
     ("kernel debug trap takes user continuation", "isr_db", lambda ins: _invert_dispatch(ins, "BYTE")),
