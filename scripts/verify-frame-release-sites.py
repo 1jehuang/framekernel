@@ -34,7 +34,7 @@ SINKS = [
     r"\bbreak_share\(va,",
 ]
 
-GATES = ("tlb_retire::may_release(", "reclaim_leaf(", "tlb_retire::retire_replaced(", "tlb_retire::retire_cleared(", "tlb_retire::retire_tree(")
+GATES = ("tlb_retire::release_batch(", "tlb_retire::may_release(", "reclaim_leaf(", "tlb_retire::retire_replaced(", "tlb_retire::retire_cleared(", "tlb_retire::retire_tree(")
 # A release decided by a raw ack instead of a gate.
 RAW = re.compile(r"\|\|\s*flush_tlb\(|\bif ok \{|\bif acked \{")
 
@@ -251,21 +251,23 @@ def check_premises(src, spans):
             errs.append("destroy_user_pml4 frees the tree without retire_tree(&mut RootAt {..}) first")
         if FLUSH.search(body):
             errs.append("destroy_user_pml4 shoots down outside retire_tree")
-    # Deferred tables (drain_retired): the queue is snapshotted and emptied
-    # under RETIRE before the flush, the flush is the all-user-CPU full flush
-    # inside the may_release gate, and only that snapshot is destroyed. So a
-    # table queued (unlinked) after the flush began is never freed by it.
-    if "drain_retired" in by:
-        a, b = by["drain_retired"]
-        body = src[a:b]
-        snap = re.search(r"let mut g = RETIRE\.lock\(\);\s*let out = \(g\.0, g\.1\);\s*g\.1 = 0;", body)
-        gate = body.find("tlb_retire::may_release(true, crate::tlb::flush_all_cpus_scoped(true))")
-        loop = body.find("for &(t, level) in &list[..n] {")
-        dest = body.find("destroy(&mut Hardware, t, level)")
-        if snap is None or not snap.end() < gate < loop < dest:
-            errs.append("drain_retired: queue not snapshotted+emptied before its all-CPU gated flush, or destroys beyond the snapshot")
-        if body.count("RETIRE.lock()") != 1 or body.count("destroy(") != 1 or len(FLUSH.findall(body)) != 1:
-            errs.append("drain_retired: extra queue access, destroy or flush outside the checked shape")
+    # Match complete adapters, including the statement boundary that drops
+    # the temporary lock guard before the shootdown starts.
+    adapters = {
+        "defer_retire": """if !crate::tlb_retire::enqueue_table(&mut RETIRE.lock(), table, level) {
+            LEAKED.fetch_add(1, Ordering::Relaxed);
+        }""",
+        "drain_retired": """let (list, n) = crate::tlb_retire::take_pending(&mut RETIRE.lock());
+            if n == 0 { return; }
+            let ack = crate::tlb::flush_all_cpus_scoped(true);
+            if let Some(batch) = crate::tlb_retire::release_batch(&list, n, ack) {
+                for &(t, level) in batch { destroy(&mut Hardware, t, level); }
+            } else { LEAKED.fetch_add(n as u64, Ordering::Relaxed); }""",
+    }
+    for name, expected in adapters.items():
+        bodies = [src[src.index("{", a)+1:b] for fn, a, b in spans if fn == name and not test_region(src, a)]
+        if len(bodies) != 1 or bodies[0].split() != expected.split():
+            errs.append(f"{name}: review detached table snapshot, flush, and release adapter")
     errs += check_fork(src, by)
     for fn, prim in BATCHED.items():
         if fn not in by:
@@ -381,15 +383,17 @@ MUTANTS = [
     ("stale ticket drawn before the clear",
      "            return None;\n        }\n        let e = {\n            let _g = pt_share_hw::private_path(root, vaddr).ok()?;\n            walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?\n        };\n        Some(super::StaleLeaf {\n            entry: e,\n            root,\n            seq: super::stale_tick(),",
      "            return None;\n        }\n        let t = super::stale_tick();\n        let e = {\n            let _g = pt_share_hw::private_path(root, vaddr).ok()?;\n            walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?\n        };\n        Some(super::StaleLeaf {\n            entry: e,\n            root,\n            seq: t,"),
+    ("defer_retire loses table level", "enqueue_table(&mut RETIRE.lock(), table, level)", "enqueue_table(&mut RETIRE.lock(), table, 1)"),
+    ("drain_retired fabricates successful ack", "release_batch(&list, n, ack)", "release_batch(&list, n, true)"),
     ("drain_retired frees the live queue, not its snapshot",
-     "                for &(t, level) in &list[..n] {",
+     "                for &(t, level) in batch {",
      "                for &(t, level) in &RETIRE.lock().0[..n] {"),
     ("drain_retired flushes one page instead of every CPU",
-     "crate::tlb_retire::may_release(true, crate::tlb::flush_all_cpus_scoped(true))",
-     "crate::tlb_retire::may_release(true, crate::tlb::flush_page_scoped(0, true))"),
+     "let ack = crate::tlb::flush_all_cpus_scoped(true);",
+     "let ack = crate::tlb::flush_page_scoped(0, true);"),
     ("drain_retired keeps the drained entries queued",
-     "                g.1 = 0;\n                out",
-     "                out"),
+     "crate::tlb_retire::take_pending(&mut RETIRE.lock())",
+     "*RETIRE.lock()"),
     ("drain_retired destroys before the flush",
      "            if n == 0 {\n                return;\n            }\n",
      "            if n == 0 {\n                return;\n            }\n            for &(t, level) in &list[..n] {\n                destroy(&mut Hardware, t, level);\n            }\n"),

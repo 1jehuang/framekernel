@@ -1704,7 +1704,7 @@ mod x86_64 {
         /// Boot self-test fault injection: fail the next N page-table frame
         /// allocations (`paging::inject_pt_alloc_failures`).
         pub(in super::super) static INJECT_FAIL: AtomicU64 = AtomicU64::new(0);
-        const PENDING: usize = 16;
+        use crate::tlb_retire::PENDING;
         static RETIRE: SpinLock<([(u64, usize); PENDING], usize)> =
             SpinLock::new(([(0, 0); PENDING], 0));
 
@@ -1721,12 +1721,7 @@ mod x86_64 {
         }
 
         pub(super) fn defer_retire(table: u64, level: usize) {
-            let mut g = RETIRE.lock();
-            if g.1 < PENDING {
-                let n = g.1;
-                g.0[n] = (table, level);
-                g.1 += 1;
-            } else {
+            if !crate::tlb_retire::enqueue_table(&mut RETIRE.lock(), table, level) {
                 LEAKED.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1734,17 +1729,13 @@ mod x86_64 {
         /// Free deferred tables after one all-CPU flush. Call with no root
         /// lock held.
         pub(in super::super) fn drain_retired() {
-            let (list, n) = {
-                let mut g = RETIRE.lock();
-                let out = (g.0, g.1);
-                g.1 = 0;
-                out
-            };
+            let (list, n) = crate::tlb_retire::take_pending(&mut RETIRE.lock());
             if n == 0 {
                 return;
             }
-            if crate::tlb_retire::may_release(true, crate::tlb::flush_all_cpus_scoped(true)) {
-                for &(t, level) in &list[..n] {
+            let ack = crate::tlb::flush_all_cpus_scoped(true);
+            if let Some(batch) = crate::tlb_retire::release_batch(&list, n, ack) {
+                for &(t, level) in batch {
                     destroy(&mut Hardware, t, level);
                 }
             } else {

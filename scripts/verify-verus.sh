@@ -57,6 +57,10 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|queue.1 = 0;|queue.1 = out.1;|table drain replays consumed batch"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|!may_release(true, acked) {|!may_release(true, true) {|table drain ignores failed shootdown"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|Some(tables.split_at(count).0)|Some(tables.split_at(count).1)|table drain releases stale suffix"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|queue.0[n] = (table, level);|queue.0[0] = (table, level);|table enqueue overwrites oldest entry"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|valid(s, xs, kernel) && run(s, xs).cached.contains(r)|valid(s, xs, kernel) && true|scan claims reentry without a final cached root"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|0 <= k < b < l < xs.len()|0 <= b < k < l < xs.len()|scan credits note preceding retirement"
   "crates/hal/verus/rootset_note.rs|crates/hal/src/rootset_note.rs|s.cur != r, s.last != r, valid(step(s, e), xs, kernel),|s.cur != r, valid(step(s, e), xs, kernel),|retirement ignores a prepared root load"

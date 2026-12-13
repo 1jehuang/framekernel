@@ -274,3 +274,70 @@ mod tests {
         assert_eq!(reclaim_leaf(0x3492_6004, true), Reclaim::Leak);
     }
 }
+
+/// A drain copies the live prefix and consumes its count under RETIRE.
+/// Old array contents remain in the queue but are outside its live prefix.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const PENDING: usize = 16;
+pub(crate) type Tables = [(u64, usize); PENDING];
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == *old(queue), final(queue).1 == 0, final(queue).0 == old(queue).0,
+))]
+pub(crate) fn take_pending(queue: &mut (Tables, usize)) -> (Tables, usize) {
+    let out = *queue;
+    queue.1 = 0;
+    out
+}
+
+/// Only a successful full shootdown releases the exact detached prefix.
+/// A corrupt count must never expose stale entries or cause a bounds panic.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out.is_some() == (acked && count <= PENDING),
+        out.is_some() ==> out.unwrap()@ == tables@.take(count as int),
+))]
+pub(crate) fn release_batch(tables: &Tables, count: usize, acked: bool) -> Option<&[(u64, usize)]> {
+    if count > PENDING || !may_release(true, acked) {
+        return None;
+    }
+    Some(tables.split_at(count).0)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures
+        ok == (old(queue).1 < PENDING),
+        !ok ==> *final(queue) == *old(queue),
+        ok ==> final(queue).1 == old(queue).1 + 1,
+        ok ==> final(queue).0@ == old(queue).0@.update(old(queue).1 as int, (table, level)),
+))]
+pub(crate) fn enqueue_table(queue: &mut (Tables, usize), table: u64, level: usize) -> bool {
+    let n = queue.1;
+    if n >= PENDING {
+        return false;
+    }
+    queue.0[n] = (table, level);
+    queue.1 = n + 1;
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn detached_tables_cannot_release_a_later_batch() {
+    let mut q = ([(0, 0); PENDING], 0);
+    for i in 0..PENDING {
+        assert!(enqueue_table(&mut q, (i as u64 + 1) * 4096, 1 + i % 3));
+    }
+    let full = q;
+    assert!(!enqueue_table(&mut q, 0, 0));
+    assert_eq!(q, full);
+    let (tables, n) = take_pending(&mut q);
+    assert_eq!(n, PENDING);
+    assert!(enqueue_table(&mut q, 0x20000, 2));
+    assert_eq!(release_batch(&tables, n, false), None);
+    assert_eq!(release_batch(&tables, n, true), Some(&full.0[..]));
+    let (later, count) = take_pending(&mut q);
+    assert_eq!(release_batch(&later, count, true), Some(&[(0x20000, 2)][..]));
+    assert_eq!(release_batch(&later, usize::MAX, true), None);
+    assert_eq!(take_pending(&mut q).1, 0);
+}
