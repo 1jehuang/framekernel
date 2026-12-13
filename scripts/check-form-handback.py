@@ -10,7 +10,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('binary', type=Path)
 parser.add_argument('--efi', type=Path)
 parser.add_argument('--generate', action='store_true')
+parser.add_argument('--require-dynamic', action='store_true')
 args = parser.parse_args()
+if args.require_dynamic and not args.efi:
+    parser.error('--require-dynamic requires --efi')
 code = args.binary.read_bytes()
 if not code:
     raise SystemExit('empty Form handback')
@@ -71,3 +74,54 @@ if args.efi:
             if adapter(bad) is not None:
                 raise SystemExit(f'Form adapter mutation survived at byte {index}')
         print('linked Form handback: six SysV loads and tail jump match; 9 mutations rejected')
+
+        # Pin the two known optimized caller windows. The non-leasing worker
+        # constant-folds freshness to false; never accept that in the SMP test.
+        # Byte evidence only: no claim about reachability or stack provenance.
+        def paired(text, dynamic):
+            first = bytes.fromhex('488d7c2440 e8')
+            mid = bytes.fromhex('4889442430 0fb6cb 48894c2438 4839c8')
+            mid += bytes.fromhex('0f85' if dynamic else '75')
+            width = 4 if dynamic else 1
+            second = bytes.fromhex('4420f5 4420fd 4420e5') if dynamic else b''
+            second += bytes.fromhex('488d7c2470 e8')
+            last = bytes.fromhex('4889442430')
+            last += bytes.fromhex('400fb6cd 48894c2438 4839c8 75' if dynamic else
+                                  '48c744243800000000 4885c0 75')
+            def target(pos, n):
+                return pos + n + int.from_bytes(text[pos:pos+n], 'little', signed=True)
+            hits = []
+            for m in re.finditer(re.escape(first), text):
+                a = m.end()
+                b = a + 4 + len(mid)
+                c = b + width + len(second)
+                d = c + 4 + len(last)
+                if (text[a+4:b] != mid or text[b+width:c] != second or
+                        text[c+4:d] != last or d >= len(text) or
+                        target(a, 4) != entry or target(c, 4) != entry):
+                    continue
+                fail = target(d, 1)
+                if fail <= d + 1 or target(b, width) != fail:
+                    continue
+                # Shared assertion block ending in call; ud2. Ignore RIP-relative
+                # data locations and the assertion helper's link displacement.
+                if (text[fail:fail+3] == bytes.fromhex('488d05') and
+                        text[fail+7:fail+23] == bytes.fromhex('4889442428 48c74424202d000000 4c8d') and
+                        text[fail+28:fail+41] == bytes.fromhex('488d542430 4c8d442438 31c9 e8') and
+                        text[fail+45:fail+47] == b'\x0f\x0b'):
+                    hits.append((a-2, a, b-1, b, c-2, c, d-2, d-1, d, fail+45))
+            return hits
+
+        sites = paired(image, True)
+        mode = 'dynamic'
+        if not sites and not args.require_dynamic:
+            sites = paired(image, False)
+            mode = 'constant-false assignment'
+        if len(sites) != 1:
+            raise SystemExit('missing or ambiguous paired Form caller checks')
+        for index in sites[0]:
+            bad = bytearray(image)
+            bad[index] ^= 1
+            if paired(bad, True) or paired(bad, False):
+                raise SystemExit(f'paired Form caller mutation survived at {index}')
+        print(f'linked Form caller: {mode}; 10 mutations rejected')

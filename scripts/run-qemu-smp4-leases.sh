@@ -21,6 +21,17 @@ LC_ALL=C awk '/^\[rust-kernel\] thread lease teardown:/ {
 echo "PASS: thread leases under -smp 4: $line"
 # A startup probe alone cannot establish execution by a live leased thread.
 if [[ ,${FEATURES:-}, == *,hal/form-leaf,* ]]; then
+  efi="${RUSTC_QEMU_RUN_DIR:-$ROOT/target}/esp/EFI/BOOT/BOOTX64.EFI"
+  (
+    export PATH="$HOME/.elan/bin:$PATH"
+    body=$(mktemp)
+    trap 'rm -f "$body"' EXIT
+    cd "$ROOT/proofs/lean"
+    lake build RkProofs.HandbackNative RkProofs.ArrayNative >/dev/null
+    lake env lean --run EmitHandback.lean "$body"
+    cd - >/dev/null
+    python3 "$ROOT/scripts/check-form-handback.py" "$body" --efi "$efi" --require-dynamic
+  )
   tr -d '\r' < "$LOG" | awk '/^Form handback: SysV probe passed$/ {boot++}
     /^Form handback: live AP verdict matched$/ {if (boot != 1) exit 1; live++}
     END {if (boot != 1 || live != 1) exit 1}' || {

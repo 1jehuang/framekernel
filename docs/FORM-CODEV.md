@@ -70,12 +70,21 @@ local Form experiment SysVDisp8 (b17f0e5), mirrored in the kernel proof
 tree, decodes the restricted RDI-relative load sequence. Given a valid
 array pointer in RDI and stable, successful word reads, HandbackArgs
 proves the six homes required by the native wrapper, including the final
-move from RAX to RDI. Other ISA scratch homes require initialization as
-specified by inputRegs. The EFI check matches a unique adapter and its
+move from RAX to RDI. `ArrayNative.decision` constructs the scratch homes
+from the incoming registers and first load, and proves the occupied-slot
+verdict in RAX and preservation of RSP and saved registers at the modeled
+return, assuming sufficient stack and word bounds. The EFI check matches a unique adapter and its
 relative tail jump to the unique emitted body. This is not proof of
 caller reachability, stack translation, or hardware decoding. Both the
 SMP4 lease guest and the restored two-vCPU worker passed with this adapter;
 the previous worker image with the same guard but no adapter was rejected.
+
+The paired caller check pins both stack array offsets, both direct calls,
+and both mismatch branches to a common assertion block ending in `ud2`.
+The worker image compares the second result to constant zero. It is not
+evidence of a successful live lease. The SMP4 gate requires two dynamic
+comparisons in the boot copy as well as the live serial marker. These are
+compiler-specific byte checks, not a proof of the caller's data flow.
 
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,
 not just the parked-map key, alongside CPU and TID. The four-vCPU guest

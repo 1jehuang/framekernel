@@ -166,6 +166,14 @@ if out=$(sed 's/0x4f, 0x28/0x4f, 0x29/' RkProofs/SysVDisp8.lean | lake env lean 
 fi
 grep -iq 'decide.*proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form decoder rejected incorrect final displacement'
+lake build RkProofs.HandbackArgs >/dev/null
+native_audit=$({ cat RkProofs/ArrayNative.lean; echo '#print axioms ArrayNative.decision'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'ArrayNative.decision' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$native_audit"
+if out=$(sed 's/t.r 7 + 40/t.r 7 + 32/' RkProofs/ArrayNative.lean | lake env lean --stdin 2>&1); then
+    echo 'wrong native reply TID survived' >&2; exit 1
+fi
+grep -Fq 'Application type mismatch' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form array decision rejected owner TID substituted for reply TID'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"
