@@ -266,6 +266,18 @@ if out=$(sed 's/diff : vpn va ≠ vpn other/diff : va ≠ other/' RkProofs/Stack
 fi
 grep -Fq 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form rejected discarded fill and byte-only separation'
+lake build RkProofs.StackRefill >/dev/null
+pub=RkProofs/StackPublish.lean
+audit=$({ cat "$pub"; echo '#print axioms StackAlias.Publish.fresh'; echo '#print axioms StackAlias.Publish.staleAfterPeer'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'StackAlias.Publish.fresh' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+grep -Fx "'StackAlias.Publish.staleAfterPeer' depends on axioms: [propext]" <<<"$audit"
+for m in 's/then true else b/then b else true/' 's/| .publish _ _ => false/| .publish _ _ => b/' 's/\.invalidate 1]/.invalidate 0]/'; do
+    if out=$(sed "$m" "$pub" | lake env lean --stdin 2>&1); then
+        echo "publication mutant survived: $m" >&2; exit 1
+    fi
+    grep -Fq 'Tactic `decide` proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Form publication rejected $m"
+done
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"

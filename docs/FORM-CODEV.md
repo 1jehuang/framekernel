@@ -218,3 +218,12 @@ loads, unchanged TLB and unchanged memory. This covers global and PCID-local
 fills. It models translations, not payload stores, eviction, root changes,
 concurrent page-table edits or the CR4 fallback. `verify-root-drain.sh` rejects
 loss of the fill and weakening VPN separation to byte-address inequality.
+
+`StackPublish.lean` interleaves atomic table publications, per-CPU flushes
+and Form translations over one shared table image. `Publish.fresh` proves
+the first local translation after a post-publication flush agrees with the
+current cold walk, allowing arbitrary peer translations and A/D updates.
+`staleAfterPeer` fills a global 1 GiB mapping, removes its leaf and shows
+that flushing only the peer leaves a stale writable hit on the original CPU.
+The model does not split walks into racing loads or derive flush credit from
+production acknowledgements. The credit is a proof monitor, not a HAL field.
