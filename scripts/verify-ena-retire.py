@@ -37,13 +37,14 @@ fn endpoint_with(
         return false;
     }
     let mut cfg = |reg| read(dev.bus, dev.dev, dev.func, reg);
+    let command = cfg(4);
     slots::endpoint_matches(
         (dev.device_id as u32) << 16 | dev.vendor_id as u32,
         cfg(0),
         (dev.class as u32) << 16 | (dev.subclass as u32) << 8 | dev.prog_if as u32,
         cfg(8) >> 8,
         cfg(12) & 0x007f_0000 == 0,
-        cfg(4) & 2 != 0,
+        command != u32::MAX && command & 2 != 0,
         dev.bar0,
         bar(dev, 0),
     )
@@ -363,6 +364,7 @@ def check(source):
 
 def mutants():
     yield '    pci: PciDevice,', '    pub pci: PciDevice,'
+    yield 'command != u32::MAX && command & 2 != 0', 'command & 2 != 0'
     yield 'if !endpoint_present(dev) {', 'if false {'
     yield 'if !endpoint_present(&info.pci) {', 'if false {'
     yield 'bar0: info.pci.bar0,', 'bar0: info.bar0,'

@@ -824,13 +824,14 @@ fn endpoint_with(
         return false;
     }
     let mut cfg = |reg| read(dev.bus, dev.dev, dev.func, reg);
+    let command = cfg(4);
     slots::endpoint_matches(
         (dev.device_id as u32) << 16 | dev.vendor_id as u32,
         cfg(0),
         (dev.class as u32) << 16 | (dev.subclass as u32) << 8 | dev.prog_if as u32,
         cfg(8) >> 8,
         cfg(12) & 0x007f_0000 == 0,
-        cfg(4) & 2 != 0,
+        command != u32::MAX && command & 2 != 0,
         dev.bar0,
         bar(dev, 0),
     )
@@ -2214,6 +2215,8 @@ mod tests {
             base
         });
         assert!(matches(8, 255, Some(dev.bar0)));
+        // A failed configuration read also has the memory-enable bit set.
+        assert!(!matches(4, !2u32, Some(dev.bar0)));
         for (reg, bit) in [(0, 1), (0, 1 << 16), (4, 2), (8, 256), (8, 1 << 24), (12, 1 << 16)] {
             assert!(!matches(reg, bit, Some(dev.bar0)));
         }
@@ -2870,7 +2873,7 @@ mod proofs {
             && id as u16 == dev.vendor_id && (id >> 16) as u16 == dev.device_id
             && (class >> 24) as u8 == dev.class && (class >> 16) as u8 == dev.subclass
             && (class >> 8) as u8 == dev.prog_if && ((header >> 16) as u8 & 127) == 0
-            && cmd & 2 != 0 && base == Some(dev.bar0) && dev.bar0 & 15 == 0
+            && cmd != u32::MAX && cmd & 2 != 0 && base == Some(dev.bar0) && dev.bar0 & 15 == 0
             && dev.bar0 <= (255u64 << 39) - 0x4000);
     }
 
