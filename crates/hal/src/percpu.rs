@@ -391,6 +391,12 @@ pub fn set_cpu_tenant(t: u64) {
     CPU_TENANT[cpu_id()].store(t, Ordering::Release);
 }
 
+/// Raw override for scoped AP restoration. Preserve fallback as a sentinel,
+/// not as the identity of the session current when entering the scope.
+pub fn dispatch_override() -> u64 {
+    CPU_TENANT[cpu_id()].load(Ordering::Acquire)
+}
+
 /// Tenant the next gate on `cpu` claims for: the dispatched task's, else the
 /// session tenant.
 pub fn gate_tenant(cpu: usize) -> u64 {

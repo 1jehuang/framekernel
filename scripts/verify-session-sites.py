@@ -26,6 +26,9 @@ SET = """pub fn set_cpu_tenant(t: u64) {
     let t = session_step::dispatched(t).unwrap_or(NO_TENANT);
     CPU_TENANT[cpu_id()].store(t, Ordering::Release);
 }"""
+RAW = """pub fn dispatch_override() -> u64 {
+    CPU_TENANT[cpu_id()].load(Ordering::Acquire)
+}"""
 GATE = """pub fn gate_tenant(cpu: usize) -> u64 {
     let t = CPU_TENANT[cpu.min(MAX_CPUS - 1)].load(Ordering::Acquire);
     session_step::dispatched(t).unwrap_or_else(session_tenant)
@@ -34,7 +37,7 @@ KANI = '#[cfg(kani)]\nmod core_sched_proofs {'
 
 
 def check(src):
-    for site in (INIT, ADAPTER, ISSUE, READ, SET, GATE, KANI):
+    for site in (INIT, ADAPTER, ISSUE, READ, SET, RAW, GATE, KANI):
         if src.count(site) != 1:
             raise ValueError('review session site: ' + site.splitlines()[0])
     # The two Kani stores simulate separate owners. Bind both to that module,
@@ -45,17 +48,32 @@ def check(src):
         store = f'SESSION.store({arg}, Ordering::Release);'
         if src[start:end].count(store) != 1:
             raise ValueError('review Kani session store')
-    if len(re.findall(r'\bCPU_TENANT\b', src)) != 3:
+    if len(re.findall(r'\bCPU_TENANT\b', src)) != 4:
         raise ValueError('unexpected CPU_TENANT reference')
     if len(re.findall(r'\bSESSION\b', src)) != 5:
         raise ValueError('unexpected SESSION reference or alias')
 
 
 def main():
+    tasks = Path('crates/kernel/src/linux_abi/tasks.rs').read_text()
+    lease = Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text()
+    for source, anchor in [
+        (tasks, 'self.gate_identity = hal::percpu::session_tenant();'),
+        (tasks, 'self.gate_identity = hal::percpu::NO_TENANT;'),
+        (tasks, 'hal::percpu::set_cpu_tenant(self.gate_identity);'),
+        (tasks, 'Self(mm::current_domain(), hal::percpu::dispatch_override())'),
+        (tasks, 'hal::percpu::set_cpu_tenant(self.1);'),
+        (tasks, 'let _restore = RestoreIdleDomain::capture();'),
+        (tasks, 's.life.bind_ap_gate();\n            let regs = unpark_into'),
+        (lease, 's.life.bind_ap_gate();\n        mm::set_current_domain(domain);'),
+    ]:
+        if source.count(anchor) != 1:
+            raise SystemExit('review AP dispatch binding: ' + anchor)
     src = Path('crates/hal/src/percpu.rs').read_text()
     check(src)
     mutants = [
-        ('CPU_TENANT[cpu_id()]', 'CPU_TENANT[0]'),
+        (SET, SET.replace('cpu_id()', '0')),
+        (RAW, RAW.replace('cpu_id()', '0')),
         ('CPU_TENANT[cpu.min(MAX_CPUS - 1)]', 'CPU_TENANT[0]'),
         ('session_step::dispatched(t).unwrap_or_else(session_tenant)', 'session_tenant()'),
         ('AtomicU64::new(BOOT_TENANT)', 'AtomicU64::new(0)'),

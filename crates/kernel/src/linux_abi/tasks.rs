@@ -41,6 +41,7 @@ struct RootLifetime {
     /// Non-reusable scheduler lifetime, including across local PID and CR3 reuse.
     lease_epoch: u64,
     root_domain: u8,
+    gate_identity: u64,
     base: u64,
     draining: bool,
     ids: crate::pid_space::PidSpace,
@@ -55,6 +56,7 @@ impl RootLifetime {
             root: None,
             lease_epoch: 0,
             root_domain: mm::DEFAULT_DOMAIN,
+            gate_identity: hal::percpu::NO_TENANT,
             base: 0,
             draining: false,
             ids: crate::pid_space::PidSpace::new(),
@@ -76,8 +78,14 @@ impl RootLifetime {
         self.snapshots = Some(Arc::new(live_snapshot::Store::new()));
         self.root = Some(pid);
         self.root_domain = domain;
+        // One trusted BSP launcher; never derive this from a guest PID.
+        self.gate_identity = hal::percpu::session_tenant();
         self.base = base;
         true
+    }
+    fn bind_ap_gate(&self) {
+        assert!((1..=hal::percpu::MAX_TENANT).contains(&self.gate_identity));
+        hal::percpu::set_cpu_tenant(self.gate_identity);
     }
     fn begin_drain(&mut self, pid: i64) -> Option<root_drain::Ticket> {
         let ticket = root_drain::issue(self.root, self.lease_epoch, self.draining, pid)?;
@@ -97,6 +105,7 @@ impl RootLifetime {
         self.lease_epoch = 0;
         self.base = 0;
         self.root_domain = mm::DEFAULT_DOMAIN;
+        self.gate_identity = hal::percpu::NO_TENANT;
         self.draining = false;
         true
     }
@@ -975,10 +984,17 @@ pub(super) const AP_IDLE_EXIT: i32 = 0x4150;
 /// AP preempt tick initial count (QEMU: ~4 ms).
 const AP_TICK: u32 = 250_000;
 
-struct RestoreIdleDomain(u8);
+struct RestoreIdleDomain(u8, u64);
+
+impl RestoreIdleDomain {
+    fn capture() -> Self {
+        Self(mm::current_domain(), hal::percpu::dispatch_override())
+    }
+}
 
 impl Drop for RestoreIdleDomain {
     fn drop(&mut self) {
+        hal::percpu::set_cpu_tenant(self.1);
         mm::set_current_domain(self.0);
     }
 }
@@ -992,7 +1008,7 @@ pub fn ap_dispatch() {
     loop {
         // Includes rejected images and every idle/lease return. Never reset
         // another CPU or assume the idle caller used the boot domain.
-        let _restore = RestoreIdleDomain(mm::current_domain());
+        let _restore = RestoreIdleDomain::capture();
         let (regs, pml4) = {
             let mut g = cur_proc().lock();
             let mut s = SCHED.lock();
@@ -1020,6 +1036,7 @@ pub fn ap_dispatch() {
                 hal::trap::set_ap_preempt_tick(AP_TICK, false);
                 return;
             };
+            s.life.bind_ap_gate();
             let regs = unpark_into(&mut s, k.0, &mut g);
             let proc = g.as_ref().expect("unparked");
             let pml4 = proc.task.pml4;
@@ -2836,19 +2853,24 @@ mod reseed_tests {
 
     #[test]
     fn dispatch_restores_root_charge_and_rolls_back_on_return() {
-        let _cleanup = RestoreIdleDomain(mm::current_domain());
+        let _cleanup = RestoreIdleDomain::capture();
         let mut s = empty_sched();
         let child = ProcessContext::new(12, crate::vfs::CowVfs::new(4096));
         s.life.root = Some(11);
         s.life.root_domain = 7;
+        s.life.gate_identity = 42;
+        hal::percpu::set_cpu_tenant(43);
         mm::set_current_domain(9);
         {
-            let _idle = RestoreIdleDomain(mm::current_domain());
+            let _idle = RestoreIdleDomain::capture();
+            s.life.bind_ap_gate();
             on_cpu(&mut s, &child);
+            assert_eq!(hal::percpu::gate_tenant(hal::percpu::cpu_id()), 42);
             assert_eq!(mm::current_domain(), 7);
             // A rejected user image returns through the same AP scope.
         }
         assert_eq!(mm::current_domain(), 9);
+        assert_eq!(hal::percpu::dispatch_override(), 43);
         assert_eq!(lease::admitting_domain(&s), Some(7));
         s.life.draining = true;
         assert_eq!(lease::admitting_domain(&s), None);

@@ -18,6 +18,14 @@ Acceptance for that launcher: issue a fresh challenge only after victim usage cr
 
 ### Root teardown scope
 
+The single BSP launcher now supplies the session identity captured at root
+adoption. AP process and thread-lease dispatch install that captured Ring 3
+gate identity and restore the previous raw override on scope exit. Saving
+the resolved identity instead would freeze an idle CPU's session fallback.
+`SessionChain.ap_scope` models intervening session advances assuming a
+non-migrating scope and no competing override writer. The BSP still uses
+the session fallback. This is not independent multi-root admission.
+
 A `Sched` now owns one `RootLifetime`: the root PID, caller's return PML4, charge domain, drain state and PID/TID allocator. Root exit resets scheduler bookkeeping in that instance, not a global PID counter. `draining_root_preserves_peer_lifetime` exercises the production adoption, drain and reset on two host-side scheduler instances with the **same** root PID. After one drains, the other can still dispatch, retains its zombie and PID charge, and allocates the next PID without reuse. The PML4 values in this test are identifiers, not hardware page tables.
 
 Production still has one `SCHED` and one admitted Ring 3 root. Before enabling a second, route process docks, AP leases, PID lookups, signals/futex keys and CPU accounting by trusted root identity, partition snapshot storage and namespace teardown, and limit AP retirement and address-space destruction to the departing root. Verify survivor dispatch and user memory on hardware-backed page tables during teardown in addition to the pre-OOM userspace challenge above.

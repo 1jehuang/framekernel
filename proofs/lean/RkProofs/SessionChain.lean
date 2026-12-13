@@ -97,4 +97,19 @@ theorem gate_history (es : List Event) (raw : Nat) :
   simp only [selectTenant]
   split <;> (try split) <;> omega
 
+/-- One non-migrating AP scope, with no other writer to its override.
+    Save the raw override, not the resolved identity at scope entry. -/
+def saveOverride (raw _entry : Nat) := raw
+
+theorem ap_scope (prior during : List Event) (raw : Nat) :
+    let root := (run 1 prior).1
+    let later := (run root during).1
+    let saved := saveOverride raw root
+    selectTenant (selectTenant root 0) later = root ∧
+    selectTenant (selectTenant saved 0) later = selectTenant raw later := by
+  obtain ⟨count, bound, _, _⟩ := from_boot prior
+  change (run 1 prior).1 ≤ cap at bound
+  have valid : 0 < (run 1 prior).1 ∧ (run 1 prior).1 ≤ cap := by omega
+  by_cases h : 0 < raw ∧ raw ≤ cap <;> simp [saveOverride, selectTenant, valid, h]
+
 end SessionChain
