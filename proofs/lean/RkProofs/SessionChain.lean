@@ -67,4 +67,16 @@ theorem from_boot (es : List Event) :
 
 example : run (cap - 1) [.retry, .update, .update] = (cap, [cap]) := by decide
 
+/-- A tenant already issued in this boot cannot be reissued after any
+later interleaving, even if its caller has not returned yet. -/
+theorem disjoint_suffix (earlier suffix : List Event) :
+    ∀ i ∈ 1 :: (run 1 earlier).2, i ∉ (run (run 1 earlier).1 suffix).2 := by
+  obtain ⟨count, bound, _, upper⟩ := from_boot earlier
+  obtain ⟨_, _, sorted, _⟩ := history suffix (run 1 earlier).1 bound
+  intro i hi later
+  have lt := (List.pairwise_cons.mp sorted).1 i later
+  rcases List.mem_cons.mp hi with rfl | h
+  · omega
+  · exact Nat.not_le_of_gt lt (upper i h)
+
 end SessionChain
