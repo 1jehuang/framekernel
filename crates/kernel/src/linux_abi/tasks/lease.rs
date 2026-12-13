@@ -318,7 +318,15 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
 
 /// This CPU is back on the kernel root after a lease (`ap_dispatch`).
 pub(super) fn left(cpu: usize) {
-    at(&LEASE, cpu).left();
+    let lease = at(&LEASE, cpu);
+    let held = lease.held.load(Ordering::Acquire);
+    let kernel = hal::tlb::kernel_root();
+    let current = hal::paging::active_pml4();
+    assert!(
+        super::root_drain::departed(held, kernel, current),
+        "unsafe lease departure"
+    );
+    lease.left();
 }
 
 /// Take every lease of `pid` in address space `pml4` back from the CPUs

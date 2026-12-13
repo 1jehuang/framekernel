@@ -89,6 +89,26 @@ pub(super) fn destination(dock: Option<i64>, pid: i64, parked: bool) -> Destinat
     }
 }
 
+/// An active lease can acknowledge departure only after a CR3 readback.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (held != 0 && kernel != 0 && current == kernel && current != held),
+))]
+pub(super) fn departed(held: u64, kernel: u64, current: u64) -> bool {
+    held != 0 && kernel != 0 && current == kernel && held != kernel
+}
+
+#[cfg(test)]
+#[test]
+fn departure_requires_distinct_live_roots() {
+    assert!(departed(0x1000, 0x2000, 0x2000));
+    assert!(!departed(0x1000, 0, 0));
+    assert!(!departed(0, 0x2000, 0x2000));
+    assert!(!departed(0x1000, 0x1000, 0x1000));
+    assert!(!departed(0x1000, 0x2000, 0x1000));
+    assert!(!departed(0x1000, 0x2000, 0x3000));
+}
+
 /// Recall remote siblings when a private waiter has no local successor.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

@@ -31,6 +31,11 @@ for clause, count in (
         raise SystemExit('review lease ownership adapter: ' + clause)
 handshake = ' '.join(Path('crates/kernel/src/lease_handshake.rs').read_text().split())
 for text, clause in (
+    (handshake, 'Plan::Deposit => { deposit(); self.pid.store(0, Ordering::Release); Merge::Slot'),
+    (handshake, 'pub fn left(&self) { self.held.store(0, Ordering::Release); }'),
+    (handshake, 'is_settled(self.held.load(Ordering::Acquire), pml4)'),
+    (lease, 'let held = lease.held.load(Ordering::Acquire); let kernel = hal::tlb::kernel_root(); let current = hal::paging::active_pml4(); assert!( super::root_drain::departed(held, kernel, current), "unsafe lease departure" ); lease.left();'),
+    (lease, 'at(&LEASE, c).finish(); if let Some(h) = at(&SLOT, c).lock().take() {'),
     (handshake, 'self.held.store(pml4, Ordering::Release); self.pid.store(pid, Ordering::Release);'),
     (handshake, 'pub fn leased(&self) -> u64 { self.pid.load(Ordering::Acquire) }'),
     (lease, 'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);'),
@@ -58,13 +63,14 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.LeaseTso RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+lake build RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 audit=$(lake env lean --stdin <<'LEAN'
-import RkProofs.LeaseTso
+import RkProofs.LeaseRemote
 import RkProofs.HandbackNative
 import RkProofs.FormMigration
 import RkProofs.FormRecall
 #print axioms FormLang.Experiments.LeaseRecall.nativeRecall
+#print axioms LeaseTso.Remote.delayedTake
 #print axioms LeaseTso.sample
 #print axioms RootDrain.reassigned
 #print axioms LeaseMigration.delayed_after_moves
@@ -74,6 +80,13 @@ import RkProofs.FormRecall
 LEAN
 )
 grep -Fx "'LeaseTso.sample' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+grep -Fx "'LeaseTso.Remote.delayedTake' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+if out=$(sed 's/\[(w.slot,w.value)\]/[(w.held,0),(w.slot,w.value)]/g' RkProofs/LeaseRemote.lean | lake env lean --stdin 2>&1); then
+    echo 'premature HELD clear survived' >&2
+    exit 1
+fi
+grep -q 'case nil' <<<"$out" || { echo "$out"; exit 1; }
+echo 'TSO rejected premature HELD clear'
 for rewrite in 's/y ≠ x →/True →/' 's/m x = n x →/True →/'; do
     if out=$(sed "$rewrite" RkProofs/LeaseTso.lean | lake env lean --stdin 2>&1); then
         echo "TSO overwrite survived: $rewrite" >&2
