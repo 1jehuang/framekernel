@@ -41,7 +41,7 @@ pub const fn unpin_after_failed_map(still_translated: bool) -> bool {
 /// invalidation completion observed, ledger grant of the owner released).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r ==> revoked,
+    ensures r == revoked,
 ))]
 pub const fn unpin_after_unmap(revoked: bool) -> bool {
     revoked

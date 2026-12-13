@@ -494,6 +494,7 @@ pub fn pin_b(pins: &mut [DmaPin], hw: &mut usize, buckets: &mut [u16], addr: u64
         final(buckets)@.len() == old(buckets)@.len(),
         !pinned(final(pins)@, addr) <==> (r != Unpin::Held),
         r == Unpin::Held ==> pinned(old(pins)@, addr),
+        r == (Unpin::Released { deferred: true }) <==> holds(old(pins)@, addr) == (1nat, true),
         r == (Unpin::Released { deferred: true }) <==> exists|i: int| 0 <= i < old(pins)@.len()
             && live_for(old(pins)@, i, addr) && old(pins)@[i].count == 1 && old(pins)@[i].free_deferred,
         r == Unpin::NotPinned ==> !pinned(old(pins)@, addr) && final(pins)@ == old(pins)@,
@@ -529,6 +530,7 @@ pub fn unpin_b(pins: &mut [DmaPin], hw: usize, buckets: &mut [u16], addr: u64) -
             let s0 = old(pins)@; let nb = old(buckets)@.len() as usize;
                     let i = choose|i: int| 0 <= i < s0.len() && live_for(s0, i, addr) && s0[i].count == 1
                         && pins@ == s0.update(i, DmaPin { addr: 0, count: 0, free_deferred: false });
+                    holds_at(s0, hw as int, i, addr);
                     lemma_live_counted(s0, nb, s0.len() as int, i, addr);
                     lemma_bcount_update(s0, nb, b as int, s0.len() as int, i,
                         DmaPin { addr: 0, count: 0, free_deferred: false });

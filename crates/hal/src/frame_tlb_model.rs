@@ -529,6 +529,9 @@ pub(crate) fn refine_deferred_retry(
             ==> enabled(s, Step::Free(t)) && held(s.pc[t]) == addr,
     ensures
         !revoked ==> !retry && final(pins)@ == old(pins)@ && final(buckets)@ == old(buckets)@,
+        retry <==> revoked && crate::dma_pins::holds(old(pins)@, addr) == (1nat, true),
+        forall|a: u64| a != addr ==> crate::dma_pins::holds(final(pins)@, a)
+            == crate::dma_pins::holds(old(pins)@, a),
         retry ==> revoked && enabled(s, Step::Free(t)) && held(s.pc[t]) == addr
             && uncached(s, addr) && !crate::dma_pins::pinned(final(pins)@, addr)
             && (forall|e: u16| !h.reach.contains((e, addr)))
@@ -564,7 +567,7 @@ pub(crate) fn refine_deferred_retry(
                     }
                 }
             }
-            true
+            true // retry the deferred free
         },
         _ => false,
     }

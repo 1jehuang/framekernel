@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|true // retry the deferred free|false // lost retry|final DMA release silently loses deferred retry"
   "crates/hal/verus/dma_pins.rs|crates/hal/src/dma_pins.rs|j != i ==> t[j] == s[j],|j != i ==> t[j].addr == s[j].addr && t[j].count == s[j].count,|DMA peer update forgets deferred free"
   "crates/hal/verus/dma_pins.rs|crates/hal/src/dma_pins.rs|let r = pin(pins, hw, addr);|let r = pin(pins, hw, addr); if let Pin::Incremented = r { let _ = pin(pins, hw, addr); }|bucket pin counts one mapping twice"
   "crates/hal/verus/dma_pins.rs|crates/hal/src/dma_pins.rs|        (s[i].count as nat, s[i].free_deferred)|(s[i].count as nat, false)|live slot projection drops deferred ownership"
