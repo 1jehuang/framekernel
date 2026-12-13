@@ -518,6 +518,27 @@ fn handback_preserves_all_other_leases() {
         let t = p.runnable.front().unwrap();
         assert_eq!((t.tid, t.regs.rax, t.sig_pending), (tid, 99, tid | 0x500));
         assert_eq!(t.sig_blocked, 0x400);
+        // Hosted unwind lets us inspect state after the invariant trip. A
+        // kernel panic is terminal; this is not a production retry path.
+        #[cfg(panic = "unwind")]
+        {
+            let peer = chosen % 4 + 1;
+            let peer_tid = 10 + peer as u64;
+            for (owner, cpu, thread) in [
+                (pid, chosen, tid), // already restored
+                (pid + 1, peer, peer_tid),
+                (pid, chosen, peer_tid),
+                (pid, peer, tid),
+            ] {
+                let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    put_back(&mut p, owner, cpu, thread, None, u64::MAX);
+                })).unwrap_err();
+                let message = failure.downcast_ref::<String>().map(String::as_str)
+                    .or_else(|| failure.downcast_ref::<&str>().copied());
+                assert_eq!(message, Some("missing lease record"));
+                assert_eq!((p.leased.len(), p.runnable.len()), (3, 1));
+            }
+        }
         assert_eq!(p.leased.len(), 3);
         for cpu in (1..=4).filter(|&c| c != chosen) {
             let (_, t) = p.leased.iter().find(|e| e.0 == cpu).unwrap();
