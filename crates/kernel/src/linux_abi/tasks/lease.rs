@@ -522,6 +522,17 @@ fn handback_preserves_all_other_leases() {
             let id = 10 + cpu as u64;
             assert_eq!((t.tid, t.regs.rax, t.sig_pending), (id, id, id));
         }
+        // Fault handback without a fresh image keeps the lease-time registers.
+        // Return the former tail after it has moved into the selected slot.
+        let next = if chosen == 4 { 3 } else { 4 };
+        let id = 10 + next as u64;
+        put_back(&mut p, pid, next, id, None, 0x200);
+        assert_eq!((p.leased.len(), p.runnable.len()), (2, 2));
+        let first = p.runnable.front().unwrap();
+        assert_eq!((first.tid, first.regs.rax, first.sig_pending), (tid, 99, tid | 0x100));
+        let last = p.runnable.back().unwrap();
+        assert_eq!((last.tid, last.regs.rax, last.sig_pending), (id, id, id | 0x200));
+        assert!(p.leased.iter().all(|e| e.0 != chosen && e.0 != next));
     }
 }
 

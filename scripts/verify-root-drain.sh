@@ -44,6 +44,10 @@ def confined(text):
         'fn reclaim(life: &RootLifetime, rq: &mut RunQueue, pml4: u64, pid: i64)',
         'if h.pid != pid || !retire_handback(life, rq, c, &h)',
         'matches_claim(&s.life, &s.rq, serial, epoch, cpu, pid, tid)',
+        'fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) { '
+        'let i = p .leased .iter() .position(|e| super::root_drain::matches_record(p.pid, e.0, e.1.tid, pid, cpu, tid)) '
+        '.expect("missing lease record"); let (_, mut t) = p.leased.swap_remove(i); '
+        'if let Some(r) = regs { t.regs = r; } t.sig_pending |= sig; p.runnable.push_back(t); }',
     )) and 'pub(super) fn reclaim(' not in text and 'pub(super) fn restore_owner(' not in text
 
 freeze = ' '.join(Path('crates/kernel/src/linux_abi/tasks/live_snapshot.rs').read_text().split())
@@ -53,6 +57,10 @@ if not confined(lease):
     raise SystemExit('review scheduler handback confinement')
 for old, new in (
     ('if p.proc.pid != pid', 'if false'),
+    ('.expect("missing lease record")', '.unwrap_or(0)'),
+    ('p.leased.swap_remove(i)', 'p.leased.swap_remove(0)'),
+    ('t.sig_pending |= sig;', 't.sig_pending = sig;'),
+    ('p.runnable.push_back(t);', 'p.runnable.push_front(t);'),
     ('if h.pid != pid ||', 'if false ||'),
     ('struct Handback {', '#[derive(Clone)] struct Handback {'),
     ('fn reclaim(', 'pub(super) fn reclaim('),
@@ -61,7 +69,7 @@ for old, new in (
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 6 adapter mutations')
+print('Handback confinement: rejected 10 adapter mutations')
 for clause, count in (
     ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig); }', 1),
     ('super::root_drain::matches_record(p.pid, e.0, e.1.tid, pid, cpu, tid)', 1),
@@ -125,6 +133,13 @@ PY
 scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,lease_step,cpu_acct,wake_ring}.rs crates/hal/verus/{spinlock_plan,tlb_ack,tlb_retire}.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
+remove=RkProofs/LeaseRemove.lean
+{ cat "$remove"; printf '\n#print axioms LeaseRemove.preserves_other\n#print axioms LeaseRemove.removes_unique\n'; } | lean -DwarningAsError=true --stdin
+if out=$(sed 's/pre ++ last :: rest.reverse/pre ++ last :: last :: rest.reverse/' "$remove" | lean --stdin 2>&1); then
+    echo 'duplicating last lease survived swap removal' >&2; exit 1
+fi
+grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Lease removal: rejected duplication of the moved tail'
 timing=RkProofs/ExclusiveTime.lean
 lean -DwarningAsError=true "$timing"
 for change in 's/elapsed - charged/elapsed/' 's/s cpu + 18446744073709551616 - saved/s cpu - saved/' 's/else s i/else 0/'; do
