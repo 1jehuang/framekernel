@@ -90,3 +90,35 @@ theorem preserves_argument {code pc top entry size} (h : contract code pc top en
   exact ⟨t, ev, dest, keep.trans passed, fun i bound => other _ (by omega)⟩
 
 end UefiStack
+
+namespace UefiStack
+
+/-- With unchanged instruction bytes, rebasing RIP rebases the decoded
+operand by the same amount. This does not establish mapping validity. -/
+theorem lea_slide {reg next target : Nat} {bytes : List Nat}
+    (ok : lea reg next bytes = some target) (delta : Nat) (fits : target + delta < 2^64) :
+    lea reg (next + delta) bytes = some (target + delta) := by
+  unfold lea at ok ⊢
+  split at ok
+  · split at ok
+    · dsimp only at ok
+      split at ok <;> split at ok <;> try contradiction
+      all_goals
+        simp only [Option.some.injEq] at ok
+        simp only [*, ↓reduceIte, and_self]
+        rw [ite_eq_left (by omega), Option.some.injEq]; omega
+    · contradiction
+  · contradiction
+
+theorem operands_slide {pre pc top entry arg} (h : operands pre pc top entry arg)
+    (delta : Nat) (stack : top + delta < 2^64) (fnptr : entry + delta < 2^64)
+    (info : arg + delta < 2^64) :
+    operands pre (pc + delta) (top + delta) (entry + delta) (arg + delta) := by
+  obtain ⟨lo, len, a, b, c⟩ := h
+  refine ⟨by omega, len, ?_, ?_, lea_slide c delta info⟩
+  · rw [show pc + delta - 14 = pc - 14 + delta by omega]
+    exact lea_slide a delta stack
+  · rw [show pc + delta - 7 = pc - 7 + delta by omega]
+    exact lea_slide b delta fnptr
+
+end UefiStack

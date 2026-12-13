@@ -64,10 +64,17 @@ with tempfile.TemporaryDirectory() as d:
 theorem linked : UefiStack.operands {prefix} {pc} {top} {entry} {arg} ∧
     UefiStack.contract {code} {pc} {top} {entry} {size} :=
   ⟨by decide, UefiStack.handoff _ _ _ _ (by decide) (by decide) (by decide)⟩
-theorem parked (s : UefiStack.State) (site : s.rip = {pc}) (passed : s.rdi = {arg}) :
-    ∃ t, UefiStack.run {code} {top} {entry} s = some t ∧ t.rip = {entry} ∧ t.rdi = {arg} ∧
-      ∀ i, i < {extent} → t.mem ({arg} + i) = s.mem ({arg} + i) :=
-  UefiStack.preserves_argument linked.2 {arg} (by decide) s site passed
+theorem parked (slide : Nat) (aligned : slide % 16 = 0)
+    (fits : {max(pc + 9, top, entry + 1, arg + extent)} + slide < 2^64) :
+    UefiStack.operands {prefix} ({pc} + slide) ({top} + slide) ({entry} + slide) ({arg} + slide) ∧
+    ∀ s : UefiStack.State, s.rip = {pc} + slide → s.rdi = {arg} + slide →
+      ∃ t, UefiStack.run {code} ({top} + slide) ({entry} + slide) s = some t ∧
+        t.rip = {entry} + slide ∧ t.rdi = {arg} + slide ∧
+        ∀ i, i < {extent} → t.mem ({arg} + slide + i) = s.mem ({arg} + slide + i) := by
+  refine ⟨UefiStack.operands_slide linked.1 slide (by omega) (by omega) (by omega), ?_⟩
+  exact UefiStack.preserves_argument
+    (UefiStack.handoff ({pc} + slide) ({top} + slide) ({entry} + slide) {size}
+      (by omega) (by decide) (by omega)) ({arg} + slide) (by omega)
 #print axioms parked
 ''')
         return subprocess.run(['lean', '-DwarningAsError=true', witness], cwd=proof.parent,
