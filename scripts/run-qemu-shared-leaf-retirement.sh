@@ -14,7 +14,8 @@ from pathlib import Path
 p = Path('crates/hal/src/paging.rs'); s = p.read_text()
 a = '        crate::uaccess::selftest()?;'
 assert s.count(a) == 1
-p.write_text(s.replace(a, '''        let neighbor_va = test_vaddr + PAGE_SIZE;
+p.write_text(s.replace(a, '''        crate::tlb::probe_pinned_failure(test_vaddr);
+        let neighbor_va = test_vaddr + PAGE_SIZE;
         assert!(translate(neighbor_va).is_none());
         let neighbor = mm::alloc_frame_charged().unwrap().into_shm().unwrap();
         let neighbor_addr = neighbor.addr();
@@ -141,10 +142,21 @@ p.write_text(s.replace(a, '''    if me == 1 && PROBE.load(Ordering::Acquire) == 
 ''' + a) + '\npub(crate) static PROBE: AtomicU32 = AtomicU32::new(0);\n')
 # Keep every production retry, shorten only the deliberately blocked wait.
 p = Path('crates/hal/src/tlb.rs'); s = p.read_text()
-a = '    let mut ok = shootdown(&mut generation, &mut a, va, SPINS);'
-assert s.count(a) == 1 and s.count('va, SPINS);') == 2
-p.write_text(s.replace('va, SPINS);', 'va, budget);').replace('    let mut ok = shootdown(', '''    let budget = if crate::percpu::PROBE.load(Ordering::Acquire) == 2 { 4096 } else { SPINS };
-    let mut ok = shootdown(''') + '''
+a = '    let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);'
+assert s.count(a) == 1
+p.write_text(s.replace(a, '''    let budget = if crate::percpu::PROBE.load(Ordering::Acquire) == 2 { 4096 } else { SPINS };
+''' + a.replace('va, SPINS,', 'va, budget,')) + '''
+pub(crate) fn probe_pinned_failure(va: u64) {
+    assert!(!stale_possible());
+    {
+        let _busy = LOCK.lock();
+        assert!(!pinned_usercopy(|| flush_page_scoped(va, false)));
+    }
+    assert!(stale_possible());
+    assert!(flush_all_cpus_scoped(true) && stale_possible());
+    assert!(flush_all_cpus() && !stale_possible());
+    crate::kprintln!("pinned shootdown: only unrestricted recovery cleared stale state");
+}
 // CPU 1 is parked on the kernel root throughout the test. Temporarily
 // model a CPU that has never entered a tenant. Restore its boot-probe history.
 pub(crate) fn probe_user_history(restore: bool) {
@@ -159,6 +171,7 @@ printf '%s\n' "$revision" >"$evidence/revision"
 printf 'Shared leaf retirement evidence: %s\n' "$evidence"
 log="$evidence/serial.log"
 timeout 300 scripts/run-qemu.sh >"$log" 2>&1 || { tail -45 "$log"; exit 1; }
+grep -aF 'pinned shootdown: only unrestricted recovery cleared stale state' "$log"
 grep -aF '4/4 CPUs online' "$log"
 grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse' "$log"
 grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' "$log"

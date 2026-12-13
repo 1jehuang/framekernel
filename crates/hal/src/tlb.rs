@@ -29,7 +29,7 @@
 //! before enabling interrupts, so a PTE change that missed it in the target
 //! mask happened before that flush.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 pub const MAX_CPUS: usize = 256;
 /// IDT vector for the shootdown IPI.
@@ -760,14 +760,23 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
             Wait::Acquired => break,
             Wait::Retry => core::hint::spin_loop(),
             Wait::GiveUp => {
+                TIMEOUT_TAINT.fail();
                 FAILED.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
         }
     }
     let Some(mut generation) = w.guard else {
+        TIMEOUT_TAINT.fail();
         return false;
     };
+    // The caller's initial local flush may predate a failure while we
+    // waited for LOCK. Cover that interval before publishing recovery.
+    let recovering = kind == Kind::Full && !user_only && TIMEOUT_TAINT.begin();
+    if recovering {
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        hw::flush_all();
+    }
     let mut a = X86 {
         me,
         user_only,
@@ -784,11 +793,9 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
     // depends on the root publication and pruning protocol.
     let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);
     if !ok {
-        TIMEOUT_TAINT.store(true, Ordering::SeqCst);
-    } else if kind == Kind::Full && !user_only {
-        // Every CPU flushed everything after the taint was set (the store is
-        // SeqCst before this round's publish), so nothing stale survives.
-        TIMEOUT_TAINT.store(false, Ordering::SeqCst);
+        TIMEOUT_TAINT.fail();
+    } else if recovering {
+        TIMEOUT_TAINT.commit();
     }
     if remote {
         KIND_CYC[kind as usize].fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
@@ -818,14 +825,44 @@ const TIMEOUT_RETRIES: u32 = 2;
 /// Sticky: some shootdown was never acknowledged, so a CPU may still hold a
 /// stale (possibly writable) translation of any frame changed since. Cleared
 /// only by an acknowledged full flush of every CPU.
-static TIMEOUT_TAINT: AtomicBool = AtomicBool::new(false);
+static TIMEOUT_TAINT: Recovery = Recovery(AtomicU8::new(Recovery::CLEAN));
+
+// LOCK serializes begin/commit pairs, but a pinned waiter may fail without
+// LOCK. Its store cancels any outstanding commit, even if already tainted.
+struct Recovery(AtomicU8);
+
+impl Recovery {
+    const CLEAN: u8 = 0;
+    const DIRTY: u8 = 1;
+    const RECOVERING: u8 = 2;
+
+    fn fail(&self) {
+        self.0.store(Self::DIRTY, Ordering::SeqCst);
+    }
+
+    fn begin(&self) -> bool {
+        self.0
+            .compare_exchange(Self::DIRTY, Self::RECOVERING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn commit(&self) {
+        let _ = self.0.compare_exchange(
+            Self::RECOVERING, Self::CLEAN, Ordering::SeqCst, Ordering::SeqCst,
+        );
+    }
+
+    fn stale(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != Self::CLEAN
+    }
+}
 
 /// A CPU may cache a stale translation from an unacknowledged shootdown.
 /// CoW break must then complete a full flush before copying the old frame:
 /// writes through a stale writable entry would otherwise land in the old
 /// frame after the copy and be lost (docs/tla cfg tlb_timeout).
 pub fn stale_possible() -> bool {
-    TIMEOUT_TAINT.load(Ordering::SeqCst)
+    TIMEOUT_TAINT.stale()
 }
 
 struct X86Waiter {

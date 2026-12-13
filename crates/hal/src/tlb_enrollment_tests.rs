@@ -85,3 +85,19 @@ fn skipped_joiner_cannot_retain_prechange_translation() {
     assert_eq!(outcomes.iter().sum::<usize>(), 140);
     assert!(outcomes.iter().all(|&n| n > 0));
 }
+
+#[test]
+fn pinned_failure_cancels_a_concurrent_recovery() {
+    use super::{AtomicU8, Recovery};
+    let flag = Recovery(AtomicU8::new(Recovery::CLEAN));
+    assert!(!flag.begin());
+    flag.fail();
+    assert!(flag.begin());
+    assert!(flag.stale());
+    flag.fail(); // Wait::GiveUp on a peer while this CPU holds LOCK
+    flag.commit();
+    assert!(flag.stale());
+    assert!(flag.begin());
+    flag.commit();
+    assert!(!flag.stale());
+}
