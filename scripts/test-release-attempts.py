@@ -24,21 +24,25 @@ class Attempts(unittest.TestCase):
                 p.write_text('#!/bin/sh\n' + code + '\n')
                 p.chmod(0o755)
             (scripts / 'check-proof-wiring.py').write_text('print("fixture")\n')
+            (scripts / 'lint-syscall-panics.py').write_text(
+                'import os\nraise SystemExit(int(os.environ["FIXTURE_LINT"]))\n')
             for args in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture']):
                 subprocess.run(['git', *args], cwd=repo, check=True)
             rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
             base = repo / 'target/release-gate'
             current = base / (rev[:12] + '.txt')
 
-            def run(skip, expected, temp=tmp):
+            def run(skip, expected, temp=tmp, lint=0):
                 result = subprocess.run(['scripts/release-gate.sh'], cwd=repo,
-                    env=dict(os.environ, TMPDIR=temp, RELEASE_GATE_SKIP_CLOUD=str(skip)),
+                    env=dict(os.environ, TMPDIR=temp, RELEASE_GATE_SKIP_CLOUD=str(skip),
+                             FIXTURE_LINT=str(lint)),
                     text=True, capture_output=True)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 return current.read_text()
 
             first = run(0, 0)
             self.assertTrue(first.endswith('verdict GREEN\n'))
+            self.assertIn('syscall-panics rc=0\n', first)
             with current.with_suffix('.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 self.assertEqual(run(1, 2), first)
@@ -47,7 +51,10 @@ class Attempts(unittest.TestCase):
             self.assertNotIn('verdict', interrupted)
             second = run(1, 1)
             self.assertTrue(second.endswith('verdict RED\n'))
-            for receipt in (first, interrupted, second):
+            lint_red = run(0, 1, lint=1)
+            self.assertIn('syscall-panics rc=1\n', lint_red)
+            self.assertTrue(lint_red.endswith('verdict RED\n'))
+            for receipt in (first, interrupted, second, lint_red):
                 attempt = base / receipt.splitlines()[3].split()[1]
                 self.assertEqual((attempt / 'receipt.txt').read_text(), receipt)
                 if receipt != interrupted:

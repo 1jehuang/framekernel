@@ -8,6 +8,7 @@
 #
 # Gates (all required, all run, verdict printed per gate):
 #   light-gates        scripts/light-gates.sh               local, git archive of REV
+#   syscall-panics     scripts/lint-syscall-panics.py       strict, no path filtering
 #   check-proof-wiring scripts/check-proof-wiring.py        local, git archive of REV
 #   run-qemu           scripts/run-qemu.sh                  local QEMU, git archive of REV
 #   verify-verus       cloud-qemu.sh --mem64 --rev REV scripts/verify-verus.sh
@@ -21,7 +22,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 ROOT=$PWD
-GATES=(light-gates check-proof-wiring run-qemu verify-verus kani-safety)
+GATES=(light-gates syscall-panics check-proof-wiring run-qemu verify-verus kani-safety)
 
 # verdict <receipt>: 0 iff every gate in GATES has exactly one "gate rc=0" line.
 verdict() {
@@ -82,6 +83,8 @@ gate() { # name, dir, cmd...
 }
 
 gate light-gates "$D" ./scripts/light-gates.sh
+# Pathless light-gates treats lint findings as warnings. A release must not.
+gate syscall-panics "$D" python3 scripts/lint-syscall-panics.py
 gate check-proof-wiring "$D" python3 scripts/check-proof-wiring.py
 gate run-qemu "$D" ./scripts/run-qemu.sh
 if [[ ${RELEASE_GATE_SKIP_CLOUD:-0} == 1 ]]; then
