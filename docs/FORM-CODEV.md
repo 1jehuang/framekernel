@@ -94,7 +94,12 @@ words, the return word and DF. `StackAlias.physical` keeps high RSP and RDI unch
 reindexes word memory by HAL's direct-map base minus Form's KBASE.
 The gate checks both HAL address constants. Assuming the aligned caller
 words are backed below the scratch region, the theorem derives the
-verdict and unchanged words through this projection. Actual PTE backing,
+verdict and unchanged words through this projection. `StackAlias.arrayRead`
+proves that a full Form page walk from a present, writable chain with
+supervisor root and matching physical block reads the intended register
+word. Concrete chains cover 4 KiB, 2 MiB and 1 GiB leaves. This uses Form's
+slot-indexed table view and a fixed physical data snapshot; it does not
+establish the live table contents or cached translations. Actual PTE backing,
 low identity stacks, intervening writes and register provenance remain open.
 
 At `6675b33a` the Rust restore predicate checks the borrowed process PID,

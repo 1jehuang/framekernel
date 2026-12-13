@@ -212,6 +212,16 @@ if out=$(sed 's/high - X86.KBASE + pa/high - X86.KBASE + pa + 8/' RkProofs/Stack
 fi
 grep -Fq 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form stack rejected shifted physical projection'
+lake build RkProofs.StackAlias >/dev/null
+walk_audit=$({ cat RkProofs/StackWalk.lean; echo '#print axioms StackAlias.arrayRead'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'StackAlias.arrayRead' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$walk_audit"
+for change in 's/0x11003/0x11007/' 's/0x11003/0x11001/' 's/l.frame + va % 4096/l.frame/'; do
+    if out=$(sed "$change" RkProofs/StackWalk.lean | lake env lean --stdin 2>&1); then
+        echo "unsafe stack walk survived: $change" >&2; exit 1
+    fi
+    grep -Fq 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Form stack walk rejected $change"
+done
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"
