@@ -6,7 +6,7 @@ python3 - <<'PY'
 from pathlib import Path
 s = ' '.join(Path('crates/kernel/src/linux_abi/tasks.rs').read_text().split())
 for clause in (
-    'if root_drain::must_recall(nonpriv, proc.runnable.len(), proc.leased.len()) { let mut scheduler = SCHED.lock(); let images = lease::reclaim(&mut scheduler, proc.task.pml4, proc.pid); lease::restore(proc, images); if proc.runnable.is_empty() { return FutexWait::Act(SyscallAction::Return(-EAGAIN)); } } let shared = nonpriv && proc.runnable.is_empty();',
+    'if root_drain::must_recall(nonpriv, proc.runnable.len(), proc.leased.len()) { let mut scheduler = SCHED.lock(); lease::recall_into(&mut scheduler, proc); if proc.runnable.is_empty() { return FutexWait::Act(SyscallAction::Return(-EAGAIN)); } } let shared = nonpriv && proc.runnable.is_empty();',
     'static NEXT: AtomicU64 = AtomicU64::new(1); let Ok(epoch) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |e| e.checked_add(1)) else { return false; }; self.lease_epoch = epoch;',
     'let ticket = root_drain::issue(self.root, self.lease_epoch, self.draining, pid)?; self.draining = true; Some(ticket)',
     'fn finish_drain(&mut self, ticket: root_drain::Ticket) -> bool { if !root_drain::accepts(self.root, self.lease_epoch, self.draining, ticket) { return false; }',
@@ -15,6 +15,30 @@ for clause in (
     if s.count(clause) != 1:
         raise SystemExit('review scheduler drain adapter: ' + clause)
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
+def confined(text):
+    # Source drift guard, not a proof about Rust aliases or guard lowering.
+    return all(text.count(fragment) == 1 for fragment in (
+        'move-only handback consumed by restore or discard. struct Handback {',
+        'fn discard(s: &mut Sched, pml4: u64, pid: i64) { drop(reclaim(s, pml4, pid)); }',
+        "fn recall_into(s: &mut SpinLockGuard<'static, Sched>, p: &mut ProcessContext) { "
+        'let hs = reclaim(s, p.task.pml4, p.pid); restore(p, hs); }',
+        "fn recall_parked(s: &mut SpinLockGuard<'static, Sched>, pid: i64) { "
+        'let Some(pml4) = s.parked.get(&pid).map(|p| p.proc.task.pml4) else { return; }; '
+        'let hs = reclaim(s, pml4, pid); let p = s .parked .get_mut(&pid) '
+        '.expect("parked owner lost under SCHED"); restore(&mut p.proc, hs); }',
+    )) and 'pub(super) fn reclaim(' not in text and 'pub(super) fn restore(' not in text
+
+if not confined(lease):
+    raise SystemExit('review scheduler handback confinement')
+for old, new in (
+    ('struct Handback {', '#[derive(Clone)] struct Handback {'),
+    ('fn reclaim(', 'pub(super) fn reclaim('),
+    ('restore(p, hs);', 's.unlocked(|| restore(p, hs));'),
+    ('let p = s .parked .get_mut(&pid)', 's.unlocked(|| ()); let p = s .parked .get_mut(&pid)'),
+):
+    if lease.count(old) != 1 or confined(lease.replace(old, new)):
+        raise SystemExit('handback confinement mutant not rejected: ' + new)
+print('Handback confinement: rejected 4 adapter mutations')
 for clause, count in (
     ('super::root_drain::matches_record(e.0, e.1.tid, cpu, tid)', 1),
     ('assert_eq!(p.pid, h.pid, "wrong lease process"); put_back(p, h.cpu, h.tid, h.regs, h.sig);', 1),

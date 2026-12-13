@@ -58,16 +58,15 @@ static MONO_LAG: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 /// merge, including the interval after deposit but before PID clear.
 static MERGING: [SpinLock<()>; NCPU] = [const { SpinLock::new(()) }; NCPU];
 
-/// A handed-back lease image for `reclaim`.
-#[derive(Clone, Copy)]
-pub(super) struct Handback {
+/// Module-private, move-only handback consumed by restore or discard.
+struct Handback {
     cpu: usize,
     serial: u64,
     epoch: u64,
-    pub pid: i64,
-    pub tid: u64,
-    pub regs: Option<UserRegs>,
-    pub sig: u64,
+    pid: i64,
+    tid: u64,
+    regs: Option<UserRegs>,
+    sig: u64,
 }
 static SLOT: [SpinLock<Option<Handback>>; NCPU] = [const { SpinLock::new(None) }; NCPU];
 /// Test hook: spin this long (ns) in Ring 0 before handing a lease back,
@@ -376,7 +375,7 @@ pub(super) fn left(cpu: usize) {
 /// running it and wait until each has left the root (`SCHED` held; the
 /// caller may also hold the owner's dock). Returns their images: freeze
 /// puts them back, teardown drops them. No-op without leases.
-pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
+fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
     let mut out = Vec::new();
     if pml4 == 0 {
         return out;
@@ -558,8 +557,31 @@ fn stale_handback_cannot_retire_reused_root_thread() {
     assert_eq!(s.rq.current_on(cpu), None);
 }
 
-/// Put [`reclaim`]ed images back into their process (freeze).
-pub(super) fn restore(p: &mut ProcessContext, hs: Vec<Handback>) {
+/// Destructive teardown never returns a restorable image to the caller.
+pub(super) fn discard(s: &mut Sched, pml4: u64, pid: i64) {
+    drop(reclaim(s, pml4, pid));
+}
+
+/// Keep the scheduler guard borrowed from capture through the last restore.
+/// The caller supplies the exclusively borrowed dock process.
+pub(super) fn recall_into(s: &mut SpinLockGuard<'static, Sched>, p: &mut ProcessContext) {
+    let hs = reclaim(s, p.task.pml4, p.pid);
+    restore(p, hs);
+}
+
+pub(super) fn recall_parked(s: &mut SpinLockGuard<'static, Sched>, pid: i64) {
+    let Some(pml4) = s.parked.get(&pid).map(|p| p.proc.task.pml4) else {
+        return;
+    };
+    let hs = reclaim(s, pml4, pid);
+    let p = s
+        .parked
+        .get_mut(&pid)
+        .expect("parked owner lost under SCHED");
+    restore(&mut p.proc, hs);
+}
+
+fn restore(p: &mut ProcessContext, hs: Vec<Handback>) {
     for h in hs {
         assert_eq!(p.pid, h.pid, "wrong lease process");
         put_back(p, h.cpu, h.tid, h.regs, h.sig);

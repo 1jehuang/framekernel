@@ -1537,8 +1537,7 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     // writes from the recalled sibling are observed before parking.
     if root_drain::must_recall(nonpriv, proc.runnable.len(), proc.leased.len()) {
         let mut scheduler = SCHED.lock();
-        let images = lease::reclaim(&mut scheduler, proc.task.pml4, proc.pid);
-        lease::restore(proc, images);
+        lease::recall_into(&mut scheduler, proc);
         if proc.runnable.is_empty() {
             return FutexWait::Act(SyscallAction::Return(-EAGAIN));
         }
@@ -1939,7 +1938,7 @@ pub(super) fn exec_replace(
     mm_put(&mut s.mm_share, &mut old.task);
     // execve kills the other threads (de_thread): leased ones leave the
     // old root before it is freed (THREAD-SMP step 4).
-    drop(lease::reclaim(&mut s, old.task.pml4, old.pid));
+    lease::discard(&mut s, old.task.pml4, old.pid);
     old.leased.clear();
     if old.task.owns_pml4 {
         paging::switch_pml4(old.task.pml4);
@@ -1990,7 +1989,7 @@ fn teardown_space(s: &mut Sched, pid: i64, task: &mut TaskMeta, resume_pml4: u64
     }
     // THREAD-SMP step 4: no CPU may still run a leased thread on the root
     // freed below. Its threads die with the process.
-    drop(lease::reclaim(s, task.pml4, pid));
+    lease::discard(s, task.pml4, pid);
     if let Some(l) = task.loaded.take() {
         // A private PML4 is destroyed below, which frees every leaf (owned
         // frames and shared-cache references) in one table walk with one
@@ -2056,8 +2055,7 @@ pub(super) fn recall_leases(proc: &mut ProcessContext) {
         return;
     }
     let mut s = SCHED.lock();
-    let hs = lease::reclaim(&mut s, proc.task.pml4, proc.pid);
-    lease::restore(proc, hs);
+    lease::recall_into(&mut s, proc);
 }
 
 pub(super) fn exit_process(status: i32) -> SyscallAction {
@@ -2068,7 +2066,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     };
     // Its leased threads stop before anything is torn down (THREAD-SMP
     // step 4); they die with the process.
-    drop(lease::reclaim(&mut s, cur.task.pml4, cur.pid));
+    lease::discard(&mut s, cur.task.pml4, cur.pid);
     cur.leased.clear();
     // Stores through shared file mappings reach the file at exit (Linux
     // writes back the page cache; here the frames die with the last VMA).
