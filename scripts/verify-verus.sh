@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/dmaguard_step.rs|crates/hal/src/dmaguard_step.rs|pub const PAGE: u64 = 4096;|pub const PAGE: u64 = 8192;|DMA tags alias adjacent physical pages"
   "crates/hal/verus/dmaguard_step.rs|crates/hal/src/dmaguard_step.rs|    &&& others_same(w, n, at)|    &&& true|packed DMA history permits neighboring tag corruption"
   "crates/hal/verus/dmaguard_step.rs|crates/hal/src/dmaguard_step.rs|    &&& (at != protected|    &&& (true|packed DMA history permits premature clear"
   "crates/hal/verus/dma_pins.rs|crates/hal/src/dma_pins.rs|if pins[i].free_deferred {|if false {|DMA pin reopens a draining frame"

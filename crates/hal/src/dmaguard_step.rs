@@ -124,7 +124,9 @@ pub fn clear_mask(shift: u64) -> u64 {
             None => addr < base || (addr - base) as int / PAGE as int / PER_WORD as int >= words as int,
             Some((i, s)) => base <= addr && i < words && s <= 62 && s % 2 == 0
                 && i as int == (addr - base) as int / PAGE as int / PER_WORD as int
-                && s as int == ((addr - base) as int / PAGE as int) % PER_WORD as int * 2,
+                && s as int == ((addr - base) as int / PAGE as int) % PER_WORD as int * 2
+                && (base % 4096 == 0 && addr % 4096 == 0 ==>
+                    addr as int == base as int + (32 * i as int + s as int / 2) * 4096),
         },
 ))]
 pub fn slot_of(addr: u64, base: u64, words: usize) -> Option<(usize, u64)> {

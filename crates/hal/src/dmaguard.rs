@@ -64,13 +64,22 @@ pub const fn words_for(frames: u64) -> usize {
 
 /// Install the zeroed tag table covering frames from `base` (once, at boot,
 /// before any device is enabled or user page mapped). Returns false if a
-/// table is already installed.
+/// table is empty, misaligned or another installer won the pointer CAS.
 pub fn install(table: &'static [AtomicU64], base: u64) -> bool {
-    if WORDS.load(Ordering::Acquire) != 0 {
+    publish(&TABLE, &BASE, &WORDS, table, base)
+}
+
+fn publish(
+    ptr: &AtomicPtr<AtomicU64>,
+    start: &AtomicU64,
+    len: &AtomicUsize,
+    table: &'static [AtomicU64],
+    base: u64,
+) -> bool {
+    if table.is_empty() || base % crate::dmaguard_step::PAGE != 0 {
         return false;
     }
-    BASE.store(base, Ordering::Relaxed);
-    if TABLE
+    if ptr
         .compare_exchange(
             core::ptr::null_mut(),
             table.as_ptr() as *mut AtomicU64,
@@ -81,8 +90,30 @@ pub fn install(table: &'static [AtomicU64], base: u64) -> bool {
     {
         return false;
     }
-    WORDS.store(table.len(), Ordering::Release);
+    // Only the pointer winner may set the base. Readers acquire the length
+    // before consulting either field; zero remains the unpublished sentinel.
+    start.store(base, Ordering::Relaxed);
+    len.store(table.len(), Ordering::Release);
     true
+}
+
+#[cfg(test)]
+#[test]
+fn loser_cannot_rebase_pending_table() {
+    static TAGS: [AtomicU64; 1] = [AtomicU64::new(0)];
+    let ptr = AtomicPtr::new(core::ptr::null_mut());
+    let start = AtomicU64::new(0);
+    let len = AtomicUsize::new(0);
+    let try_install = |table, base| publish(&ptr, &start, &len, table, base);
+    assert!(!try_install(&[], 0));
+    assert!(!try_install(&TAGS, 1));
+    assert!(try_install(&TAGS, 4096));
+    assert_eq!(len.load(Ordering::Acquire), 1);
+    // Recreate a winner preempted immediately before publishing the length.
+    len.store(0, Ordering::Relaxed);
+    assert!(!try_install(&TAGS, 8192));
+    assert_eq!(start.load(Ordering::Relaxed), 4096);
+    assert_eq!(len.load(Ordering::Acquire), 0);
 }
 
 fn table() -> &'static [AtomicU64] {
