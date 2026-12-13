@@ -5,6 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${PEER_EFI:?select an EFI explicitly or use run-qemu-live-worker-revision.sh}"
 : "${PEER_WORKER_BIN:?set to the local prebuilt jcode executable}"
+efi_sha=${LIVE_EFI_SHA256-$(sha256sum < "$PEER_EFI" | cut -d' ' -f1)}
+worker_sha=${LIVE_WORKER_SHA256-$(sha256sum < "$PEER_WORKER_BIN" | cut -d' ' -f1)}
 D=$(mktemp -d "$PWD/target/live-worker.XXXXXXXX")
 echo "live-worker evidence: $D"
 mkdir -p "$D/esp/EFI/BOOT" "$D/root/bin"
@@ -13,8 +15,9 @@ cp "$PEER_EFI" "$D/esp/EFI/BOOT/BOOTX64.EFI"
 mkdir -p "$D/root/"{workspace,usr/lib,lib64}
 printf '%s\n' framekernel-read-peer > "$D/root/workspace/peer.txt"
 cp "$PEER_WORKER_BIN" "$D/root/bin/jcode"
+[[ $(sha256sum < "$D/root/bin/jcode" | cut -d" " -f1) == "$worker_sha" ]] || { echo "live-worker: worker changed before staging" >&2; exit 1; }
 ram=8G
-ldd "$PEER_WORKER_BIN" > "$D/ldd.txt"
+ldd "$D/root/bin/jcode" > "$D/ldd.txt"
 while read -r lib; do cp -L "$lib" "$D/root/usr/lib/"; done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' "$D/ldd.txt")
 cp -L /lib64/ld-linux-x86-64.so.2 "$D/root/lib64/"
 fixture=live_worker_thaw
@@ -75,6 +78,12 @@ dirs=(bin workspace usr lib64)
 tar --format=ustar -C "$D/root" -cf "$D/root.tar" "${dirs[@]}"
 truncate -s $(( $(stat -c %s "$D/root.tar") + 64*1024*1024 )) "$D/nvme.img"
 dd if="$D/root.tar" of="$D/nvme.img" bs=512 seek=100 conv=notrunc status=none
+python3 scripts/check-live-worker-inputs.py "$D" "$efi_sha" "$worker_sha" | tee "$D/staging.log"
+check_efi() {
+  [[ $(sha256sum < "$D/esp/EFI/BOOT/BOOTX64.EFI" | cut -d' ' -f1) == "$efi_sha" ]] || {
+    echo 'live-worker: EFI changed across guest boots' >&2; exit 1;
+  }
+}
 if [[ -f /usr/share/edk2/x64/OVMF_CODE.4m.fd ]]; then
   code=/usr/share/edk2/x64/OVMF_CODE.4m.fd; vars=/usr/share/edk2/x64/OVMF_VARS.4m.fd
 else
@@ -106,12 +115,14 @@ sha256sum "$D/esp/EFI/BOOT/BOOTX64.EFI" "$D/root.tar" "$code" "$vars" > "$D/inpu
 # The guest's writable pflash can differ from its template before boot and
 # can change again during boot. Keep those identities distinct.
 (cd "$D" && sha256sum vars.fd > firmware-vars.before-boot.sha256)
+check_efi
 rc=0
 scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine "$machine" "${iommu[@]}" -enable-kvm -cpu host -smp "${LIVE_SMP:-1}" -m "${PEER_RAM:-$ram}" "${net[@]}" -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$D/vars.fd" \
   -drive format=raw,file=fat:rw:"$D/esp" -drive file="$D/nvme.img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
+check_efi
 if [[ ${LIVE_FORM_LEAF:-0} == 1 ]]; then grep -F "Form handback: SysV probe passed" "$D/serial.log"; fi
 if [[ $program == snap_host_worker ]]; then
   grep -Eq 'IOMMU: VT-d unit 0 .* translating' "$D/serial.log"

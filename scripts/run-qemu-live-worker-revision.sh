@@ -4,6 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${PEER_WORKER_BIN:?set to the trusted prebuilt worker executable}"
 worker=$(realpath -e "$PEER_WORKER_BIN")
+LIVE_WORKER_SHA256=$(sha256sum < "$worker" | cut -d' ' -f1)
+export LIVE_WORKER_SHA256
 rev=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
 mkdir -p target
 run=$(mktemp -d "$PWD/target/live-worker-revision.XXXXXXXX")
@@ -41,11 +43,15 @@ case "${LIVE_FORM_LEAF:-0}" in
 esac
 RK_REQUIRE_IOMMU=$require_iommu rustup run stable cargo build --release --features "$features" -p boot-uefi --target x86_64-unknown-uefi
 export PEER_EFI="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/boot-uefi.efi" PEER_WORKER_BIN="$worker"
+LIVE_EFI_SHA256=$(sha256sum < "$PEER_EFI" | cut -d' ' -f1)
+export LIVE_EFI_SHA256
+printf '%s  boot-uefi.efi\n%s  jcode\n' "$LIVE_EFI_SHA256" "$LIVE_WORKER_SHA256" > "$run/selected.sha256"
 if [[ ${LIVE_FORM_LEAF:-0} == 1 ]]; then
   python3 scripts/verify-form-leaf.py --objects "$RK_FORM_LEAF_DIR" --efi "$PEER_EFI"
   python3 scripts/check-form-handback.py "$run/handback.bin" --efi "$PEER_EFI"
 fi
 if [[ ${LIVE_TRANSPORT:-internal} == host ]]; then
+  python3 scripts/verify-uefi-stack-lean.py "$PEER_EFI"
   python3 scripts/linked-inventory.py "$PEER_EFI" "$(dirname "$PEER_EFI")/boot_uefi.pdb" \
     --output "$run/linked-inventory.json"
   python3 scripts/verify-entry-asm.py --with-usercopy "$PEER_EFI" "$(dirname "$PEER_EFI")/boot_uefi.pdb"

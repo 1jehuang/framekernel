@@ -15,6 +15,7 @@ run serverless-scope python3 scripts/serverless-scope.py selftest
 run efi-descriptor-sites python3 scripts/verify-efi-descriptor-sites.py --selftest
 run mem-quota-sites python3 scripts/verify-mem-quota-sites.py --selftest
 run live-worker-host-tests python3 scripts/test-live-worker-host.py
+run live-worker-input-tests python3 scripts/test-live-worker-inputs.py
 run worker-recovery-tests python3 scripts/test-worker-recovery.py
 run verify-hal-shells python3 scripts/verify-hal-shells.py
 run check-no-double-zero python3 scripts/check-no-double-zero.py
