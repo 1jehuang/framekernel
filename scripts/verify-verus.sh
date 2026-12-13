@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/dma_pins.rs|crates/hal/src/dma_pins.rs|let r = pin(pins, hw, addr);|let r = pin(pins, hw, addr); if let Pin::Incremented = r { let _ = pin(pins, hw, addr); }|bucket pin counts one mapping twice"
+  "crates/hal/verus/dma_pins.rs|crates/hal/src/dma_pins.rs|        (s[i].count as nat, s[i].free_deferred)|(s[i].count as nat, false)|live slot projection drops deferred ownership"
   "crates/hal/verus/frame_compose.rs|crates/hal/src/frame_compose.rs|l.pins[f] + 1|l.pins[f]|repeated DMA pin loses a hold"
   "crates/hal/verus/frame_compose.rs|crates/hal/src/frame_compose.rs|(l.pins[f] - 1) as nat|1nat|one DMA unpin collapses multiple holds"
   "crates/hal/verus/frame_compose.rs|crates/hal/src/frame_compose.rs|deferred: l.deferred.insert(f)|deferred: l.deferred|DMA owner free forgotten"
