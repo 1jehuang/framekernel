@@ -3,6 +3,7 @@
 import hashlib
 import io
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -48,9 +49,9 @@ class LiveWorkerInputs(unittest.TestCase):
                     tar.addfile(member, io.BytesIO(data))
         self.disk.write_bytes(bytes(OFFSET) + self.archive.read_bytes() + bytes(4096))
 
-    def check_inputs(self, *, valid=False, efi_sha=EFI_SHA, worker_sha=WORKER_SHA):
+    def check_inputs(self, *args, valid=False, efi_sha=EFI_SHA, worker_sha=WORKER_SHA):
         result = subprocess.run(
-            [sys.executable, CHECKER, self.stage, efi_sha, worker_sha],
+            [sys.executable, CHECKER, self.stage, efi_sha, worker_sha, *args],
             capture_output=True, text=True, timeout=10,
         )
         output = result.stdout + result.stderr
@@ -62,6 +63,39 @@ class LiveWorkerInputs(unittest.TestCase):
 
     def test_matching_inputs_with_disk_padding(self):
         self.check_inputs(valid=True)
+
+    def replacement_media(self):
+        media = self.stage / 'replacement'
+        shutil.copytree(self.stage / 'root', media / 'root')
+        shutil.copyfile(self.archive, media / 'root.tar')
+        shutil.copyfile(self.disk, media / 'disk')
+        return media
+
+    def test_xboot_media_with_only_efi_in_stage(self):
+        media = self.replacement_media()
+        shutil.rmtree(self.stage / 'root')
+        self.archive.unlink()
+        self.disk.unlink()
+        self.check_inputs('--xboot-media', media, valid=True)
+
+    def test_xboot_media_never_falls_back_to_stage(self):
+        media = self.replacement_media()
+        for name in ('root/bin/jcode', 'root.tar', 'disk'):
+            with self.subTest(missing=name):
+                path = media / name
+                saved = path.rename(media / 'saved')
+                self.check_inputs('--xboot-media', media)
+                saved.rename(path)
+
+    def test_xboot_media_checks_stage_efi(self):
+        media = self.replacement_media()
+        self.efi.write_bytes(EFI.upper())
+        self.check_inputs('--xboot-media', media)
+
+    def test_xboot_media_corrupt_disk(self):
+        media = self.replacement_media()
+        self.corrupt_disk(media / 'disk')
+        self.check_inputs('--xboot-media', media)
 
     def test_wrong_efi(self):
         self.efi.write_bytes(EFI.upper())
@@ -93,10 +127,13 @@ class LiveWorkerInputs(unittest.TestCase):
         self.disk.write_bytes(bytes(512) + disk[:-512])
         self.check_inputs()
 
-    def test_disk_only_corruption(self):
-        disk = bytearray(self.disk.read_bytes())
+    def corrupt_disk(self, path):
+        disk = bytearray(path.read_bytes())
         disk[OFFSET + 512] ^= 1
-        self.disk.write_bytes(disk)
+        path.write_bytes(disk)
+
+    def test_disk_only_corruption(self):
+        self.corrupt_disk(self.disk)
         self.check_inputs()
 
     def test_malformed_digests(self):

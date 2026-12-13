@@ -43,6 +43,8 @@ C
 code=/usr/share/edk2/x64/OVMF_CODE.4m.fd; vars=/usr/share/edk2/x64/OVMF_VARS.4m.fd
 if [[ ! -f $code ]]; then code=/usr/share/OVMF/OVMF_CODE_4M.fd; vars=/usr/share/OVMF/OVMF_VARS_4M.fd; fi
 sha256sum "$OWNER_EFI" "$PEER_EFI" "$fixture" "$d/root/bin/worker_receiver" "$d/root/bin/worker_producer" "$d/root/bin/jcode" "$code" "$vars" > "$d/inputs.sha256"
+# Pin before any boot, including before fetching the replacement base.
+mapfile -t pins < <(cut -d' ' -f1 "$d/inputs.sha256")
 media=$d
 mono() { python3 -c 'import time; print(time.monotonic_ns())'; }
 boot() {
@@ -53,11 +55,15 @@ boot() {
   if [[ $tag != producer ]]; then tar -xOf "$media/root.tar" xboot/in.img | sha256sum | cmp - "$d/export.sha256"; fi
   truncate -s 0 "$media/disk"; truncate -s $(( $(stat -c %s "$media/root.tar") + 67108864 )) "$media/disk"
   dd if="$media/root.tar" of="$media/disk" bs=1M oflag=seek_bytes seek=51200 conv=notrunc status=none
-  cmp -n "$(stat -c %s "$media/root.tar")" "$media/root.tar" "$media/disk" 0 51200
+  local expected=${pins[0]}
+  if [[ $tag == peer ]]; then expected=${pins[1]}; fi
+  local -a check_inputs=(python3 scripts/check-live-worker-inputs.py "$d" "$expected" "${pins[5]}" --xboot-media "$media")
+  "${check_inputs[@]}"
   local timing=()
   if [[ $tag == receiver && $scale == 1 ]]; then echo $(( $(mono) - stage_start )) > "$d/staging_ns"; timing=(python3 scripts/time-worker-xboot.py "$d/elapsed_ns"); fi
   scripts/stall-run.sh 90 "$d/$tag.log" timeout -k 3 300 "${timing[@]}" qemu-system-x86_64 -rtc clock=vm -machine q35,kernel-irqchip=split -device intel-iommu,aw-bits=48,intremap=on -enable-kvm -cpu host -smp 1 -m "$mem" -nic user,model=e1000e,restrict=on -nographic -serial stdio -monitor none -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$d/$tag.fd" -drive if=none,id=espdisk,format=raw,file=fat:rw:"$d/esp" -device ide-hd,drive=espdisk,bootindex=1 -drive file="$media/disk",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
   [[ $rc == 33 ]] || return 1; local source=Firmware; [[ $attr != 7 ]] || source=Rejected
+  "${check_inputs[@]}"
   python3 scripts/check-live-worker-boot.py xboot "$d/$tag.log"
   python3 scripts/check-dma-ledger.py "$d/$tag.log" --backend VT-d
   grep -aq "snapshot host key: $source" "$d/$tag.log"
