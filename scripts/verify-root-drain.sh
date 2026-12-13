@@ -254,6 +254,18 @@ if out=$(sed 's/if i = cpu then flush/if i ≠ cpu then flush/' RkProofs/StackSu
 fi
 grep -Fq 'not definitionally equal' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form fleet rejected wrong-CPU flush'
+lake build RkProofs.StackEncoding >/dev/null
+refill=$({ cat RkProofs/StackRefill.lean; echo '#print axioms StackAlias.cachedStack'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'StackAlias.cachedStack' depends on axioms: [propext, Quot.sound]" <<<"$refill"
+if out=$(sed 's/tlb := r.2.1/tlb := s.tlb/' RkProofs/StackRefill.lean | lake env lean --stdin 2>&1); then
+    echo 'discarded TLB fill survived' >&2; exit 1
+fi
+grep -Fq 'not definitionally equal' <<<"$out" || { echo "$out" >&2; exit 1; }
+if out=$(sed 's/diff : vpn va ≠ vpn other/diff : va ≠ other/' RkProofs/StackRefill.lean | lake env lean --stdin 2>&1); then
+    echo 'same-page peer fill survived' >&2; exit 1
+fi
+grep -Fq 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form rejected discarded fill and byte-only separation'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"

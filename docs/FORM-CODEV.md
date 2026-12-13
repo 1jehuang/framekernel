@@ -206,3 +206,15 @@ For a prebuilt bundle, set `RK_FORM_LEAF_DIR` to the directory emitted by
 `x64-obj.sh` and pass `--objects "$RK_FORM_LEAF_DIR"` to the image check.
 It must contain both ELF files and the generated Rust declarations. A failed
 generator or mismatch is a build error, not permission to use the Rust fallback.
+
+### Stack cache refill after full invalidation
+
+`StackAlias.cachedStack` starts with a supervisor writable stack walk and a
+physical address below 2^52. After the modeled type-2 INVPCID and a write
+translation, it carries the actual Form miss result (including A/D updates)
+through any list of other-VPN data translations. A subsequent read or write
+of the original address returns the original physical address with zero walk
+loads, unchanged TLB and unchanged memory. This covers global and PCID-local
+fills. It models translations, not payload stores, eviction, root changes,
+concurrent page-table edits or the CR4 fallback. `verify-root-drain.sh` rejects
+loss of the fill and weakening VPN separation to byte-address inequality.
