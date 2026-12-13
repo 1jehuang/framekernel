@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/dmaguard_step.rs|crates/hal/src/dmaguard_step.rs|    &&& (at != protected|    &&& (at != protected \|\| tag(w, protected) == USER|packed claim history permits DMA takeover of USER"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|Ok(l) => l \| soft,|Ok(l) => (l ^ 4096) \| soft,|leaf publication substitutes adjacent frame after claim"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|Ok(l) => l \| soft,|Ok(l) => l \| soft \| 4,|leaf publication adds unclaimed user access"
   "crates/hal/verus/dmaguard_step.rs|crates/hal/src/dmaguard_step.rs|if addr % PAGE != 0 \|\| base % PAGE != 0|if base % PAGE != 0|DMA guard rounds an interior address down"

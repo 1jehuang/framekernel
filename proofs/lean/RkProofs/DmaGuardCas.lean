@@ -79,4 +79,33 @@ theorem protectedWord {slot i m xs f} (tr : Trace slot claim i m xs f)
     rcases op with rfl | ⟨j, _, peer, rfl⟩
     · exact h
     · exact clearPeer valid peer h
+
+def user (i w : Nat) : Prop :=
+  w.testBit (2*i) = true ∧ w.testBit (2*i+1) = false
+
+theorem preservesUser {i x y} (op : claim x y) (h : user i x) : user i y := by
+  obtain ⟨j, _, ⟨_, rfl⟩ | ⟨free, rfl⟩⟩ := op
+  · have ne : 2*j ≠ 2*i+1 := by omega
+    simp [user, Nat.testBit_or, Nat.testBit_two_pow, h.1, h.2, ne]
+  · have ne : j ≠ i := by rintro rfl; simp [h.1] at free
+    have diff : 2*j ≠ 2*i := by omega
+    simp [user, Nat.testBit_or, Nat.testBit_two_pow, h.1, h.2, diff]
+
+theorem clearPeerUser {i j w : Nat} (valid : i < 32) (peer : j ≠ i) (h : user i w) :
+    user i (w &&& ((2^64-1) ^^^ (2^(2*j) ||| 2^(2*j+1)))) := by
+  have validBit : 2*i < 64 := by omega
+  have lo : 2*j ≠ 2*i := by omega
+  have up : 2*j+1 ≠ 2*i := by omega
+  simp only [user, Nat.testBit_and, Nat.testBit_xor, Nat.testBit_or, Nat.testBit_two_pow,
+    Nat.testBit_two_pow_sub_one, h.1, h.2]
+  simp only [validBit, lo, up, decide_true, decide_false]
+  simp
+
+theorem userProtectedWord {slot i m xs f} (tr : Trace slot claim i m xs f)
+    (valid : i < 32) (start : user i (m slot)) : user i (f slot) ∧ ∀ w ∈ xs, user i w := by
+  refine sticky tr ?_ (fun _ _ => preservesUser) start
+  intro x y op h
+  rcases op with rfl | ⟨j, _, peer, rfl⟩
+  · exact h
+  · exact clearPeerUser valid peer h
 end DmaGuardCas

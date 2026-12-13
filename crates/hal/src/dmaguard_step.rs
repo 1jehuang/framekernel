@@ -181,12 +181,13 @@ proof fn peer_bits(w: u64, n: u64, a: u64, b: u64)
             w & !(3u64 << a) == n & !(3u64 << a);
 }
 
-/// Every finite prefix of a draining frame's word history still forbids USER.
-pub proof fn dma_sticky(words: Seq<u64>, shifts: Seq<u64>, p: u64)
+/// Every finite prefix preserves either exclusive claim until the frame is cleared.
+pub proof fn claim_sticky(words: Seq<u64>, shifts: Seq<u64>, p: u64, held: u64)
     requires
-        p <= 62, p % 2 == 0, words.len() == shifts.len() + 1, tag(words[0], p) == DMA,
+        held == USER || held == DMA,
+        p <= 62, p % 2 == 0, words.len() == shifts.len() + 1, tag(words[0], p) == held,
         forall|i: int| 0 <= i < shifts.len() ==> guard_write(words[i], words[i+1], shifts[i], p),
-    ensures tag(words.last(), p) == DMA,
+    ensures tag(words.last(), p) == held,
     decreases shifts.len(),
 {
     if shifts.len() > 0 {
@@ -198,14 +199,25 @@ pub proof fn dma_sticky(words: Seq<u64>, shifts: Seq<u64>, p: u64)
             let (want, forbid) = choose|want: u64, forbid: u64| legal(want, forbid)
                 && tag(words[0], a) & forbid == 0 && tag(words[1], a) == want;
             assert(2u64 & 2u64 != 0) by (bit_vector);
-            assert(want == DMA);
+            assert(1u64 & 1u64 != 0) by (bit_vector);
+            assert(want == held);
         }
         assert forall|i: int| 0 <= i < shifts.drop_first().len() implies
             guard_write(words.drop_first()[i], words.drop_first()[i+1], shifts.drop_first()[i], p) by {
             assert(guard_write(words[i+1], words[i+2], shifts[i+1], p));
         }
-        dma_sticky(words.drop_first(), shifts.drop_first(), p);
+        claim_sticky(words.drop_first(), shifts.drop_first(), p, held);
         assert(words.last() == words.drop_first().last());
     }
+}
+
+/// Every finite prefix of a draining frame's word history still forbids USER.
+pub proof fn dma_sticky(words: Seq<u64>, shifts: Seq<u64>, p: u64)
+    requires
+        p <= 62, p % 2 == 0, words.len() == shifts.len() + 1, tag(words[0], p) == DMA,
+        forall|i: int| 0 <= i < shifts.len() ==> guard_write(words[i], words[i+1], shifts[i], p),
+    ensures tag(words.last(), p) == DMA,
+{
+    claim_sticky(words, shifts, p, DMA);
 }
 }
