@@ -57,3 +57,51 @@ theorem reuse (s : State) (bounds bits : Nat → List Op) (me g : Nat)
       (fun i exposed remote => ⟨covered s bounds bits i (prior i exposed),remote⟩)
       acks initial between late (fun i _ => absent i) c old
 end StackAlias.Publish.Enrollment
+
+namespace StackAlias.Publish.Enrollment
+open WalkDrain
+
+-- Projection before unlink. A CPU that has not completed enrollment can
+-- take arbitrary steps, but cannot walk a present parent of this tenant.
+-- Peers can publish between either pair of the joiner's hooks. The final
+-- local flush does not change the SC registration projection.
+def admission (s : State) (c : Nat) (w : Local) : Prop :=
+  (∃ actions : List Action, (∀ a ∈ actions, detached a) ∧
+    w = actions.foldl tick ⟨0,false⟩) ∨
+  (∃ (beforeJoin : State) (gap rest : List Op),
+    s = rest.foldl step (step (gap.foldl step (step beforeJoin (.extend c))) (.online c)))
+
+theorem priorOfAdmission (s : State) (initial : Nat → Local)
+    (history : ∀ i, admission s i (initial i)) (c : Nat) (unsafeWalk : ¬ safe (initial c)) :
+    registered s c := by
+  rcases history c with ⟨as',absent,h⟩ | ⟨start,gap,rest,h⟩
+  · rw [h] at unsafeWalk
+    exact False.elim (unsafeWalk (remains _ _ ⟨rfl,rfl⟩ absent))
+  · rw [h]
+    apply sticky
+    refine ⟨?_, by simp [step]⟩
+    change c < (gap.foldl step (step start (.extend c))).bound
+    suffices mono : ∀ t : State, c < t.bound → c < (gap.foldl step t).bound from
+      mono _ (Nat.lt_of_lt_of_le (Nat.lt_succ_self c) (Nat.le_max_right _ _))
+    clear h
+    induction gap with
+    | nil => exact fun _ b => b
+    | cons a xs ih =>
+      intro t b
+      apply ih
+      cases a with
+      | extend i => exact Nat.lt_of_lt_of_le b (Nat.le_max_left _ _)
+      | online i => exact b
+
+theorem reuseFromAdmission (s : State) (bounds bits : Nat → List Op) (me g : Nat)
+    (xs : List Raw) (cut : Nat → Nat) (initial : Nat → Local)
+    (between : Nat → Nat → List Action) (late : Nat → List Action)
+    (history : ∀ c, admission s c (initial c))
+    (acks : ∀ c, selected s bounds bits c ∧ c ≠ me →
+      ∃ j v, j < cut c ∧ g ≤ v ∧ xs[j]? = some (.responder c v))
+    (absent : ∀ c, ∀ a ∈ localTrace c xs (between c) ++ late c, detached a) (c : Nat) :
+    let start := if c = me then tick (initial c) .full else initial c
+    safe ((localTrace c xs (between c) ++ late c).foldl tick start) := by
+  exact reuse s bounds bits me g xs cut initial between late
+    (priorOfAdmission s initial history) acks absent c
+end StackAlias.Publish.Enrollment
