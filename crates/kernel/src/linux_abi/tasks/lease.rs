@@ -973,16 +973,12 @@ fn sigprocmask(cpu: usize) -> Option<SyscallAction> {
     let pending = p.sig_pending;
     let t = &mut p.leased.iter_mut().find(|e| e.0 == cpu)?.1;
     let old = t.sig_blocked;
-    let new = match (how, s) {
-        (_, None) => old,
-        (0, Some(s)) => old | s,
-        (1, Some(s)) => old & !s,
-        (_, Some(s)) => s,
-    } & !crate::signal::UNBLOCKABLE;
-    if (pending | t.sig_pending) & !new != 0 {
+    let Some(new) = super::root_drain::leased_mask(
+        old, how, s, pending, t.sig_pending, crate::signal::UNBLOCKABLE,
+    ) else {
         at(&MISS, 4).fetch_add(1 << 32, Ordering::Relaxed);
         return None;
-    }
+    };
     if oset != 0 {
         hal::uaccess::copy_to_user(oset, &old.to_le_bytes()).ok()?;
     }
@@ -1174,4 +1170,53 @@ fn prove_two_round_lease_slot() {
     let mut slot = None;
     round(&lease, &mut slot, 1);
     round(&lease, &mut slot, 2);
+}
+
+#[cfg(test)]
+#[test]
+fn leased_mask_rejects_invalid_modes_even_on_query() {
+    use super::root_drain::leased_mask;
+    use crate::signal::UNBLOCKABLE;
+
+    for how in [3, 4, 1 << 32, u64::MAX] {
+        for set in [None, Some(0), Some(u64::MAX)] {
+            assert_eq!(leased_mask(0, how, set, 0, 0, UNBLOCKABLE), None);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn leased_mask_checks_both_pending_sources_after_sanitizing() {
+    use super::root_drain::leased_mask;
+    use crate::signal::UNBLOCKABLE;
+
+    for i in 0..64 {
+        let bit = 1u64 << i;
+        let other = if i == 0 { 2 } else { 1 };
+        for (how, old, set, expected) in [
+            (0, other, Some(bit), other | bit),
+            (0, other, Some(0), other),
+            (1, other | bit, Some(bit), other),
+            (1, other | bit, Some(0), other | bit),
+            (2, other, Some(bit), bit),
+            (2, bit, Some(other), other),
+            (0, other | bit, None, other | bit),
+            (1, other | bit, None, other | bit),
+            (2, other | bit, None, other | bit),
+        ] {
+            let mask = expected & !UNBLOCKABLE;
+            let check = |process, thread| leased_mask(old, how, set, process, thread, UNBLOCKABLE);
+            assert_eq!(check(0, 0), Some(mask));
+            assert_eq!(check(mask, mask), Some(mask));
+            let allowed = (mask & bit != 0).then_some(mask);
+            for (process, thread) in [(bit, 0), (0, bit), (mask | bit, mask), (mask, mask | bit)] {
+                assert_eq!(check(process, thread), allowed, "bit {i}, how {how}, {set:?}");
+            }
+            if set.is_none() {
+                assert_eq!(leased_mask(other, how, None, bit, 0, UNBLOCKABLE), None);
+                assert_eq!(leased_mask(other, how, None, 0, bit, UNBLOCKABLE), None);
+            }
+        }
+    }
 }

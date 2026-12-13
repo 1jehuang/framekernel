@@ -47,6 +47,12 @@ for fragment in (
 def confined(text):
     # Source drift guard, not a proof about Rust aliases or guard lowering.
     return all(text.count(fragment) == 1 for fragment in (
+        'let p = g.as_mut().filter(|p| p.pid == pid)?; let pending = p.sig_pending; '
+        'let t = &mut p.leased.iter_mut().find(|e| e.0 == cpu)?.1; let old = t.sig_blocked; '
+        'let Some(new) = super::root_drain::leased_mask( old, how, s, pending, t.sig_pending, '
+        'crate::signal::UNBLOCKABLE, ) else { at(&MISS, 4).fetch_add(1 << 32, Ordering::Relaxed); '
+        'return None; }; if oset != 0 { hal::uaccess::copy_to_user(oset, &old.to_le_bytes()).ok()?; } '
+        't.sig_blocked = new; IN_PLACE.fetch_add(1, Ordering::Relaxed);',
         'move-only handback consumed by restore or discard. struct Handback {',
         'fn discard(s: &mut Sched, pml4: u64, pid: i64) { drop(reclaim(&s.life, &mut s.rq, pml4, pid)); }',
         "fn recall_into(s: &mut SpinLockGuard<'static, Sched>, p: &mut ProcessContext) { "
@@ -77,6 +83,9 @@ if freeze.count('if !lease::recall_parked(&mut s, pid) { return SyscallAction::R
 if not confined(lease):
     raise SystemExit('review scheduler handback confinement')
 for old, new in (
+    ('old, how, s, pending, t.sig_pending,', 'old, how, s, pending, pending,'),
+    ('copy_to_user(oset, &old.to_le_bytes()).ok()?;', 'copy_to_user(oset, &new.to_le_bytes()).ok()?;'),
+    ('t.sig_blocked = new;', 't.sig_pending = new;'),
     ('if p.proc.pid != pid', 'if false'),
     ('super::root_drain::append_record(&mut p.leased, cpu, t);', ''),
     ('super::root_drain::append_record(&mut p.leased, cpu, t);', 'super::root_drain::append_record(&mut p.leased, 0, t);'),
@@ -94,7 +103,7 @@ for old, new in (
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 14 adapter mutations')
+print('Handback confinement: rejected 17 adapter mutations')
 for clause, count in (
     ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig); }', 1),
     ('super::root_drain::take_record(leased, owner, pid, cpu, tid)', 1),
@@ -159,7 +168,14 @@ scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,lease_step,cpu_a
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 signals=RkProofs/LeaseSignals.lean
-{ cat "$signals"; printf '\n#print axioms RkProofs.LeaseSignals.%s\n' finish_bits preserves; } | lean -DwarningAsError=true --stdin
+{ cat "$signals"; printf '\n#print axioms RkProofs.LeaseSignals.%s\n' finish_bits preserves commit_safe; } | lean -DwarningAsError=true --stdin
+for change in 's/proposal \&\&\& ~~~forced/proposal \&\&\& forced/' 's/if process \&\&\& ~~~next/if process \&\&\& next/'; do
+    if out=$(sed "$change" "$signals" | lean --stdin 2>&1); then
+        echo "lease mask mutant survived: $change" >&2; exit 1
+    fi
+    grep -Eq 'error: (unsolved goals|Tactic `rewrite` failed)'  <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Lease mask: rejected $change"
+done
 for change in 's/live.pending ||| fault/fault/' 's/s.pending \&\&\& ~~~m/s.pending \&\&\& m/' 's/blocked := m/pending := m/'; do
     if out=$(sed "$change" "$signals" | lean --stdin 2>&1); then
         echo "lease signal mutant survived: $change" >&2; exit 1

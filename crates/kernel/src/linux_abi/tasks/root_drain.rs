@@ -326,6 +326,28 @@ pub(crate) fn edit_pending(word: &mut u64, mask: u64, post: bool) {
     }
 }
 
+/// Only commit in place when neither pending source requires delivery.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures ({
+    let next = (match set {
+        None => old,
+        Some(bits) => if how == 0 { old | bits } else if how == 1 { old & !bits } else { bits },
+    }) & !unblockable;
+    r == if how <= 2 && process & !next == 0 && thread & !next == 0 { Some(next) } else { None }
+}),))]
+pub(super) fn leased_mask(old: u64, how: u64, set: Option<u64>, process: u64, thread: u64, unblockable: u64) -> Option<u64> {
+    let next = match (how, set) {
+        (_, None) => old,
+        (0, Some(s)) => old | s,
+        (1, Some(s)) => old & !s,
+        (_, Some(s)) => s,
+    } & !unblockable;
+    if how > 2 || process & !next != 0 || thread & !next != 0 {
+        return None;
+    }
+    Some(next)
+}
+
 /// The adapter projects only the saved thread ID, not registers or signals.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) trait Record {

@@ -76,4 +76,31 @@ theorem preserves (s : State I P) (history : List Edit) (fault : Mask) :
     specialize ih (step s e)
     cases e <;> exact ih
 
+/-- The proposal is the result of the mode calculation, before sanitization.
+    Delivery is checked at commit, not after a subsequent fault or post. -/
+def commitMask (s : State I P) (proposal forced process : Mask) : Option (State I P) :=
+  let next := proposal &&& ~~~forced
+  if process &&& ~~~next = 0 ∧ s.pending &&& ~~~next = 0 then
+    some (step s (.block next))
+  else none
+
+theorem commit_safe (s t : State I P) (proposal forced process : Mask)
+    (ok : commitMask s proposal forced process = some t) :
+    t.pending = s.pending ∧ t.blocked &&& forced = 0 ∧
+    (process ||| t.pending) &&& ~~~t.blocked = 0 := by
+  simp only [commitMask] at ok
+  split at ok
+  · rename_i h
+    cases ok
+    simp only [step, true_and]
+    obtain ⟨hp, ht⟩ := h
+    generalize s.pending = pending at ht ⊢
+    constructor
+    · ext i hi
+      simp only [BitVec.getElem_and, BitVec.getElem_not]
+      cases forced[i] <;> simp
+    · rw [BitVec.and_or_distrib_right, hp, ht]
+      simp
+  · contradiction
+
 end RkProofs.LeaseSignals
