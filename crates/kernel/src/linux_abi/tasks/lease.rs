@@ -860,8 +860,8 @@ pub(crate) fn process_cpu_ns(pid: i64) -> u64 {
     s.rq.pid_cpu_ns(pid)
 }
 
-/// Syscalls a leased thread serves on its own CPU without the process
-/// lock: they read no process state but the lease-time snapshot. A
+/// Syscalls a leased thread serves on its own CPU. The mask path tries
+/// the owner's dock; the other paths need no owner process lock. A
 /// user-copy fault returns `None` (merge and let the owner fault it in);
 /// a partial write is harmless since the owner re-executes the call.
 fn in_place(cpu: usize, nr: u64) -> Option<SyscallAction> {
@@ -944,6 +944,13 @@ fn rewound(pid: i64, tid: u64, rip: u64) -> bool {
         .any(|e| e.0 == pid && e.1 == tid && e.2 == rip)
 }
 
+/// Use the handback lookup under the same dock guard as the mask commit.
+/// A CPU slot alone is not a thread identity.
+fn mask_target(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64) -> Option<&mut SavedThread> {
+    let i = super::root_drain::record_index(&p.leased, p.pid, pid, cpu, tid)?;
+    Some(&mut p.leased.get_mut(i)?.1)
+}
+
 /// `rt_sigprocmask` for a leased thread: its mask lives in its `leased`
 /// entry, updated under the owner's dock lock (`try_lock`: never wait).
 /// Falls back (merge, owner re-executes) on a busy dock, a bad argument,
@@ -963,15 +970,16 @@ fn sigprocmask(cpu: usize) -> Option<SyscallAction> {
         None
     };
     let pid = at(&LEASE, cpu).leased() as i64;
+    let tid = at(&TID, cpu).load(Ordering::Relaxed);
     let Some(mut g) =
         crate::linux_abi::dock::current(at(&OWNER, cpu).load(Ordering::Relaxed)).try_lock()
     else {
         at(&MISS, 4).fetch_add(1 << 16, Ordering::Relaxed);
         return None;
     };
-    let p = g.as_mut().filter(|p| p.pid == pid)?;
+    let p = g.as_mut()?;
     let pending = p.sig_pending;
-    let t = &mut p.leased.iter_mut().find(|e| e.0 == cpu)?.1;
+    let t = mask_target(p, pid, cpu, tid)?;
     let old = t.sig_blocked;
     let Some(new) = super::root_drain::leased_mask(
         old, how, s, pending, t.sig_pending, crate::signal::UNBLOCKABLE,
@@ -1218,5 +1226,40 @@ fn leased_mask_checks_both_pending_sources_after_sanitizing() {
                 assert_eq!(leased_mask(other, how, None, 0, bit, UNBLOCKABLE), None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mask_target_requires_exact_owner_cpu_and_tid() {
+    let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+    for (cpu, tid) in [(1, 11), (2, 12), (3, 13)] {
+        p.leased.push((
+            cpu,
+            SavedThread {
+                tid,
+                regs: UserRegs::default(),
+                sig_blocked: 1 << cpu,
+                sig_pending: 0x10 << cpu,
+                wait_deadline: None,
+                child_tidptr: 0,
+                flags: 0,
+            },
+        ));
+    }
+    let pid = p.pid;
+    assert!(mask_target(&mut p, pid + 1, 2, 12).is_none());
+    assert!(mask_target(&mut p, pid, 1, 12).is_none());
+    assert!(mask_target(&mut p, pid, 2, 13).is_none());
+
+    let target = mask_target(&mut p, pid, 2, 12).unwrap();
+    assert_eq!(target.sig_blocked, 4);
+    target.sig_blocked = 0x400;
+    assert_eq!(p.leased.len(), 3);
+    for (cpu, tid, mask) in [(1, 11, 2), (2, 12, 0x400), (3, 13, 8)] {
+        let (saved_cpu, thread) = &p.leased[cpu - 1];
+        assert_eq!((*saved_cpu, thread.tid), (cpu, tid));
+        assert_eq!(thread.sig_blocked, mask);
+        assert_eq!(thread.sig_pending, 0x10 << cpu);
     }
 }

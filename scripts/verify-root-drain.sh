@@ -47,8 +47,13 @@ for fragment in (
 def confined(text):
     # Source drift guard, not a proof about Rust aliases or guard lowering.
     return all(text.count(fragment) == 1 for fragment in (
-        'let p = g.as_mut().filter(|p| p.pid == pid)?; let pending = p.sig_pending; '
-        'let t = &mut p.leased.iter_mut().find(|e| e.0 == cpu)?.1; let old = t.sig_blocked; '
+        'fn mask_target(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64) -> Option<&mut SavedThread> { '
+        'let i = super::root_drain::record_index(&p.leased, p.pid, pid, cpu, tid)?; Some(&mut p.leased.get_mut(i)?.1) }',
+        'let pid = at(&LEASE, cpu).leased() as i64; let tid = at(&TID, cpu).load(Ordering::Relaxed); '
+        'let Some(mut g) = crate::linux_abi::dock::current(at(&OWNER, cpu).load(Ordering::Relaxed)).try_lock() '
+        'else { at(&MISS, 4).fetch_add(1 << 16, Ordering::Relaxed); return None; }; '
+        'let p = g.as_mut()?; let pending = p.sig_pending; '
+        'let t = mask_target(p, pid, cpu, tid)?; let old = t.sig_blocked; '
         'let Some(new) = super::root_drain::leased_mask( old, how, s, pending, t.sig_pending, '
         'crate::signal::UNBLOCKABLE, ) else { at(&MISS, 4).fetch_add(1 << 32, Ordering::Relaxed); '
         'return None; }; if oset != 0 { hal::uaccess::copy_to_user(oset, &old.to_le_bytes()).ok()?; } '
@@ -83,6 +88,9 @@ if freeze.count('if !lease::recall_parked(&mut s, pid) { return SyscallAction::R
 if not confined(lease):
     raise SystemExit('review scheduler handback confinement')
 for old, new in (
+    ('record_index(&p.leased, p.pid, pid, cpu, tid)', 'record_index(&p.leased, pid, pid, cpu, tid)'),
+    ('Some(&mut p.leased.get_mut(i)?.1)', 'Some(&mut p.leased.get_mut(0)?.1)'),
+    ('let t = mask_target(p, pid, cpu, tid)?;', 'let t = mask_target(p, pid, cpu, 0)?;'),
     ('old, how, s, pending, t.sig_pending,', 'old, how, s, pending, pending,'),
     ('copy_to_user(oset, &old.to_le_bytes()).ok()?;', 'copy_to_user(oset, &new.to_le_bytes()).ok()?;'),
     ('t.sig_blocked = new;', 't.sig_pending = new;'),
@@ -103,7 +111,7 @@ for old, new in (
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 17 adapter mutations')
+print('Handback confinement: rejected 20 adapter mutations')
 for clause, count in (
     ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig); }', 1),
     ('super::root_drain::take_record(leased, owner, pid, cpu, tid)', 1),
