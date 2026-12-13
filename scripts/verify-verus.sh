@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/kstack.rs|crates/hal/src/kstack.rs|pub(crate) const GUARDS_PER_AP: usize = 1 + 6 + 3;|pub(crate) const GUARDS_PER_AP: usize = 1 + 6 + 1;|AP guard capacity omits late registrations"
+  "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|if rva as u64 + 8 > size_of_image as u64 {|if rva as u64 + 8 >= size_of_image as u64 {|DIR64 rejects last valid slot"
+  "crates/hal/verus/mitigation_policy.rs|crates/hal/src/mitigation_policy.rs|pub const ARCH_CAP_TAA_NO: u64 = 1 << 8;|pub const ARCH_CAP_TAA_NO: u64 = 1 << 7;|wrong immunity bit suppresses VERW"
   "crates/hal/verus/session_step.rs|crates/hal/src/session_step.rs|raw > 0xffff_ffff_ffff {|raw >= 0xffff_ffff_ffff {|dispatch drops last valid tenant"
   "crates/hal/verus/session_step.rs|crates/hal/src/session_step.rs|        Some(raw)|        Some(1)|dispatch aliases every task to boot tenant"
   "crates/hal/verus/xstate_plan.rs|crates/hal/src/xstate_plan.rs|if d2_eax != 256 {|if d2_eax > 256 {|truncated YMM component admitted"
