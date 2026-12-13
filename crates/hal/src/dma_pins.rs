@@ -70,6 +70,78 @@ pub open spec fn holds(s: Seq<DmaPin>, a: u64) -> (nat, bool) {
     } else { (0, false) }
 }
 
+pub open spec fn drop_event(r: Unpin) -> Option<bool> { Some(r == (Unpin::Released { deferred: true })) }
+/// One serialized bucket call, projected onto an already deferred frame.
+/// None denotes pin or defer; Some records an unpin and its retry bit.
+pub open spec fn drain_step(s: Seq<DmaPin>, n: Seq<DmaPin>, a: u64,
+    addr: u64, drop: Option<bool>) -> bool {
+    let old = holds(s, a);
+    let new = holds(n, a);
+    old.1 ==> (if addr != a || drop is None {
+        new == old
+    } else {
+        new.0 + 1 == old.0 && new.1 == (old.0 > 1) && drop == Some(old.0 == 1)
+    })
+}
+
+/// Count all matching unpin calls, not just ones reported successful.
+pub open spec fn drops(ops: Seq<(u64, Option<bool>)>, a: u64) -> nat
+    decreases ops.len(),
+{
+    if ops.len() == 0 { 0 } else {
+        drops(ops.drop_first(), a) + if ops[0].0 == a && ops[0].1 is Some { 1nat } else { 0nat }
+    }
+}
+
+/// Any prefix short of the last unpin retains the original deferred owner.
+/// This concerns the pin table only; callers must serialize bucket operations.
+pub proof fn draining_prefix(states: Seq<Seq<DmaPin>>, ops: Seq<(u64, Option<bool>)>, a: u64)
+    requires
+        states.len() == ops.len() + 1,
+        holds(states[0], a).1, drops(ops, a) < holds(states[0], a).0,
+        forall|i: int| 0 <= i < ops.len() ==> drain_step(states[i], states[i+1], a, ops[i].0, ops[i].1),
+    ensures
+        holds(states.last(), a).1, pinned(states.last(), a),
+        holds(states.last(), a).0 + drops(ops, a) == holds(states[0], a).0,
+        forall|i: int| 0 <= i < ops.len() && ops[i].0 == a ==> ops[i].1 != Some(true),
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        assert(drain_step(states[0], states[1], a, ops[0].0, ops[0].1));
+        let tail = ops.drop_first();
+        let rest = states.drop_first();
+        assert forall|i: int| 0 <= i < tail.len() implies
+            drain_step(rest[i], rest[i+1], a, tail[i].0, tail[i].1) by {
+            assert(drain_step(states[i+1], states[i+2], a, ops[i+1].0, ops[i+1].1));
+        }
+        draining_prefix(rest, tail, a);
+        assert(rest.last() == states.last());
+        assert forall|i: int| 0 <= i < ops.len() && ops[i].0 == a implies ops[i].1 != Some(true) by {
+            if i > 0 { assert(tail[i-1] == ops[i]); }
+        }
+    } else { assert(states.last() == states[0]); }
+}
+
+/// Stop at the matching last unpin. Beyond that point a fresh frame
+/// lifetime may start, so no assertion is made about later operations.
+pub proof fn draining_final(states: Seq<Seq<DmaPin>>, ops: Seq<(u64, Option<bool>)>,
+    a: u64, end: Seq<DmaPin>, result: Unpin)
+    requires
+        states.len() == ops.len() + 1,
+        holds(states[0], a).1, drops(ops, a) + 1 == holds(states[0], a).0,
+        forall|i: int| 0 <= i < ops.len() ==> drain_step(states[i], states[i+1], a, ops[i].0, ops[i].1),
+        drain_step(states.last(), end, a, a, drop_event(result)),
+    ensures
+        forall|i: int| 0 <= i < ops.len() && ops[i].0 == a ==> ops[i].1 != Some(true),
+        result == (Unpin::Released { deferred: true }), !pinned(end, a),
+{
+    draining_prefix(states, ops, a);
+    if pinned(end, a) {
+        let i = choose|i: int| 0 <= i < end.len() && live_for(end, i, a);
+        assert(holds(end, a).0 == end[i].count as nat);
+    }
+}
+
 proof fn holds_at(s: Seq<DmaPin>, hw: int, i: int, a: u64)
     requires wf(s, hw), 0 <= i < s.len(), live_for(s, i, a),
     ensures holds(s, a) == (s[i].count as nat, s[i].free_deferred),
@@ -434,6 +506,7 @@ pub fn find_b(pins: &[DmaPin], hw: usize, buckets: &[u16], addr: u64) -> Option<
         forall|a: u64| a != addr ==> holds(final(pins)@, a) == holds(old(pins)@, a),
         holds(final(pins)@, addr).0 == holds(old(pins)@, addr).0 + (if r == Pin::Refused { 0nat } else { 1nat }),
         holds(final(pins)@, addr).1 == holds(old(pins)@, addr).1,
+        forall|a: u64| #[trigger] drain_step(old(pins)@, final(pins)@, a, addr, None),
 ))]
 pub fn pin_b(pins: &mut [DmaPin], hw: &mut usize, buckets: &mut [u16], addr: u64) -> Pin {
     let r = pin(pins, hw, addr);
@@ -508,6 +581,7 @@ pub fn pin_b(pins: &mut [DmaPin], hw: &mut usize, buckets: &mut [u16], addr: u64
         forall|a: u64| a != addr ==> holds(final(pins)@, a) == holds(old(pins)@, a),
         holds(final(pins)@, addr).0 + (if r == Unpin::NotPinned { 0nat } else { 1nat }) == holds(old(pins)@, addr).0,
         holds(final(pins)@, addr).1 == (r == Unpin::Held && holds(old(pins)@, addr).1),
+        forall|a: u64| #[trigger] drain_step(old(pins)@, final(pins)@, a, addr, drop_event(r)),
 ))]
 pub fn unpin_b(pins: &mut [DmaPin], hw: usize, buckets: &mut [u16], addr: u64) -> Unpin {
     let r = unpin(pins, hw, addr);
@@ -572,6 +646,7 @@ pub fn unpin_b(pins: &mut [DmaPin], hw: usize, buckets: &mut [u16], addr: u64) -
         forall|a: u64| pinned(final(pins)@, a) <==> pinned(old(pins)@, a),
         forall|a: u64| a != addr ==> holds(final(pins)@, a) == holds(old(pins)@, a),
         holds(final(pins)@, addr) == (holds(old(pins)@, addr).0, r),
+        forall|a: u64| #[trigger] drain_step(old(pins)@, final(pins)@, a, addr, None),
 ))]
 pub fn defer_free_b(pins: &mut [DmaPin], hw: usize, buckets: &[u16], addr: u64) -> bool {
     let _ = buckets; // the invariant's witness: unchanged by a deferral
