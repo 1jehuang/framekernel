@@ -1,5 +1,6 @@
 """Synthetic records only. Never emit a release decision or modify candidate evidence."""
 from copy import deepcopy
+from itertools import product
 import json
 from pathlib import Path
 import runpy
@@ -48,6 +49,35 @@ class Review(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             self.check(data)
+
+    def test_vote_truth_table(self):
+        # The four rows and two roles in ScopeReview.complete_iff, holding
+        # the other metadata fixed. No successful check grants admission.
+        votes = [row[role] for row in self.data['exclusions'].values()
+                 for role in ('owner', 'reviewer')]
+        self.assertEqual(len(votes), 8)
+        for decisions in product(('pending', 'refuse', 'accept'), repeat=8):
+            for vote, decision in zip(votes, decisions):
+                vote['decision'] = decision
+            if decisions == ('accept',) * 8:
+                self.check(self.data)
+            else:
+                with self.assertRaises(ValueError, msg=str(decisions)):
+                    self.check(self.data)
+            self.assertEqual(self.data['admission'], 'closed')
+
+    def test_visible_evidence_required(self):
+        row = next(iter(self.data['exclusions'].values()))
+        for container, field in [(row, 'evidence'), (row, 'exposure'),
+                                 (row['owner'], 'reference'), (row['reviewer'], 'reference'),
+                                 (self.data['charge_domain'], 'test_reference'),
+                                 (self.data['charge_domain'], 'enforcement')]:
+            old = container[field]
+            for value in ('\u200b', 'ＰＥＮＤＩＮＧ', 'T\u200bBD'):
+                container[field] = value
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    self.check(self.data)
+            container[field] = old
 
     def test_policy_requires_evidence(self):
         for change in (dict(reuse='unknown'), dict(enforcement=''), dict(test_reference='Pending')):

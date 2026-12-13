@@ -84,8 +84,14 @@ def check_review(data, template):
                 raise ValueError('missing or unexpected review fields')
             for key, child in expected.items():
                 check_fields(value[key], child)
-        elif not isinstance(value, str) or value.strip().casefold() in ('', 'pending', 'tbd'):
+        elif not isinstance(value, str):
             raise ValueError('incomplete review')
+        else:
+            # Check the visible text, without rewriting identifiers or URLs.
+            text = unicodedata.normalize('NFKC', value).casefold()
+            visible = ''.join(c for c in text if not unicodedata.category(c).startswith('C'))
+            if visible.strip() in ('', 'pending', 'tbd'):
+                raise ValueError('incomplete review')
     check_fields(data, template)
     if data['pin_sha256'] != template['pin_sha256'] or data['admission'] != 'closed':
         raise ValueError('review does not match closed candidate')
