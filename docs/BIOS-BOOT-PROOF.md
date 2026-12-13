@@ -55,6 +55,14 @@ the linked Lean certificate and corrupt-image controls separately:
 * VT-d SHA-256 `7c88e191b367b2e0b5eeefa018266d298b734fd9039c1cd8ff47f3e26d037d5c`
 * AMD-Vi SHA-256 `dd34f4e70619c3d96fe7acb904f919b2bea66b9b187a7b89afb8f9bc7c412e03`
 
+**Single-disk replay (2026-12-13 UTC):** `scripts/verify-bios-dma-revision.sh 4231d629`
+checked the same BIOS disk before and after all three boots. Its embedded ELF
+had SHA-256 `1583f7f8995a8269e30b3ed5582829f77c5d31ff3f01ed9361e0d38c89760c94`.
+VT-d matched the requester, page and direction. AMD-Vi matched the requester
+and I/O page fault code only. Without either remapper, the kernel refused
+bus mastering at e1000 initialization. Separate UEFI boots of this revision
+passed both translation checks; they did not use the BIOS disk.
+
 ## What remains trusted
 
 The restricted x86 instruction semantics and their encodings are reviewed models, not a verified implementation of the complete x86 decoder. The ELF reader, GRUB loading the correct bytes and clearing BSS, and the processor/MMU behaving according to the modeled rules are trusted. Entry requires flat protected-mode CPL0 segments, appropriate control state, A20, supported features and address width, usable writable/nonaliasing scratch and stack, and no interfering interrupts, DMA or other writers. Code, descriptor and stack accesses must be physically supported. Hardware descriptor side effects, caches, faults, arbitrary asynchronous events and the body/validity of the Multiboot information structure are outside the theorem. QEMU boots exercise this boundary; they do not certify AWS hardware or the rest of the boot chain.
