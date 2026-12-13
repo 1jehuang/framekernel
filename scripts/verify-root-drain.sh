@@ -29,6 +29,15 @@ for clause, count in (
 ):
     if lease.count(clause) != count:
         raise SystemExit('review lease ownership adapter: ' + clause)
+handshake = ' '.join(Path('crates/kernel/src/lease_handshake.rs').read_text().split())
+for text, clause in (
+    (handshake, 'self.held.store(pml4, Ordering::Release); self.pid.store(pid, Ordering::Release);'),
+    (handshake, 'pub fn leased(&self) -> u64 { self.pid.load(Ordering::Acquire) }'),
+    (lease, 'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);'),
+    (lease, 'let pid = at(&LEASE, cpu).leased() as i64; if pid == 0 { return false; } let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed); let epoch = at(&EPOCH, cpu).load(Ordering::Relaxed); let tid = at(&TID, cpu).load(Ordering::Relaxed);'),
+):
+    if text.count(clause) != 1:
+        raise SystemExit('review same-AP publication adapter: ' + clause)
 PY
 scripts/verify-verus.sh --roots crates/kernel/verus/root_drain.rs
 cd proofs/lean
@@ -49,12 +58,14 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+lake build RkProofs.LeaseTso RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 audit=$(lake env lean --stdin <<'LEAN'
+import RkProofs.LeaseTso
 import RkProofs.HandbackNative
 import RkProofs.FormMigration
 import RkProofs.FormRecall
 #print axioms FormLang.Experiments.LeaseRecall.nativeRecall
+#print axioms LeaseTso.sample
 #print axioms RootDrain.reassigned
 #print axioms LeaseMigration.delayed_after_moves
 #print axioms LeaseMigration.returned_after_moves
@@ -62,6 +73,15 @@ import RkProofs.FormRecall
 #print axioms FormLang.Experiments.LeaseHandback.decoded
 LEAN
 )
+grep -Fx "'LeaseTso.sample' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+for rewrite in 's/y ≠ x →/True →/' 's/m x = n x →/True →/'; do
+    if out=$(sed "$rewrite" RkProofs/LeaseTso.lean | lake env lean --stdin 2>&1); then
+        echo "TSO overwrite survived: $rewrite" >&2
+        exit 1
+    fi
+    grep -q 'unsolved goals' <<<"$out" || { echo "$out"; exit 1; }
+    echo "TSO rejected overwrite: $rewrite"
+done
 grep -Fx "'RootDrain.reassigned' depends on axioms: [propext, Quot.sound]" <<<"$audit" || { echo "$audit"; exit 1; }
 if out=$(sed 's/decide (result assignment = 1)/true/' RkProofs/LeaseLifetime.lean | lake env lean --stdin 2>&1); then
     echo 'assignment bypass survived' >&2
