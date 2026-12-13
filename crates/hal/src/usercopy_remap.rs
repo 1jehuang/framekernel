@@ -208,6 +208,39 @@ pub proof fn lemma_span_owned(m: Set<u64>, fr: Set<u64>, o: Set<u64>, evs: Seq<E
 }
 
 
+/// Preserve the original walk across any valid continuation of this pin.
+/// A state invariant alone would allow Unmap to silently shrink `walked`
+/// and thus forget a translation the copier may still have cached.
+pub proof fn lemma_pin_continuation(s: St, evs: Seq<Ev>)
+    requires
+        inv(s), s.pinned, valid(s, evs),
+        !evs.contains(Ev::PinEnd),
+    ensures ({
+        let t = run(s, evs);
+        inv(t) && t.pinned && t.walked == s.walked &&
+        forall|f: u64| #[trigger] s.walked.contains(f) ==>
+            !enabled(t, Ev::Release(f)) && !enabled(t, Ev::Reissue(f))
+            && !t.free.contains(f) && !t.other.contains(f)
+    }),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        let pre = evs.drop_last();
+        assert(evs.last() != Ev::PinEnd) by {
+            assert(evs[evs.len() - 1] == evs.last());
+        }
+        assert(!pre.contains(Ev::PinEnd)) by {
+            assert forall|i: int| 0 <= i < pre.len() implies pre[i] != Ev::PinEnd by {
+                assert(pre[i] == evs[i]);
+            }
+        }
+        lemma_pin_continuation(s, pre);
+        let before = run(s, pre);
+        lemma_step(before, evs.last());
+        assert(run(s, evs).walked == before.walked);
+    }
+}
+
 /// Production refinement of `Ev::Ack`'s enabling condition. The copier CPU
 /// `me` (a real CPU, `me < max`) answers a shootdown only through
 /// `tlb_pin::may_answer` on its slot counter `pins[me]`, and its open pins
