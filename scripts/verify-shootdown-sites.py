@@ -114,7 +114,7 @@ BODIES = [
      [r"let me = crate::tlb_pin::pin_slot\(self_index\(\), MAX_CPUS\);\s*PINNED\[me\]\.fetch_add\(1, Ordering::AcqRel\);\s*let r = f\(\);\s*PINNED\[me\]\.fetch_sub\(1, Ordering::AcqRel\);"]),
     (TLB, None, "service_pending", [r"if w\.pending\(\) && !w\.pinned\(\) \{\s*respond_timed\(me\);"]),
     (TLB, None, "respond_timed", [r"respond\(&mut X86Responder, me\);"]),
-    (PROTO, None, "respond", [r"let g = r\.read_gen\(\);\s*r\.flush_all\(\);\s*r\.ack\(cpu, crate::tlb_ack::after_publish\(g\)\);"]),
+    (ACK, None, "respond", [r"let g = r\.read_gen\(\);\s*r\.flush_all\(\);\s*r\.ack\(cpu, after_publish\(g\)\);"]),
 ]
 FLUSH_ENTRIES = ["flush_page_scoped", "flush_page_root", "flush_root_cpus", "flush_all_cpus_scoped"]
 IMPLS = {"Initiator": {"X86"}, "Responder": {"X86Responder"}}
@@ -283,7 +283,7 @@ MUTANTS = [
      TLB, "    flush_page_targets(0, user_only, 0, Kind::Full)\n",
      "    let _ = flush_page_targets(0, user_only, 0, Kind::Full);\n    true\n"),
     ("respond acks a re-read generation",
-     PROTO, "    r.ack(cpu, crate::tlb_ack::after_publish(g));", "    r.ack(cpu, crate::tlb_ack::after_publish(r.read_gen()));"),
+     ACK, "    r.ack(cpu, after_publish(g));", "    let late = r.read_gen(); r.ack(cpu, after_publish(late));"),
     ("raw ACK cell written outside GenCells",
      TLB, "pub fn stale_possible() -> bool {\n", "pub fn stale_possible() -> bool {\n    ACK[0].store(u64::MAX, Ordering::Release);\n"),
 ]

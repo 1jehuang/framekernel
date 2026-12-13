@@ -79,7 +79,7 @@ impl Initiator for Init<'_> {
 struct Resp<'a>(&'a Machine);
 
 impl Responder for Resp<'_> {
-    fn read_gen(&self) -> u64 {
+    fn read_gen(&mut self) -> u64 {
         self.0.cells().read()
     }
     fn flush_all(&mut self) {

@@ -29,7 +29,7 @@ impl Waiter for Pair {
     }
 }
 impl Responder for Pair {
-    fn read_gen(&self) -> u64 {
+    fn read_gen(&mut self) -> u64 {
         self.req
     }
     fn flush_all(&mut self) {

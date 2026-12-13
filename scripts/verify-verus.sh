@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|r.flush_all();|let _ = g;|responder omits full invalidation"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|r.ack(cpu, after_publish(g));|let late = r.read_gen(); r.ack(cpu, after_publish(late));|responder samples again after invalidation"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|r.ack(cpu, after_publish(g));|r.ack(0, after_publish(g));|responder credits another CPU"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|[assigned, serial, saved, reply, thread, tid]|[assigned, serial, saved, saved, thread, tid]|assignment call loses reply PID"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|[active, epoch, saved, reply, thread, tid]|[active, epoch, saved, reply, tid, thread]|lifetime call swaps thread arguments"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|record_pid == pid && record_cpu == cpu|record_cpu == cpu|lease restore ignores process identity"

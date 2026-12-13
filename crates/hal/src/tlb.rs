@@ -455,7 +455,7 @@ impl Initiator for X86 {
 struct X86Responder;
 
 impl Responder for X86Responder {
-    fn read_gen(&self) -> u64 {
+    fn read_gen(&mut self) -> u64 {
         GEN.read()
     }
     fn flush_all(&mut self) {
@@ -1261,7 +1261,7 @@ mod proofs {
     }
 
     impl Responder for Model {
-        fn read_gen(&self) -> u64 {
+        fn read_gen(&mut self) -> u64 {
             self.req
         }
         fn flush_all(&mut self) {
@@ -1622,7 +1622,7 @@ mod tso_proofs {
     }
 
     impl Responder for Tso {
-        fn read_gen(&self) -> u64 {
+        fn read_gen(&mut self) -> u64 {
             self.load(self.cur, REQ)
         }
         fn flush_all(&mut self) {
@@ -2221,7 +2221,7 @@ mod range_flush_tests {
             acked: Option<(usize, u64)>,
         }
         impl Responder for Rec {
-            fn read_gen(&self) -> u64 {
+            fn read_gen(&mut self) -> u64 {
                 self.generation_
             }
             fn flush_all(&mut self) {
@@ -2252,7 +2252,7 @@ mod range_flush_tests {
             credited: Option<u64>,
         }
         impl Responder for LateResponder {
-            fn read_gen(&self) -> u64 {
+            fn read_gen(&mut self) -> u64 {
                 self.published
             }
             fn flush_all(&mut self) {

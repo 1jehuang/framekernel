@@ -66,6 +66,46 @@ verus! {
 pub enum Ev { Flush(u64), Publish(u64), Ipi(usize) }
 } // verus!
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub enum Response { Sample(u64), Flush, Ack(usize, u64) }
+}
+
+/// Actions of this responder instance only. Other instances can interleave;
+/// a hook records its own action, not a stable global generation.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub trait Responder {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        uninterp spec fn actions(&self) -> Seq<Response>;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(g => ensures
+        final(self).actions() == old(self).actions().push(Response::Sample(g)),
+    ))]
+    fn read_gen(&mut self) -> u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).actions() == old(self).actions().push(Response::Flush),
+    ))]
+    fn flush_all(&mut self);
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).actions() == old(self).actions().push(Response::Ack(cpu, generation)),
+    ))]
+    fn ack(&mut self, cpu: usize, generation: u64);
+}
+
+/// Both polling and IPI paths must acknowledge precisely the pre-flush sample.
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures
+    exists|g: u64| final(r).actions() == old(r).actions().push(Response::Sample(g))
+        .push(Response::Flush).push(Response::Ack(cpu, g)),
+))]
+pub fn respond<R: Responder>(r: &mut R, cpu: usize) {
+    let g = r.read_gen();
+    r.flush_all();
+    r.ack(cpu, after_publish(g));
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(r.actions().last() == Response::Ack(cpu, g)); }
+}
+
 /// Initiator-side platform hooks. Production: `tlb::X86`. Kani, Loom and
 /// Shuttle: CPU/TLB models. Specs: the initiator's own actions append to a
 /// ghost log; `acked(c)` returns a value `ACK[c]` held at some instant after

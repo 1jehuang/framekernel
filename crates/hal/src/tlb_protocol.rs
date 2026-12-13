@@ -12,12 +12,7 @@ pub const ROOT_SLOTS: usize = 4;
 /// Production: [`X86`]. Kani: a CPU/TLB model.
 pub use crate::tlb_ack::Initiator;
 
-/// Responder-side platform hooks (runs in the IPI handler).
-pub trait Responder {
-    fn read_gen(&self) -> u64;
-    fn flush_all(&mut self);
-    fn ack(&mut self, cpu: usize, generation: u64);
-}
+pub use crate::tlb_ack::{Responder, respond};
 
 /// Invalidate `va` on every CPU: the Verus-proved [`crate::tlb_ack::shootdown`]
 /// (returns `true` only after every other target acknowledged a generation
@@ -60,13 +55,6 @@ pub fn acquire_step<W: Waiter>(w: &mut W) -> Wait {
         w.answer();
     }
     Wait::Retry
-}
-
-/// IPI handler body: flush everything, then acknowledge.
-pub fn respond<R: Responder>(r: &mut R, cpu: usize) {
-    let g = r.read_gen();
-    r.flush_all();
-    r.ack(cpu, crate::tlb_ack::after_publish(g));
 }
 
 /// Per-CPU root set protocol, shared by production ([`CpuRoots`]) and the
