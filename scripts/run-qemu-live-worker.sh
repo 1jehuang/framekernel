@@ -101,7 +101,7 @@ elif [[ ${LIVE_TRANSPORT:-internal} == host ]]; then
     -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$D/absent.fd" \
     -drive format=raw,file=fat:rw:"$D/esp" -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -no-reboot > "$D/missing-quota.log" 2>&1 || missing_rc=$?
-  if [[ $missing_rc != 35 ]] || ! grep -Fq 'UEFI handoff failed: RkMemMax required' "$D/missing-quota.log"; then
+  if [[ $missing_rc != 35 ]] || ! python3 scripts/check-live-worker-boot.py refused "$D/missing-quota.log"; then
     tail -20 "$D/missing-quota.log" >&2
     exit 1
   fi
@@ -125,9 +125,8 @@ scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine 
 check_efi
 if [[ ${LIVE_FORM_LEAF:-0} == 1 ]]; then grep -F "Form handback: SysV probe passed" "$D/serial.log"; fi
 if [[ $program == snap_host_worker ]]; then
-  grep -Eq 'IOMMU: VT-d unit 0 .* translating' "$D/serial.log"
-  grep -Fq "interrupt remapping on (" "$D/serial.log"
-  grep -Fq 'memcg launch quota: 131072 frames' "$D/serial.log"
+  python3 scripts/check-live-worker-boot.py protected "$D/serial.log"
+  python3 scripts/check-dma-ledger.py "$D/serial.log" --backend VT-d
   wait "$client" || { cat "$D/host.log"; exit 1; }
   python3 scripts/live-worker-host.py --check "$D/host.log" "$D/serial.log"
   cat "$D/host.log"
