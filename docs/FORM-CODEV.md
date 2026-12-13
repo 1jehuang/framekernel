@@ -236,3 +236,13 @@ assuming no publication or local translation after that flush. Peer
 translations can continue. The Verus and Lean gates run together, but the
 mapping from actual responder execution to this shared trace is still a
 refinement obligation; no automatic Verus-to-Lean extraction is claimed.
+
+On the Rust side, `tlb_ack::respond` now verifies the per-instance hook
+sequence `Sample(g), Flush, Ack(cpu, g)`. The executable `wants_ipi` proves
+that an unrestricted broadcast selects exactly the online CPUs before
+self-exclusion. For narrower scopes, skipping an online CPU requires a
+possible negative callback result for an enabled filter. Callback contracts
+are not snapshots: this does not establish stable membership while CPUs
+migrate between roots. The source gate checks the actual CPU indices, root,
+user scope and SeqCst loads; a host test checks lazy evaluation order across
+all 32 Boolean combinations.

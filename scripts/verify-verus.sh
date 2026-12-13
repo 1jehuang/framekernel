@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|    online && (!user_only|    true && (!user_only|IPI selects an offline CPU"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|!user_only \|\| user()|user_only \|\| user()|IPI inverts user scope"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|root == 0 \|\| holds()|root != 0 \|\| holds()|IPI drops unrestricted broadcast"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|r.flush_all();|let _ = g;|responder omits full invalidation"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|r.ack(cpu, after_publish(g));|let late = r.read_gen(); r.ack(cpu, after_publish(late));|responder samples again after invalidation"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|r.ack(cpu, after_publish(g));|r.ack(0, after_publish(g));|responder credits another CPU"

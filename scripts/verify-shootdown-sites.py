@@ -88,7 +88,9 @@ BODIES = [
     (PROTO, "impl rootset::Slots for RootCells<'_>", "get", [r"\A\s*self\.slots\[i\]\.load\(Ordering::SeqCst\)\s*\Z"]),
     (PROTO, "impl rootset::Slots for RootCells<'_>", "ovf", [r"\A\s*self\.ovf\.load\(Ordering::SeqCst\)\s*\Z"]),
     (TLB, "impl Initiator for X86", "is_target",
-     [r"wants_ipi\(\s*ONLINE\[cpu\]\.load", r"USER_CPU\[cpu\]\.load", r"rootset::holds\(&CpuRoots\(cpu\), self\.root\)"]),
+     [r"\A\s*wants_ipi\(\s*ONLINE\[cpu\]\.load\(Ordering::SeqCst\),\s*self\.user_only,\s*"
+      r"\|\| USER_CPU\[cpu\]\.load\(Ordering::SeqCst\),\s*self\.root,\s*"
+      r"\|\| rootset::holds\(&CpuRoots\(cpu\), self\.root\),\s*\)\s*\Z"]),
     (TLB, "impl Initiator for X86", "publish", [r"^\s*GEN\.publish\(generation\);\s*$"]),
     (TLB, "impl Initiator for X86", "acked", [r"^\s*GEN\.acked\(cpu\)\s*$"]),
     (TLB, "impl Initiator for X86", "cpus", [r"NCPUS\.load"]),
@@ -101,7 +103,7 @@ BODIES = [
         r"if k != 0 \{\s*hw::adopt_kernel_root\(k, BOOTSTRAP_ROOT\.load\(Ordering::Acquire\)\);\s*\}\s*"
         r"hw::flush_all\(\);\s*prune_roots\(self_index\(\)\);\s*\}\);" ]),
     (TLB, "impl Responder for X86Responder", "ack", [r"^\s*GEN\.ack\(cpu, generation\);\s*$"]),
-    (TLB, None, "wants_ipi", [r"online && \(!user_only \|\| user\(\)\) && \(root == 0 \|\| holds\(\)\)"]),
+    (ACK, None, "wants_ipi", [r"online && \(!user_only \|\| user\(\)\) && \(root == 0 \|\| holds\(\)\)"]),
     (TLB, None, "flush_page_targets",
      [r"let Some\(mut generation\) = w\.guard else \{\s*return false;\s*\};",
       r"let ok = crate::tlb_ack::shootdown_rounds\(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES\);",
@@ -243,6 +245,8 @@ MUTANTS = [
     ("flush_page_targets calls an unproved single round",
      TLB, "let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);",
      "let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);\n    let ok = ok || shootdown(&mut generation, &mut a, va, SPINS);"),
+    ("target user observation loses SC", TLB, "|| USER_CPU[cpu].load(Ordering::SeqCst),", "|| USER_CPU[cpu].load(Ordering::Acquire),"),
+    ("target substitutes root zero", TLB, "            self.root,\n            || rootset::holds", "            0,\n            || rootset::holds"),
     ("is_target ignores the root set (mm active set)",
      TLB, "            || rootset::holds(&CpuRoots(cpu), self.root),", "            || true,"),
     ("send_ipi targets a different CPU than logged",

@@ -387,21 +387,42 @@ pub struct X86 {
     root: u64,
 }
 
-/// H10/K-c target rule: a CPU gets a shootdown IPI iff it is online, may run
-/// user code (when user-scoped) and, for a root-scoped flush, may cache the
-/// root (`rootset::holds`). Kani `prove_ipi_count_equals_root_holders`: the
-/// production `shootdown` sends exactly one IPI to each such CPU other than
-/// the initiator and none to any other CPU.
-#[inline]
-fn wants_ipi(
-    online: bool,
-    user_only: bool,
-    user: impl FnOnce() -> bool,
-    root: u64,
-    holds: impl FnOnce() -> bool,
-) -> bool {
-    online && (!user_only || user()) && (root == 0 || holds())
+#[cfg(test)]
+#[test]
+fn recipient_scope_and_lazy_reads() {
+    for mask in 0..32 {
+        let online = mask & 1 != 0;
+        let scoped = mask & 2 != 0;
+        let user = mask & 4 != 0;
+        let specific = mask & 8 != 0;
+        let held = mask & 16 != 0;
+        let reads = core::cell::Cell::new(0);
+        let send = wants_ipi(
+            online,
+            scoped,
+            || {
+                reads.set(reads.get() * 10 + 1);
+                user
+            },
+            if specific { u64::MAX } else { 0 },
+            || {
+                reads.set(reads.get() * 10 + 2);
+                held
+            },
+        );
+        let eligible = online && (!scoped || user);
+        assert_eq!(send, eligible && (!specific || held));
+        let expected = match (online && scoped, eligible && specific) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (true, true) => 12,
+        };
+        assert_eq!(reads.get(), expected, "mask={mask}");
+    }
 }
+
+use crate::tlb_ack::wants_ipi;
 
 impl Initiator for X86 {
     fn cpus(&self) -> usize {

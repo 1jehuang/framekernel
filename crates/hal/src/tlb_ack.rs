@@ -40,6 +40,31 @@ pub fn next_generation(old_gen: u64) -> Option<u64> {
     }
 }
 
+/// H10/K-c target rule: a CPU gets a shootdown IPI iff it is online, may run
+/// user code (when user-scoped) and, for a root-scoped flush, may cache the
+/// root (`rootset::holds`). Kani `prove_ipi_count_equals_root_holders`: the
+/// production `shootdown` sends exactly one IPI to each such CPU other than
+/// the initiator and none to any other CPU.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(send =>
+    requires user.requires(()), holds.requires(()),
+    ensures
+        send ==> online && (!user_only || user.ensures((), true))
+            && (root == 0 || holds.ensures((), true)),
+        !send && online ==> (user_only && user.ensures((), false))
+            || (root != 0 && holds.ensures((), false)),
+        !user_only && root == 0 ==> send == online,
+))]
+pub(crate) fn wants_ipi<U: Fn() -> bool, H: Fn() -> bool>(
+    online: bool,
+    user_only: bool,
+    user: U,
+    root: u64,
+    holds: H,
+) -> bool {
+    online && (!user_only || user()) && (root == 0 || holds())
+}
+
 /// CPU `c` still holds up generation `g`: it is a target other than the
 /// initiator `me` and has not acknowledged `g`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
