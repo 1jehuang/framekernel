@@ -8,7 +8,7 @@
 //!   writable: a W request clears the leaf and reports `broken` (the caller
 //!   CoW-breaks it after the TLB ack), otherwise W stays clear;
 //! - a fork-CoW leaf never gets hardware W (the permission goes to
-//!   `FLAG_COW_W`) and stays marked `FLAG_COW`;
+//!   `FLAG_COW_W` exactly on W requests) and retains its generation;
 //! - a rewritten leaf keeps the frame, is live, and is exactly what
 //!   `checked_leaf_4k` admits plus admitted soft bits.
 
@@ -28,6 +28,8 @@ use super::pt_core::{lemma_consts, live};
     ensures
         r.1 == (e & (FLAG_SHARED | FLAG_SHM) == FLAG_SHARED && flags.0 & FLAG_WRITABLE != 0),
         r.1 ==> r.0 == 0,
+        r.0 != 0 && e & FLAG_COW != 0 ==> r.0 & COW_GEN_MASK == e & COW_GEN_MASK
+            && (r.0 & FLAG_COW_W != 0) == (flags.0 & FLAG_WRITABLE != 0),
         r.0 != 0 ==> r.0 & ADDR == e & ADDR && live(r.0),
         r.0 != 0 && e & (FLAG_SHARED | FLAG_SHM) == FLAG_SHARED ==> r.0 & FLAG_WRITABLE == 0,
         r.0 != 0 && e & FLAG_COW != 0 ==> r.0 & FLAG_WRITABLE == 0 && r.0 & FLAG_COW != 0,
@@ -73,6 +75,17 @@ pub(crate) fn protect_leaf(va: u64, e: u64, flags: PageFlags) -> (u64, bool) {
             proof! {
                 let f = fl.0;
                 let fr = e & ADDR;
+                // Neither the physical address nor admitted flags can supply
+                // generation bits or resurrect revoked logical write access.
+                assert(f & (FLAG_SHARED | COW_SOFT) == 0 && fr == e & ADDR
+                    && (l == fr | f || l == fr | f | 1u64)
+                    ==> (l | soft) & COW_GEN_MASK == soft & COW_GEN_MASK
+                        && (l | soft) & FLAG_COW_W == soft & FLAG_COW_W) by (bit_vector);
+                assert((soft == (e & (FLAG_COW | COW_GEN_MASK)) | 0
+                    || soft == (e & (FLAG_COW | COW_GEN_MASK)) | FLAG_COW_W)
+                    ==> soft & COW_GEN_MASK == e & COW_GEN_MASK) by (bit_vector);
+                assert(((e & (FLAG_COW | COW_GEN_MASK)) | 0) & FLAG_COW_W == 0
+                    && ((e & (FLAG_COW | COW_GEN_MASK)) | FLAG_COW_W) & FLAG_COW_W != 0) by (bit_vector);
                 assert(FLAG_WRITABLE == 2u64) by (bit_vector);
                 let g = flags.0;
                 assert((g & !2u64) & 2u64 == 0) by (bit_vector);
