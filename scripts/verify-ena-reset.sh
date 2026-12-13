@@ -74,3 +74,13 @@ if out=$(sed 's/slot.val \* 128 +/slot.val * 120 +/' "$model" | lean --stdin 2>&
 fi
 [[ $(grep -Fc 'error: omega could not prove the goal' <<<"$out") == 2 ]] || { echo "$out" >&2; exit 1; }
 echo 'ENA LLQ: rejected overlapping store stride'
+
+model=RkProofs/EnaDoorbell.lean
+audit=$({ cat "$model"; printf '\n#print axioms EnaDoorbell.byte_ranges_disjoint\n'; } | lean -DwarningAsError=true --stdin)
+grep -Fx "'EnaDoorbell.byte_ranges_disjoint' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+if out=$(sed 's/i.val < 4/i.val < 3/' "$model" | lean --stdin 2>&1); then
+    echo 'ENA RX head alias survived' >&2
+    exit 1
+fi
+grep -Fq 'error: omega could not prove the goal' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'ENA doorbells: rejected missing RX head separation'

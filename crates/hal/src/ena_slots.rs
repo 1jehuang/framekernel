@@ -194,6 +194,39 @@ pub const fn doorbell_offset_admitted(offset: usize) -> bool {
     offset.is_multiple_of(4) && offset >= 0x1000 && offset <= ENA_DOORBELL_WINDOW - 4
 }
 
+/// After window validation: TX/RX tails, TX/RX heads, TX/RX interrupt unmask.
+/// Zero disables an optional register. Only the two identical unmask writes
+/// may share an address; a queue counter must never alias another role.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (forall|a: int, b: int| 0 <= a < 4 && a < b < 6 ==>
+        d[a] == 0 || d[a] != d[b]),
+))]
+pub(crate) fn separate_doorbells(d: [u32; 6]) -> bool {
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        i <= 4,
+        forall|a: int, b: int| 0 <= a < i && a < b < 6 ==> d[a] == 0 || d[a] != d[b],
+        decreases 4 - i,
+    ))]
+    while i < 4 {
+        let mut j = i + 1;
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+            i < 4, i < j <= 6,
+            forall|b: int| i < b < j ==> d[i as int] == 0 || d[i as int] != d[b],
+            decreases 6 - j,
+        ))]
+        while j < 6 {
+            if d[i] != 0 && d[i] == d[j] {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Byte offset of I/O ring slot `counter` for `entry` sized descriptors (`depth` entries).
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]

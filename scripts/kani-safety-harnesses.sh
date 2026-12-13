@@ -18,6 +18,8 @@ KERNEL=(
   prove_spawn_attempt_conserves_every_path
 )
 HAL=(
+  prove_ena_doorbell_admission
+  prove_ena_doorbell_byte_separation
   prove_nvme_claim_peer_bits
   prove_msix_enable_only_sets_enable_and_mask
   prove_msix_unmask_preserves_enable

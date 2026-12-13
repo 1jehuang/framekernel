@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|while i < 4 {|while i < 3 {|ENA skips RX head alias check"
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|while j < 6 {|while j < 5 {|ENA skips RX interrupt alias check"
+  "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|if d[i] != 0 \&\& d[i] == d[j]|if d[i] == d[j]|ENA rejects unused optional doorbells"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|bus as usize * 256|bus as usize * 128|NVMe aliases adjacent buses"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|let shift = (id % 64)|let shift = (id % 32)|NVMe aliases sibling claim bits"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|dev >= 32|dev > 32|NVMe malformed device spills into bus"

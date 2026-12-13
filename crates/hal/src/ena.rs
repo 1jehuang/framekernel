@@ -1595,6 +1595,17 @@ impl Ena {
             }
         }
 
+        if !slots::separate_doorbells([
+            nic.tx_db,
+            nic.rx_db,
+            nic.tx_cq_head_db,
+            nic.rx_cq_head_db,
+            nic.tx_cq_unmask,
+            nic.rx_cq_unmask,
+        ]) {
+            return Err("ENA overlapping queue doorbells");
+        }
+
         // Post every RX buffer but one (keeps tail != head + depth).
         for _ in 0..ENA_RING_DEPTH - 1 {
             nic.post_rx(None);
@@ -2642,6 +2653,30 @@ mod tests {
     }
 
     #[test]
+    fn doorbell_roles_only_allow_shared_unmask() {
+        let distinct = [0x1000, 0x1004, 0x1008, 0x100c, 0x1010, 0x1014];
+        for enabled in 0..16 {
+            let mut offsets = distinct;
+            for i in 2..6 {
+                if enabled & (1 << (i - 2)) == 0 {
+                    offsets[i] = 0;
+                }
+            }
+            assert!(slots::separate_doorbells(offsets));
+            for i in 0..6 {
+                for j in i + 1..6 {
+                    let mut conflicting = offsets;
+                    conflicting[j] = conflicting[i];
+                    assert_eq!(
+                        slots::separate_doorbells(conflicting),
+                        i == 4 || offsets[i] == 0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn doorbell_admission_and_slot_offsets() {
         for bad in [
             0,
@@ -2969,6 +3004,21 @@ mod proofs {
         let off: usize = kani::any();
         if doorbell_offset_admitted(off) {
             assert!(off >= 0x1000 && off % 4 == 0 && off + 4 <= ENA_DOORBELL_WINDOW);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_ena_doorbell_byte_separation() {
+        let layout: [u32; 6] = kani::any();
+        let a: usize = kani::any();
+        let b: usize = kani::any();
+        kani::assume(a < b && b < 6 && a < 4);
+        let left = layout[a] as usize;
+        let right = layout[b] as usize;
+        kani::assume(doorbell_offset_admitted(left) && doorbell_offset_admitted(right));
+        if slots::separate_doorbells(layout) {
+            assert!(left + 4 <= right || right + 4 <= left);
         }
     }
 

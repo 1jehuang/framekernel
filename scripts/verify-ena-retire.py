@@ -16,6 +16,44 @@ RINGS = ('aq', 'acq', 'aenq', 'tx_sq', 'tx_cq', 'rx_sq', 'rx_cq', 'mmio_resp')
 AUX = ('host', 'rss_get', 'rss_set', 'probe')
 
 CONTRACTS = {
+    'doorbell validation before RX publication': '''nic.rx_db = parse_create_sq_resp(&c).1;
+        nic.rx_cq_head_db = rx_cq_db;
+        // Device-provided doorbell offsets are untrusted: admit them before any MMIO.
+        for db in [nic.tx_db, nic.rx_db] {
+            if !doorbell_offset_admitted(db as usize) {
+                return Err("ENA SQ doorbell offset outside admitted window");
+            }
+        }
+        for db in [
+            &mut nic.tx_cq_head_db,
+            &mut nic.rx_cq_head_db,
+            &mut nic.tx_cq_unmask,
+            &mut nic.rx_cq_unmask,
+        ] {
+            if *db != 0 && !doorbell_offset_admitted(*db as usize) {
+                *db = 0; // optional register: ignore rather than write out of window
+            }
+        }
+
+        if !slots::separate_doorbells([
+            nic.tx_db,
+            nic.rx_db,
+            nic.tx_cq_head_db,
+            nic.rx_cq_head_db,
+            nic.tx_cq_unmask,
+            nic.rx_cq_unmask,
+        ]) {
+            return Err("ENA overlapping queue doorbells");
+        }
+
+        // Post every RX buffer but one (keeps tail != head + depth).
+        for _ in 0..ENA_RING_DEPTH - 1 {
+            nic.post_rx(None);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        nic.wr(nic.rx_db as usize, nic.rx_tail.counter as u32);
+        Ok(nic)
+    }''',
     'endpoint identity': '''pub struct EnaInfo {
     pci: PciDevice,
     pub bar0: u64,
@@ -385,6 +423,11 @@ def check(source):
 
 
 def mutants():
+    yield 'if !slots::separate_doorbells([', 'if false && !slots::separate_doorbells(['
+    yield 'nic.rx_cq_unmask,\n        ])', '0,\n        ])'
+    yield 'nic.rx_cq_head_db,\n            nic.tx_cq_unmask', '0,\n            nic.tx_cq_unmask'
+    yield 'for db in [nic.tx_db, nic.rx_db]', 'for db in [nic.tx_db, nic.tx_db]'
+    yield 'if *db != 0 && !doorbell_offset_admitted', 'if false && !doorbell_offset_admitted'
     yield '    pci: PciDevice,', '    pub pci: PciDevice,'
     yield 'n >= 2)', 'n >= 1)'
     yield 'n == count)', 'n <= count)'
