@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|charge_step(0, idle, kernel)|charge_step(0, 0, kernel)|raw CPU billing includes idle time"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if current == 0 \|\| current == u64::MAX {|if current == u64::MAX {|scheduler issues idle serial"
   "crates/hal/verus/spinlock_plan.rs|crates/hal/src/spinlock_plan.rs|pc: s.pc.insert(t, Pc::Window)|pc: s.pc.insert(t, Pc::Idle)|temporary unlock loses guard identity"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|    owner != cpu && saved != candidate|    owner != cpu|lease admission duplicates thread"

@@ -517,6 +517,23 @@ pub const fn charge_step(acc: u64, since: u64, now: u64) -> u64 {
     }
 }
 
+/// Raw cycle sample before monotone reporting. An earlier clock reading
+/// contributes no wall time; idle may precede the enclosing syscall charge.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.0 == if now as int > start as int + kernel as int {
+            now as int - start as int - kernel as int
+        } else { 0int },
+        r.1 == if kernel > idle { kernel as int - idle as int } else { 0int },
+        r.0 as int + r.1 as int <= u64::MAX,
+))]
+pub fn raw_cycles(start: u64, now: u64, kernel: u64, idle: u64) -> (u64, u64) {
+    let wall = charge_step(0, start, now);
+    (charge_step(0, kernel, wall), charge_step(0, idle, kernel))
+}
+
 /// Exit of a task, decided per CPU (`runq::RunQueue::retire`): on the CPU
 /// running it (`here`), charge its final interval and idle the CPU; on any
 /// other CPU, nothing. Without this, an exiting task that was never sampled

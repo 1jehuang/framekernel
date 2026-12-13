@@ -58,6 +58,7 @@ boot() { # n vars
 need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; exit 1; }; }
 
 boot 1 quota
+need 1 "victim CPU counters unchanged across peer launch"
 need 1 'VT-d unit 0 at 0xfed90000 translating'
 need 1 'VT-d unit at 0xfed90000 interrupt remapping on (256 IRTEs, all blocked; compat format blocked)'
 if grep -aq 'device interrupts NOT isolated' "$RUN/boot1.log"; then

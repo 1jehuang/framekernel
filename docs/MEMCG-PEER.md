@@ -190,6 +190,16 @@ uses two scheduler instances with equal guest IDs, domain and base address;
 saturating and draining one leaves the peer charging normally. `RootCpu.lean`
 proves peer preservation and reset freshness given correctly attributed,
 linearized samples. `scripts/verify-root-drain.sh` exercises the model and
-Verus arithmetic. The initial wall/kernel cycle counters remain global and
-`cpu.stat` monotonic clamping is per domain, not per root. Concurrent launch
-still needs independent attribution of these measurements.
+Verus arithmetic.
+
+Launch time, kernel cycles, idle cycles and `cpu.stat` monotonic clamping are
+per charge domain. Syscalls and faults retain their entry billing slot through
+return. `cpu_acct::raw_cycles` proves the split for given readings, including
+an earlier clock reading and idle charges that precede syscall completion.
+The protected guest checks all three victim counters stay unchanged across
+the peer launch and that both tenants recorded kernel work.
+
+These are independent atomic samples, not a coherent snapshot. Reuse requires
+quiescence. Concurrent roots would need distinct domains and a proof of
+attribution across switches, including idle intervals. Global workload
+profiling is separate from this billing table.

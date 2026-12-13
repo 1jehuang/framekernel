@@ -7600,6 +7600,7 @@ pub fn take_current_process() -> Option<ProcessContext> {
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     let _cost = hal::cost::scope(hal::cost::OP_FAULT);
     hal::cost::add(hal::cost::Cost::PageFault, 1);
+    let billing = crate::stats::billing_slot();
     let frame = crate::stats::enter();
     let entry_root = paging::active_pml4();
     let (ok, kind) = handle_page_fault_inner(cr2, err);
@@ -7613,7 +7614,7 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     } else {
         crate::stats::Fault::Failed
     };
-    crate::stats::fault(kind, crate::stats::exit(frame));
+    crate::stats::fault(billing, kind, crate::stats::exit(frame));
     if !ok && (err & 1) != 0 {
         if let Some(p) = cur_proc().lock().as_ref() {
             hal::kprintln!(
@@ -8198,6 +8199,7 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     } else {
         hal::cost::OP_OTHER
     });
+    let billing = crate::stats::billing_slot();
     let frame = crate::stats::enter();
     // Ring 3 was entered on this root behind `ring3_gate`; a plain return
     // must resume on it whatever raw CR3 switches the handler made.
@@ -8206,7 +8208,7 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     crate::stats::syscall_begin();
     // THREAD-SMP lease: rewound for the owner before any side effect.
     if let Some(a) = tasks::lease::syscall_entry(nr) {
-        crate::stats::syscall(nr, crate::stats::exit(frame));
+        crate::stats::syscall(billing, nr, crate::stats::exit(frame));
         return a;
     }
     // K-b1 audit (no-op unless built with `uaccess-ledger`).
@@ -8235,7 +8237,7 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     // the syscall (sends never wait, see `hal::ipi_quota`).
     hal::ipi_quota::pay_debt();
     tasks::flush_pipe_wakes();
-    crate::stats::syscall(nr, crate::stats::exit(frame));
+    crate::stats::syscall(billing, nr, crate::stats::exit(frame));
     action
 }
 

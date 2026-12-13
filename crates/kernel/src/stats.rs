@@ -187,9 +187,72 @@ static USER_CYC: AtomicU64 = AtomicU64::new(0);
 /// so a reader mid-run (a billing poll) sees user time still accruing.
 /// Interrupt handling between syscalls lands in user time, as tick-based
 /// Linux accounting charges it to the interrupted context.
-static CPU_START: AtomicU64 = AtomicU64::new(0);
-static CPU_KERN: AtomicU64 = AtomicU64::new(0);
-static CPU_IDLE: AtomicU64 = AtomicU64::new(0);
+pub(crate) struct BillingSlot {
+    start: AtomicU64,
+    kernel: AtomicU64,
+    idle: AtomicU64,
+}
+
+impl BillingSlot {
+    const fn new() -> Self {
+        Self {
+            start: AtomicU64::new(0),
+            kernel: AtomicU64::new(0),
+            idle: AtomicU64::new(0),
+        }
+    }
+
+    // Launcher must quiesce the previous owner before reusing a domain.
+    fn reset(&self, now: u64) {
+        self.kernel.store(0, Relaxed);
+        self.idle.store(0, Relaxed);
+        self.start.store(now, Relaxed);
+    }
+
+    fn usage(&self, now: u64) -> (u64, u64) {
+        crate::cpu_acct::raw_cycles(
+            self.start.load(Relaxed),
+            now,
+            self.kernel.load(Relaxed),
+            self.idle.load(Relaxed),
+        )
+    }
+}
+
+static BILLING: [BillingSlot; hal::mm::CHARGE_DOMAINS] =
+    [const { BillingSlot::new() }; hal::mm::CHARGE_DOMAINS];
+
+/// Resolve once at syscall/fault entry, not after a potential dispatch.
+#[inline]
+pub(crate) fn billing_slot() -> &'static BillingSlot {
+    &BILLING[hal::mm::current_domain() as usize]
+}
+
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+pub(crate) fn domain_cycles(domain: u8) -> (u64, u64, u64) {
+    let s = &BILLING[domain as usize];
+    (
+        s.start.load(Relaxed),
+        s.kernel.load(Relaxed),
+        s.idle.load(Relaxed),
+    )
+}
+
+#[test]
+fn billing_reset_preserves_peer() {
+    let [a, b] = [BillingSlot::new(), BillingSlot::new()];
+    a.reset(10);
+    b.reset(50);
+    a.kernel.fetch_add(30, Relaxed);
+    a.idle.fetch_add(7, Relaxed);
+    b.kernel.fetch_add(4, Relaxed);
+    assert_eq!(a.usage(100), (60, 23));
+    assert_eq!(b.usage(100), (46, 4));
+    b.reset(100);
+    assert_eq!(b.usage(99), (0, 0));
+    assert_eq!(b.usage(100), (0, 0));
+    assert_eq!(a.usage(100), (60, 23));
+}
 
 /// Run Ring 3 (`enter_user_mode`) and charge its exclusive time as user time.
 #[inline]
@@ -202,11 +265,11 @@ pub fn user<R>(f: impl FnOnce() -> R) -> R {
 }
 
 #[inline]
-pub fn syscall(nr: u64, cycles: u64) {
+pub(crate) fn syscall(billing: &BillingSlot, nr: u64, cycles: u64) {
     let i = (nr as usize).min(NSYS - 1);
     // The profile charges a syscall only its CPU work: a blocked poll that
     // halted in `pick` waited, it did not compute. Billing is unchanged
-    // (`CPU_KERN` minus the global `CPU_IDLE`, see `cpu_acct`).
+    // (domain kernel cycles minus domain idle cycles).
     let cpu = hal::percpu::cpu_id();
     let idle = CUR_IDLE[cpu].swap(0, Relaxed);
     let blocked = CUR_BLOCKED[cpu].swap(false, Relaxed) || idle != 0;
@@ -217,28 +280,26 @@ pub fn syscall(nr: u64, cycles: u64) {
     SYS_COUNT[i].fetch_add(1, Relaxed);
     SYS_CYC[i].fetch_add(cycles.saturating_sub(idle), Relaxed);
     SYS_IDLE[i].fetch_add(idle, Relaxed);
-    CPU_KERN.fetch_add(cycles, Relaxed);
+    billing.kernel.fetch_add(cycles, Relaxed);
 }
 
 #[inline]
-pub fn fault(kind: Fault, cycles: u64) {
+pub(crate) fn fault(billing: &BillingSlot, kind: Fault, cycles: u64) {
     FAULT_COUNT[kind as usize].fetch_add(1, Relaxed);
     FAULT_CYC[kind as usize].fetch_add(cycles, Relaxed);
-    CPU_KERN.fetch_add(cycles, Relaxed);
+    billing.kernel.fetch_add(cycles, Relaxed);
 }
 
 /// Idle-wait cycles inside a syscall (nothing runnable): not CPU usage.
 #[inline]
 pub fn idle(cycles: u64) {
-    CPU_IDLE.fetch_add(cycles, Relaxed);
+    billing_slot().idle.fetch_add(cycles, Relaxed);
     CUR_IDLE[hal::percpu::cpu_id()].fetch_add(cycles, Relaxed);
 }
 
 /// A new tenant cgroup starts at zero usage and the default weight.
 pub fn cpu_reset() {
-    CPU_KERN.store(0, Relaxed);
-    CPU_IDLE.store(0, Relaxed);
-    CPU_START.store(hal::rng::rdtsc(), Relaxed);
+    billing_slot().reset(hal::rng::rdtsc());
     set_cpu_weight(CPU_WEIGHT_DFL);
     if let Some(slot) = CPU_STAT_LAST
         .lock()
@@ -377,12 +438,7 @@ mod cpu_tests {
 
 /// `(user, system)` cycles: system excludes idle waits.
 pub fn cpu_usage_cycles() -> (u64, u64) {
-    let kern = CPU_KERN.load(Relaxed);
-    let wall = hal::rng::rdtsc().wrapping_sub(CPU_START.load(Relaxed));
-    (
-        wall.saturating_sub(kern),
-        kern.saturating_sub(CPU_IDLE.load(Relaxed)),
-    )
+    billing_slot().usage(hal::rng::rdtsc())
 }
 
 /// Linux `cpu.stat` text for `(user, system)` microseconds (cgroup with the

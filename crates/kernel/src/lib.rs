@@ -3097,6 +3097,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 assert_eq!(mm::domain_stats(peer), before);
                 assert_eq!(linux_abi::memcg_oom_kills(), kills);
                 let victim_after = mm::domain_stats(victim);
+                let victim_cycles = stats::domain_cycles(victim);
+                assert_ne!(victim_cycles.1, 0);
                 let (_, status) =
                     run_build_fixture(dyn_vfs, 122, "/bin/memcg_peer", &["/bin/memcg_peer"]);
                 let pt = hal::percpu::session_tenant();
@@ -3104,6 +3106,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 assert_eq!(status, 0);
                 assert_eq!(linux_abi::memcg_oom_kills(), kills);
                 assert_eq!(mm::domain_stats(victim), victim_after);
+                assert_eq!(stats::domain_cycles(victim), victim_cycles);
+                assert_ne!(stats::domain_cycles(peer).1, 0);
+                kprintln!("[memcg-peer] victim CPU counters unchanged across peer launch");
                 mm::dealloc_frame(held);
                 mm::set_current_domain(victim);
                 assert_eq!(
