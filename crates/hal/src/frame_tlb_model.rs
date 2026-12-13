@@ -508,6 +508,48 @@ pub(crate) fn refine_joint_release(
     true
 }
 
+/// The deferred owner stays parked. Other threads may run freely. The base
+/// model permits stale response writes, so require non-regressing ACKs here
+/// rather than silently strengthening `valid` for unrelated clients.
+pub open spec fn parked_interval(s: St, t: nat, h: Seq<Step>) -> bool
+    decreases h.len(),
+{
+    h.len() == 0 || ((match h[0] {
+        Step::Respond(c, v) => c < s.ack.len() && s.ack[c as int] <= v,
+        Step::Alloc(u, _) | Step::Scrub(u) | Step::Use(u) | Step::Map(u, _)
+            | Step::Unmap(u) => u != t,
+        Step::Free(u) => u != t,
+    }) && parked_interval(next(s, h[0]), t, h.drop_first()))
+}
+
+pub proof fn lemma_deferred_permission(s: St, t: nat, h: Seq<Step>)
+    requires inv(s), enabled(s, Step::Free(t)), valid(s, h), parked_interval(s, t, h),
+    ensures
+        run(s, h).pc[t] == s.pc[t],
+        enabled(run(s, h), Step::Free(t)),
+        uncached(run(s, h), held(s.pc[t])),
+        !run(s, h).free.contains(held(s.pc[t])),
+    decreases h.len(),
+{
+    if h.len() == 0 {
+        lemma_step_inv(s, Step::Free(t));
+        assert(holds(s.pc[t], held(s.pc[t])));
+    } else {
+        let x = h[0];
+        let n = next(s, x);
+        lemma_step_inv(s, x);
+        assert(n.pc[t] == s.pc[t]);
+        if s.pc[t] is Retiring {
+            let g = s.pc[t]->Retiring_1;
+            assert(scanned(s, g));
+            assert forall|i: int| 0 <= i < n.ack.len() implies #[trigger] n.ack[i] >= g by {
+                assert(s.ack[i] >= g);
+            }
+        }
+        lemma_deferred_permission(n, t, h.drop_first());
+    }
+}
+
 /// A deferred retry needs the original holder's CPU release permission to
 /// remain valid until unpin. This is an explicit lifetime premise, not a
 /// claim about lock scheduling. `h` is the hardware outcome before unpin;
