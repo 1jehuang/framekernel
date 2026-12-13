@@ -122,7 +122,7 @@ for text, clause in (
     if text.count(clause) != 1:
         raise SystemExit('review same-AP publication adapter: ' + clause)
 PY
-scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,cpu_acct,wake_ring}.rs crates/hal/verus/{spinlock_plan,tlb_ack,tlb_retire}.rs
+scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,lease_step,cpu_acct,wake_ring}.rs crates/hal/verus/{spinlock_plan,tlb_ack,tlb_retire}.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 timing=RkProofs/ExclusiveTime.lean

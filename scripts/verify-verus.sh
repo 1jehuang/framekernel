@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/lease_step.rs|crates/kernel/src/lease_step.rs|occupied: true, posted: s.cpus[c].posted + 1,|occupied: false, posted: s.cpus[c].posted,|lease silently suppresses deposit and counter together"
  "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|16 * (count as u64) <= limit - base|8 * (count as u64) <= limit - base|MSI-X half-sized table span"
  "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|        && base % 8 == 0|        && base % 4 == 0|MSI-X accepts misaligned table"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|id == sid && addr == page|addr == page|VT-d credits peer requester"
@@ -197,7 +198,10 @@ MUTANTS=(
   "crates/hal/verus/ipi_charge.rs|crates/hal/src/ipi_charge.rs|granted: s.granted + n|granted: s.granted|successful take undercounts granted IPIs"
   "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|if a < MAX_CPUS { a } else { MAX_CPUS - 1 }|if a < MAX_CPUS { a } else { 0 }|invalid TSC_AUX aliases CPU zero"
   "crates/kernel/verus/destroy_plan.rs|crates/kernel/src/destroy_plan.rs|return kind_at(i);|return if row[1] != 0 { kind_at(1) } else { kind_at(i) };|teardown hides earlier residue"
-  "crates/kernel/verus/lease_step.rs|crates/kernel/src/lease_step.rs|let s1 = if s.mine[k as int] { upd(s, k as int, Cpu { want: false, ..x }) } else { s };|let s1 = if s.mine[k as int] { upd(s, k as int, Cpu { want: true, ..x }) } else { s };|lease request survives finish"
+  "crates/kernel/verus/lease_step.rs|crates/kernel/src/lease_step.rs|want: false, occupied: false,|want: true, occupied: false,|lease request survives finish"
+  "crates/kernel/verus/lease_step.rs|crates/kernel/src/lease_step.rs|occupied: true, posted:|occupied: false, posted:|lease deposit drops the pending image"
+  "crates/kernel/verus/lease_step.rs|crates/kernel/src/lease_step.rs|x.consumed + 1 } else { x.consumed }|x.consumed + 2 } else { x.consumed }|lease wait consumes an image twice"
+  "crates/kernel/verus/lease_step.rs|crates/kernel/src/lease_step.rs|if x.occupied { x.consumed + 1 }|if true { x.consumed + 1 }|lease wait invents an empty-slot take"
   "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|Err(now) => cur = now,|Err(now) => cur = now \| 1,|failed CAS invents an observation"
   "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|if self.work < self.bound {|if fits \&\& self.work < self.bound {|rollback stops accounting on saturated bound"
   "crates/kernel/verus/rollback_cost.rs|crates/kernel/src/rollback_cost.rs|            let hit = p.probe(i);|            let _ = p.probe(i); let hit = p.probe(i);|K-b3 rollback re-homing probes a candidate twice (uncharged work)"

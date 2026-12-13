@@ -123,6 +123,10 @@ pub struct Cpu {
     pub want: bool,
     /// Ghost: the user root loaded in CR3 (0: kernel root).
     pub on: u64,
+    /// Ghost counts at the deposit and matching wait linearization points.
+    pub posted: nat,
+    pub consumed: nat,
+    pub occupied: bool,
 }
 
 /// Reclaimer phase.
@@ -190,7 +194,8 @@ pub open spec fn apply(s: St, st: Step, own: spec_fn(u64) -> u64) -> St {
             held_pid: own(root), ..s.cpus[c] }),
         Step::Load(c) => upd(s, c, Cpu { pc: Pc::Running, on: s.cpus[c].held, ..s.cpus[c] }),
         Step::Merge(c) => match plan_spec(s.cpus[c].pid, s.cpus[c].want) {
-            Plan::Deposit => upd(s, c, Cpu { pc: Pc::Leaving, pid: 0, ..s.cpus[c] }),
+            Plan::Deposit => upd(s, c, Cpu { pc: Pc::Leaving, pid: 0,
+                occupied: true, posted: s.cpus[c].posted + 1, ..s.cpus[c] }),
             Plan::TryLocked => if !s.rl { upd(s, c, Cpu { pc: Pc::Handed, ..s.cpus[c] }) } else { s },
             Plan::Nothing => s,
         },
@@ -212,7 +217,9 @@ pub open spec fn apply(s: St, st: Step, own: spec_fn(u64) -> u64) -> St {
         Step::Wait => match s.rp {
             Rp::Wait(k) => {
                 let x = s.cpus[k as int];
-                let s1 = if s.mine[k as int] { upd(s, k as int, Cpu { want: false, ..x }) } else { s };
+                let s1 = if s.mine[k as int] { upd(s, k as int, Cpu {
+                    want: false, occupied: false,
+                    consumed: if x.occupied { x.consumed + 1 } else { x.consumed }, ..x }) } else { s };
                 St { rp: Rp::Wait(k + 1), ..s1 }
             },
             _ => s,
@@ -223,6 +230,8 @@ pub open spec fn apply(s: St, st: Step, own: spec_fn(u64) -> u64) -> St {
 }
 
 pub open spec fn cpu_ok(x: Cpu, own: spec_fn(u64) -> u64) -> bool {
+    &&& x.posted == x.consumed + (if x.occupied { 1nat } else { 0nat })
+    &&& x.occupied ==> x.want && x.pid == 0
     &&& x.pc == Pc::Idle ==> x.on == 0 && x.held == 0
     &&& (x.pc == Pc::Published || x.pc == Pc::Off) ==> x.on == 0
     &&& x.pc == Pc::Published ==> x.held != 0
@@ -268,7 +277,7 @@ pub open spec fn init(s: St) -> bool {
     &&& s.mine.len() == s.cpus.len()
     &&& !s.rl && s.rp == Rp::Free
     &&& forall|c: int| 0 <= c < s.cpus.len() ==> #[trigger] s.cpus[c] == (Cpu {
-        pc: Pc::Idle, pid: 0, held: 0, held_pid: 0, want: false, on: 0 })
+        pc: Pc::Idle, pid: 0, held: 0, held_pid: 0, want: false, on: 0, posted: 0, consumed: 0, occupied: false })
 }
 
 /// A deposit belongs to this reclaim operation, even across lease reuse.
@@ -279,10 +288,43 @@ pub proof fn lemma_deposit_target(s: St, c: int, own: spec_fn(u64) -> u64)
         plan_spec(s.cpus[c].pid, s.cpus[c].want) == Plan::Deposit,
     ensures
         s.rl && s.mine[c],
+        !s.cpus[c].occupied,
         s.cpus[c].held == s.r,
         s.cpus[c].pid == s.p,
 {
     assert(cpu_ok(s.cpus[c], own));
+}
+
+/// Across all completed rounds the per-CPU deposit and take counts agree.
+/// This is a safety result, not a bound on when a pending wait finishes.
+pub proof fn lemma_slot_balance(s: St, c: int, own: spec_fn(u64) -> u64)
+    requires inv(s, own), 0 <= c < s.cpus.len(),
+    ensures
+        s.cpus[c].consumed <= s.cpus[c].posted <= s.cpus[c].consumed + 1,
+        s.cpus[c].occupied <==> s.cpus[c].posted > s.cpus[c].consumed,
+        s.cpus[c].occupied ==> s.rl && s.mine[c] && s.cpus[c].want,
+        (s.rp == Rp::Free || s.rp == Rp::Freed) ==> s.cpus[c].posted == s.cpus[c].consumed,
+{
+    assert(cpu_ok(s.cpus[c], own));
+}
+
+/// Balance alone would also hold if both the slot and its counters were
+/// omitted. Specify both event counts independently for each CPU.
+pub proof fn lemma_slot_events(s: St, st: Step, c: int, own: spec_fn(u64) -> u64)
+    requires inv(s, own), enabled(s, st, own), 0 <= c < s.cpus.len(),
+    ensures
+        apply(s, st, own).cpus[c].posted == s.cpus[c].posted +
+            (if st == Step::Merge(c) && s.cpus[c].want { 1nat } else { 0nat }),
+        apply(s, st, own).cpus[c].consumed == s.cpus[c].consumed +
+            (if st == Step::Wait && s.rp == Rp::Wait(c as nat) && s.cpus[c].occupied
+                { 1nat } else { 0nat }),
+{
+    assert(cpu_ok(s.cpus[c], own));
+    match st {
+        Step::Merge(i) => { assert(cpu_ok(s.cpus[i], own)); },
+        Step::Wait => {},
+        _ => {},
+    }
 }
 
 /// While the root is being freed, no CPU has it loaded.
