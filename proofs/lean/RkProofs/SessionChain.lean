@@ -79,4 +79,22 @@ theorem disjoint_suffix (earlier suffix : List Event) :
   · omega
   · exact Nat.not_le_of_gt lt (upper i h)
 
+/-- A valid override remains independent of other launchers. A zero or
+out-of-range dispatch selects the observed session instead. Model assumes
+an in-bounds CPU slot and no intervening write to that particular slot. -/
+def selectTenant (raw observed : Nat) : Nat :=
+  if 0 < raw ∧ raw ≤ cap then raw else observed
+
+theorem gate_history (es : List Event) (raw : Nat) :
+    let observed := (run 1 es).1
+    let stored := selectTenant raw 0
+    let target := selectTenant stored observed
+    1 ≤ target ∧ target ≤ cap ∧
+      (0 < raw ∧ raw ≤ cap → target = raw) ∧
+      (raw = 0 ∨ raw > cap → target = observed) := by
+  obtain ⟨count, bound, _, _⟩ := from_boot es
+  change (run 1 es).1 ≤ cap at bound
+  simp only [selectTenant]
+  split <;> (try split) <;> omega
+
 end SessionChain

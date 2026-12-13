@@ -29,3 +29,32 @@ fn session_step_boundaries() {
     assert_eq!(next(max + 1), None);
     assert_eq!(next(u64::MAX), None);
 }
+
+/// A task override is a nonzero core-owner ID. None denotes the boot/session
+/// fallback, never a claim for the idle sentinel itself.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Some(id) => id == raw && 1 <= id <= 0xffff_ffff_ffff,
+        None => raw == 0 || raw > 0xffff_ffff_ffff,
+    },
+))]
+pub(crate) fn dispatched(raw: u64) -> Option<u64> {
+    if raw == 0 || raw > 0xffff_ffff_ffff {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+#[test]
+fn dispatch_never_aliases_a_high_id() {
+    let max = 0xffff_ffff_ffff;
+    for raw in [0, max + 1, max + 2, u64::MAX] {
+        assert_eq!(dispatched(raw), None);
+    }
+    for raw in [1, 2, max - 1, max] {
+        assert_eq!(dispatched(raw), Some(raw));
+    }
+}

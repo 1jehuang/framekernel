@@ -275,7 +275,7 @@ static GATE_STACK: [[AtomicU64; GATE_LEVELS]; MAX_CPUS] =
 static SESSION: AtomicU64 = AtomicU64::new(BOOT_TENANT);
 #[path = "session_step.rs"]
 mod session_step;
-const _: () = assert!(BOOT_TENANT == 1 && MAX_TENANT == 0xffff_ffff_ffff);
+const _: () = assert!(NO_TENANT == 0 && BOOT_TENANT == 1 && MAX_TENANT == 0xffff_ffff_ffff);
 static CORE_WAITS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -387,7 +387,7 @@ static CPU_TENANT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_TENANT) };
 /// different cores at the same time. `NO_TENANT` or ids above
 /// `MAX_TENANT` restore the session fallback.
 pub fn set_cpu_tenant(t: u64) {
-    let t = if t > MAX_TENANT { NO_TENANT } else { t };
+    let t = session_step::dispatched(t).unwrap_or(NO_TENANT);
     CPU_TENANT[cpu_id()].store(t, Ordering::Release);
 }
 
@@ -395,7 +395,7 @@ pub fn set_cpu_tenant(t: u64) {
 /// session tenant.
 pub fn gate_tenant(cpu: usize) -> u64 {
     let t = CPU_TENANT[cpu.min(MAX_CPUS - 1)].load(Ordering::Acquire);
-    if t == NO_TENANT { session_tenant() } else { t }
+    session_step::dispatched(t).unwrap_or_else(session_tenant)
 }
 
 /// Owner of `cpu`'s core right now (`NO_TENANT` if no claim is held).

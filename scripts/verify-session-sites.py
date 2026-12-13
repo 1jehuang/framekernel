@@ -15,18 +15,26 @@ ADAPTER = '''fn advance_session(slot: &AtomicU64) -> Option<u64> {
 INIT = '''static SESSION: AtomicU64 = AtomicU64::new(BOOT_TENANT);
 #[path = "session_step.rs"]
 mod session_step;
-const _: () = assert!(BOOT_TENANT == 1 && MAX_TENANT == 0xffff_ffff_ffff);'''
+const _: () = assert!(NO_TENANT == 0 && BOOT_TENANT == 1 && MAX_TENANT == 0xffff_ffff_ffff);'''
 ISSUE = '''pub fn try_begin_session() -> Option<u64> {
     advance_session(&SESSION)
 }'''
 READ = '''pub fn session_tenant() -> u64 {
     SESSION.load(Ordering::Acquire)
 }'''
+SET = """pub fn set_cpu_tenant(t: u64) {
+    let t = session_step::dispatched(t).unwrap_or(NO_TENANT);
+    CPU_TENANT[cpu_id()].store(t, Ordering::Release);
+}"""
+GATE = """pub fn gate_tenant(cpu: usize) -> u64 {
+    let t = CPU_TENANT[cpu.min(MAX_CPUS - 1)].load(Ordering::Acquire);
+    session_step::dispatched(t).unwrap_or_else(session_tenant)
+}"""
 KANI = '#[cfg(kani)]\nmod core_sched_proofs {'
 
 
 def check(src):
-    for site in (INIT, ADAPTER, ISSUE, READ, KANI):
+    for site in (INIT, ADAPTER, ISSUE, READ, SET, GATE, KANI):
         if src.count(site) != 1:
             raise ValueError('review session site: ' + site.splitlines()[0])
     # The two Kani stores simulate separate owners. Bind both to that module,
@@ -37,6 +45,8 @@ def check(src):
         store = f'SESSION.store({arg}, Ordering::Release);'
         if src[start:end].count(store) != 1:
             raise ValueError('review Kani session store')
+    if len(re.findall(r'\bCPU_TENANT\b', src)) != 3:
+        raise ValueError('unexpected CPU_TENANT reference')
     if len(re.findall(r'\bSESSION\b', src)) != 5:
         raise ValueError('unexpected SESSION reference or alias')
 
@@ -45,6 +55,9 @@ def main():
     src = Path('crates/hal/src/percpu.rs').read_text()
     check(src)
     mutants = [
+        ('CPU_TENANT[cpu_id()]', 'CPU_TENANT[0]'),
+        ('CPU_TENANT[cpu.min(MAX_CPUS - 1)]', 'CPU_TENANT[0]'),
+        ('session_step::dispatched(t).unwrap_or_else(session_tenant)', 'session_tenant()'),
         ('AtomicU64::new(BOOT_TENANT)', 'AtomicU64::new(0)'),
         ('session_step.rs', 'other.rs'),
         ('return Some(next)', 'return Some(current)'),
