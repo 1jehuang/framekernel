@@ -928,7 +928,8 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         if s.life.base != 0 && paging::active_pml4() != s.life.base {
             paging::switch_pml4(s.life.base);
         }
-        // Not tenant CPU usage.
+        // Keep the original billing slot across the unlocked halt.
+        let billing = crate::stats::billing_slot();
         let t0 = hal::rng::rdtsc();
         s.bsp_idle = Some(deadline);
         let halt_ns = now_ns();
@@ -956,7 +957,7 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         drop(idle_cost);
         s.bsp_idle = None;
         note_oversleep(s, halt_ns, now_ns());
-        crate::stats::idle(hal::rng::rdtsc().wrapping_sub(t0));
+        crate::stats::idle(billing, hal::rng::rdtsc().wrapping_sub(t0));
     }
 }
 

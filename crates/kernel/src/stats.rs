@@ -143,37 +143,66 @@ pub fn now() -> u64 {
     hal::rng::rdtsc()
 }
 
-// Nesting stack: execve/vfork run the child to completion inside the parent's
-// syscall, and usercopy can fault inside a syscall. Each frame records the
-// time spent in nested frames so every counter reports *exclusive* cycles.
-const MAXD: usize = 16;
-static DEPTH: AtomicU64 = AtomicU64::new(0);
-static INNER: [AtomicU64; MAXD + 1] = [const { AtomicU64::new(0) }; MAXD + 1];
+// Completed exclusive intervals telescope to the inclusive time of a
+// nested call. Never reset this clock: differences cancel earlier workloads,
+// including across u64 wrap. Concurrent CPUs are not nested calls.
+static COMPLETED: [AtomicU64; hal::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; hal::percpu::MAX_CPUS];
 
-/// Enter a kernel frame; returns `(depth, t0)` for `exit`.
-#[inline]
-pub fn enter() -> (usize, u64) {
-    let d = DEPTH.fetch_add(1, Relaxed) as usize;
-    if d < MAXD {
-        INNER[d + 1].store(0, Relaxed);
-    }
-    (d, now())
+#[must_use]
+pub(crate) struct TimingFrame<'a> {
+    clock: &'a AtomicU64,
+    prior: u64,
+    start: u64,
 }
 
-/// Leave a kernel frame; returns exclusive cycles.
-#[inline]
-pub fn exit((d, t0): (usize, u64)) -> u64 {
-    let elapsed = now().wrapping_sub(t0);
-    DEPTH.fetch_sub(1, Relaxed);
-    let inner = if d < MAXD {
-        INNER[d + 1].load(Relaxed)
-    } else {
-        0
-    };
-    if d <= MAXD {
-        INNER[d].fetch_add(elapsed, Relaxed);
+impl<'a> TimingFrame<'a> {
+    #[inline]
+    fn begin(clock: &'a AtomicU64, start: u64) -> Self {
+        Self {
+            clock,
+            prior: clock.load(Relaxed),
+            start,
+        }
     }
-    elapsed.saturating_sub(inner)
+
+    // Requires same-CPU well-nested calls and an interval shorter than
+    // one TSC period. A consumed token cannot be charged twice.
+    #[inline]
+    fn finish(self, end: u64) -> u64 {
+        let nested = self.clock.load(Relaxed).wrapping_sub(self.prior);
+        let elapsed = end.wrapping_sub(self.start);
+        let exclusive = crate::cpu_acct::charge_step(0, nested, elapsed);
+        self.clock.fetch_add(exclusive, Relaxed);
+        exclusive
+    }
+}
+
+#[inline]
+pub(crate) fn enter() -> TimingFrame<'static> {
+    TimingFrame::begin(&COMPLETED[hal::percpu::cpu_id()], now())
+}
+
+#[inline]
+pub(crate) fn exit(frame: TimingFrame<'_>) -> u64 {
+    frame.finish(now())
+}
+
+#[test]
+fn interleaved_cpu_frames_are_not_children() {
+    let a = AtomicU64::new(u64::MAX - 2);
+    let b = AtomicU64::new(0);
+    let outer = TimingFrame::begin(&a, 10);
+    let peer = TimingFrame::begin(&b, 11);
+    let child = TimingFrame::begin(&a, 12);
+    assert_eq!(TimingFrame::begin(&a, 13).finish(17), 4);
+    assert_eq!(peer.finish(18), 7);
+    assert_eq!(child.finish(20), 4);
+    assert_eq!(TimingFrame::begin(&a, 21).finish(23), 2);
+    assert_eq!(outer.finish(30), 10);
+    assert_eq!(a.load(Relaxed), 17);
+    assert_eq!(b.load(Relaxed), 7);
+    assert_eq!(TimingFrame::begin(&b, u64::MAX - 1).finish(2), 4);
 }
 
 static USER_CYC: AtomicU64 = AtomicU64::new(0);
@@ -292,8 +321,8 @@ pub(crate) fn fault(billing: &BillingSlot, kind: Fault, cycles: u64) {
 
 /// Idle-wait cycles inside a syscall (nothing runnable): not CPU usage.
 #[inline]
-pub fn idle(cycles: u64) {
-    billing_slot().idle.fetch_add(cycles, Relaxed);
+pub(crate) fn idle(billing: &BillingSlot, cycles: u64) {
+    billing.idle.fetch_add(cycles, Relaxed);
     CUR_IDLE[hal::percpu::cpu_id()].fetch_add(cycles, Relaxed);
 }
 
@@ -500,7 +529,6 @@ pub fn reset() {
     WAIT_CYC.store(0, Relaxed);
     // Each workload launch is a fresh tenant cgroup.
     cpu_reset();
-    DEPTH.store(0, Relaxed);
     for a in FAULT_COUNT.iter().chain(FAULT_CYC.iter()).chain(CTR.iter()) {
         a.store(0, Relaxed);
     }

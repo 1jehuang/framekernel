@@ -203,3 +203,13 @@ These are independent atomic samples, not a coherent snapshot. Reuse requires
 quiescence. Concurrent roots would need distinct domains and a proof of
 attribution across switches, including idle intervals. Global workload
 profiling is separate from this billing table.
+
+Nested user, syscall and fault measurements use a cumulative exclusive-cycle
+counter per CPU. The old global nesting stack could subtract overlapping AP
+work from a BSP frame. `ExclusiveTime.lean` proves that each completed call
+and all its children advance the local counter by exactly the inclusive
+duration modulo 2^64; peer exits cannot change that counter. The premise is
+well-nested, non-migrating frames with serialized local updates and children
+fitting inside a parent shorter than one clock wrap. The model does not prove
+interrupt timing, the TSC source or compilation of atomic operations. The
+scheduler saves the idle billing slot before dropping its lock to wait.

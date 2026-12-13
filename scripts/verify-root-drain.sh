@@ -99,6 +99,16 @@ PY
 scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,cpu_acct}.rs crates/hal/verus/spinlock_plan.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
+timing=RkProofs/ExclusiveTime.lean
+lean -DwarningAsError=true "$timing"
+for change in 's/elapsed - charged/elapsed/' 's/s cpu + 18446744073709551616 - saved/s cpu - saved/' 's/else s i/else 0/'; do
+    if out=$(sed "$change" "$timing" | lean --stdin 2>&1); then
+        echo "exclusive timing mutant survived: $change" >&2
+        exit 1
+    fi
+    grep -Eq 'error: (omega could not prove|unsolved goals)' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Exclusive timing: rejected $change"
+done
 cpu=RkProofs/RootCpu.lean
 lean -DwarningAsError=true "$cpu"
 for change in 's/| .reset => none/| .reset => s/' 's/e.2 else s r/e.2 else none/'; do
