@@ -10,3 +10,16 @@ if out=$(sed 's/poll true n start && poll false n finish/poll true n start || po
 fi
 grep -q 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Lean rejected one-phase reset acknowledgement'
+
+# Model the same sticky CAS pinned by the production wiring checker.
+python3 ../../scripts/verify-ena-retire.py --selftest
+lake build FormLang.Sys.Tso >/dev/null
+model=RkProofs/EnaAdmission.lean
+audit=$({ cat "$model"; echo '#print axioms EnaAdmission.exact'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'EnaAdmission.exact' depends on axioms: [propext]" <<<"$audit"
+if out=$(sed 's/r u = 1/r u = 0/' "$model" | lake env lean --stdin 2>&1); then
+    echo 'ENA boot claim left clear' >&2
+    exit 1
+fi
+grep -q 'case inl' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form TSO rejected ENA admission that leaves the boot claim clear'
