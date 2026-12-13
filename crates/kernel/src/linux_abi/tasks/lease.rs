@@ -94,12 +94,14 @@ pub(crate) static MERGED_FAULT: AtomicU64 = AtomicU64::new(0);
 /// True if CPU `cpu` runs a leased thread.
 #[inline]
 pub(crate) fn active(cpu: usize) -> bool {
-    at(&LEASE, cpu).leased() != 0
+    LEASE.get(cpu).is_some_and(|lease| lease.leased() != 0)
 }
 
 /// Ask CPU `cpu` (leasing a thread of the caller's process) to hand it back.
 pub(crate) fn recall(cpu: usize) {
-    at(&RECALL, cpu).store(true, Ordering::Release);
+    if let Some(flag) = RECALL.get(cpu) {
+        flag.store(true, Ordering::Release);
+    }
 }
 
 /// Recheck under the owner's dock and SCHED before removing a thread. An
@@ -375,7 +377,7 @@ fn finish_return(rq: &mut RunQueue, cpu: usize, pid: i64, tid: u64, parked: bool
 
 /// This CPU is back on the kernel root after a lease (`ap_dispatch`).
 pub(super) fn left(cpu: usize) {
-    let lease = at(&LEASE, cpu);
+    let Some(lease) = LEASE.get(cpu) else { return };
     let held = lease.held.load(Ordering::Acquire);
     let kernel = hal::tlb::kernel_root();
     let current = hal::paging::active_pml4();
@@ -655,6 +657,9 @@ fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option
 #[inline]
 pub(crate) fn syscall_entry(nr: u64) -> Option<SyscallAction> {
     let cpu = hal::percpu::cpu_id();
+    if cpu >= NCPU {
+        return None;
+    }
     if !active(cpu) {
         if ENABLED.load(Ordering::Relaxed) {
             nudge(cpu);
@@ -713,7 +718,8 @@ pub(super) fn tick(regs: &UserRegs) -> Option<Option<(UserRegs, u64)>> {
 /// with the process context). True if this CPU was leasing.
 pub(crate) fn fault(regs: &UserRegs) -> bool {
     let cpu = hal::percpu::cpu_id();
-    let pid = at(&LEASE, cpu).leased() as i64;
+    let Some(lease) = LEASE.get(cpu) else { return false };
+    let pid = lease.leased() as i64;
     if pid != 0 {
         // Like a rewound syscall: only the owner can resolve it, so do not
         // lease the thread again (it would fault again) until it has.
@@ -727,11 +733,44 @@ pub(crate) fn fault(regs: &UserRegs) -> bool {
     true
 }
 
+// A trap on an untracked CPU must not consume another CPU's one-shot
+// acknowledgement. Unlike diagnostic counters, these slots cannot wrap.
+fn consume_trap_merge(flags: &[AtomicBool], cpu: usize) -> bool {
+    flags.get(cpu).is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+}
+
+/// Two independent slots, arbitrary index and initial state. No intervening
+/// publication: a second observation cannot consume the same acknowledgement.
+#[cfg(kani)]
+#[kani::proof]
+fn prove_trap_merge_consumes_only_own_slot() {
+    let (a, b, cpu): (bool, bool, usize) = kani::any();
+    let flags = [AtomicBool::new(a), AtomicBool::new(b)];
+    let first = consume_trap_merge(&flags, cpu);
+    assert_eq!(first, (cpu == 0 && a) || (cpu == 1 && b));
+    assert!(!consume_trap_merge(&flags, cpu));
+    assert_eq!(flags[0].load(Ordering::Acquire), a && cpu != 0);
+    assert_eq!(flags[1].load(Ordering::Acquire), b && cpu != 1);
+}
+
+#[cfg(test)]
+#[test]
+fn untracked_cpu_cannot_consume_a_peer_trap_merge() {
+    let flags = [AtomicBool::new(true), AtomicBool::new(true)];
+    for cpu in [2, 3, usize::MAX] {
+        assert!(!consume_trap_merge(&flags, cpu));
+    }
+    for cpu in [1, 0] {
+        assert!(consume_trap_merge(&flags, cpu));
+        assert!(!consume_trap_merge(&flags, cpu));
+    }
+}
+
 /// Fatal-fault hook on this CPU: true if a lease was merged by the trap
 /// (do not kill anything; the CPU goes back to `ap_dispatch`).
 pub(crate) fn fatal_hook_merged() -> bool {
     let cpu = hal::percpu::cpu_id();
-    if at(&MERGED_IN_TRAP, cpu).swap(false, Ordering::AcqRel) {
+    if consume_trap_merge(&MERGED_IN_TRAP, cpu) {
         return true;
     }
     // A fatal trap that brought no live image (no signal hook ran): the
