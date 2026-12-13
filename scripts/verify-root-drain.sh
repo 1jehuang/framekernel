@@ -61,6 +61,17 @@ if lease.count('_merge_guard') != 1 or lease.count('MERGING') != 2:
     raise SystemExit('review merge guard lifetime')
 handshake = ' '.join(Path('crates/kernel/src/lease_handshake.rs').read_text().split())
 spin = ' '.join(Path('crates/hal/src/spinlock.rs').read_text().split())
+window = ' '.join(' '.join(line.split('//', 1)[0] for line in
+    Path('crates/hal/src/spinlock.rs').read_text().splitlines()).split())
+reacquire = ("impl<T> Drop for Reacquire<'_, T> { fn drop(&mut self) { "
+             "core::mem::forget(self.0.lock()); } } let _reacquire = Reacquire(self.lock); "
+             "self.lock.locked.store(RELEASE_VALUE, Ordering::Release); f() }")
+if window.count(reacquire) != 1:
+    raise SystemExit('review unlocked guard release and reacquisition')
+for before, after in [('core::mem::forget(self.0.lock())', 'drop(self.0.lock())'),
+                      ('let _reacquire =', 'let _ =')]:
+    if reacquire in window.replace(before, after):
+        raise SystemExit('guard window mutant survived: ' + after)
 for text, clause in (
     (spin, 'self.locked .compare_exchange( ACQUIRE_EXPECT, ACQUIRE_NEW, Ordering::Acquire, Ordering::Relaxed, ) .ok() .map(|_| SpinLockGuard { lock: self, borrow: PhantomData, })'),
     (spin, 'locked: AtomicBool::new(INIT_VALUE),'),

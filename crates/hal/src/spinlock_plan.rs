@@ -179,4 +179,58 @@ pub proof fn lemma_failed_cas_noop(s: St, t: nat, sp: bool)
 {
 }
 
+/// Only count peer actions or unsuccessful retries of this acquisition.
+/// Actors here identify acquisition attempts, not physical CPU numbers.
+pub open spec fn waiting(s: St, t: nat, xs: Seq<Step>) -> bool
+    decreases xs.len(),
+{
+    xs.len() == 0 || (match xs[0] {
+        Step::Cas(u, sp) => u != t || sp || s.word != RELEASE_VALUE,
+        Step::Drop(u) => u != t,
+        Step::Unlock(u) => u != t,
+    } && waiting(next(s, xs[0]), t, xs.drop_first()))
+}
+
+pub proof fn lemma_wait_window(s: St, t: nat, xs: Seq<Step>)
+    requires inv(s), s.pc.dom().contains(t), s.pc[t] == Pc::Window,
+             valid(s, xs), waiting(s, t, xs),
+    ensures run(s, xs).pc.dom().contains(t), run(s, xs).pc[t] == Pc::Window,
+    decreases xs.len(),
+{
+    if xs.len() > 0 {
+        lemma_step_inv(s, xs[0]);
+        match xs[0] {
+            Step::Cas(u, sp) => {
+                if u == t { lemma_failed_cas_noop(s, t, sp); }
+            }
+            Step::Drop(_) => {},
+            Step::Unlock(_) => {},
+        }
+        lemma_wait_window(next(s, xs[0]), t, xs.drop_first());
+    }
+}
+
+/// Neither a peer release nor a spurious failure restores guard access.
+/// A final CAS restores it exactly on success. No fairness assumption.
+pub proof fn lemma_reacquire(s: St, t: nat, xs: Seq<Step>, sp: bool)
+    requires inv(s), enabled(s, Step::Unlock(t)),
+             valid(next(s, Step::Unlock(t)), xs), waiting(next(s, Step::Unlock(t)), t, xs),
+    ensures ({
+        let f = run(next(s, Step::Unlock(t)), xs);
+        let z = next(f, Step::Cas(t, sp));
+        &&& f.pc[t] == Pc::Window
+        &&& !enabled(f, Step::Drop(t))
+        &&& enabled(f, Step::Cas(t, sp))
+        &&& (z.pc[t] == Pc::Held) == (!sp && f.word == RELEASE_VALUE)
+        &&& (z.pc[t] == Pc::Window) == (sp || f.word != RELEASE_VALUE)
+        &&& inv(z)
+    }),
+{
+    let w = next(s, Step::Unlock(t));
+    lemma_step_inv(s, Step::Unlock(t));
+    lemma_wait_window(w, t, xs);
+    lemma_trace_inv(w, xs);
+    lemma_step_inv(run(w, xs), Step::Cas(t, sp));
+}
+
 }

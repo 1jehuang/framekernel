@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/spinlock_plan.rs|crates/hal/src/spinlock_plan.rs|pc: s.pc.insert(t, Pc::Window)|pc: s.pc.insert(t, Pc::Idle)|temporary unlock loses guard identity"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|    owner != cpu && saved != candidate|    owner != cpu|lease admission duplicates thread"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|    owner != cpu && saved != candidate|    saved != candidate|lease admission duplicates CPU"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|record_cpu == cpu && record_tid == tid|record_tid == tid|lease restore ignores originating CPU"
