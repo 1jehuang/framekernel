@@ -1535,6 +1535,10 @@ mod x86_64 {
                 let va = 0x7f00_0000_0000u64;
                 let f = mm::alloc_frame().ok_or("OOM in KPTI selftest")?;
                 let pa = f.addr();
+                if crate::dmaguard::claim_user(pa) != crate::dmaguard::Claim::Ok {
+                    mm::dealloc_frame(f);
+                    return Err("KPTI selftest user frame refused");
+                }
                 core::mem::forget(f);
                 walk::map_4k_in(&mut ActiveTables, root, va, pa, PageFlags::USER_RW)?;
                 if walk::translate_in(&m, shadow, va).is_some()

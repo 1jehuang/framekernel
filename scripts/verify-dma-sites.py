@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 IOMMU = "crates/hal/src/iommu.rs"
 MM = "crates/hal/src/mm.rs"
 GUARD = "crates/hal/src/dmaguard.rs"
+PAGING = "crates/hal/src/paging.rs"
 
 # sink regex -> {(file, fn): reason}
 ALLOWED = {
@@ -119,8 +120,33 @@ def strip_comments(src):
     return re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), src)
 
 
+def user_claims(raw):
+    """Tripwire for the five direct leaf adapters, not a PTE refinement proof."""
+    src = strip_comments(raw)
+    spans = [(name, ' '.join(src[a:b].split())) for name, a, b in fn_spans(src)]
+    frame = ('if flags.0 & FLAG_USER != 0 && crate::dmaguard::claim_user(frame.addr()) '
+             '== crate::dmaguard::Claim::Conflict { return Err("user mapping of a DMA-pinned frame"); }')
+    cow = ('if crate::dmaguard::claim_user(new.addr()) != crate::dmaguard::Claim::Ok '
+           '{ mm::dealloc_frame(new); return CowFault::NoMemory; }')
+    scratch = ('if crate::dmaguard::claim_user(pa) != crate::dmaguard::Claim::Ok '
+               '{ mm::dealloc_frame(f); return Err("KPTI selftest user frame refused"); }')
+    sites = [
+        ('map_4k_borrowed', frame, 'walk::map_4k_in(&mut TenantTables'),
+        ('map_4k_shared', frame, 'walk::map_4k_soft_in( &mut TenantTables'),
+        ('map_4k_shm', frame, 'walk::map_4k_soft_in( &mut TenantTables'),
+        ('cow_fault', cow, 'core::ptr::copy_nonoverlapping('),
+        ('selftest', scratch, 'walk::map_4k_in(&mut ActiveTables, root, va, pa, PageFlags::USER_RW)'),
+    ]
+    errors = []
+    for name, gate, sink in sites:
+        bodies = [body for fn, body in spans if fn == name and sink in body]
+        if len(bodies) != 1 or bodies[0].count(sink) != 1 or gate not in bodies[0].split(sink)[0]:
+            errors.append(f'{PAGING}: review user exclusion before {name} publication')
+    return errors
+
+
 def check(srcs):
-    errs, seen = [], set()
+    errs, seen = user_claims(srcs[PAGING]), set()
     for f, raw in srcs.items():
         src = strip_comments(raw)
         spans, tests = None, None
@@ -194,6 +220,10 @@ def check(srcs):
 
 
 MUTANTS = [
+    ("KPTI scratch frame skips user claim", PAGING,
+     "if crate::dmaguard::claim_user(pa) != crate::dmaguard::Claim::Ok {", "if false {"),
+    ("CoW copy claims old rather than fresh frame", PAGING,
+     "crate::dmaguard::claim_user(new.addr())", "crate::dmaguard::claim_user(old)"),
     ("unpublished user mapping admitted", GUARD,
      "claim_in(w, s, USER, DMA),\n        None => Claim::Conflict,",
      "claim_in(w, s, USER, DMA),\n        None => Claim::Ok,"),
@@ -255,6 +285,18 @@ def main():
     print("[dma-sites] every DMA pin/unpin and IOMMU table write routes through the Verus dma_isolation decisions")
     if "--mutants" in sys.argv:
         bad = 0
+        raw = srcs[PAGING]
+        anchor = 'crate::dmaguard::claim_user(frame.addr())'
+        if raw.count(anchor) != 3:
+            print('[dma-sites] review user frame claim anchors', file=sys.stderr)
+            return 1
+        for match in re.finditer(re.escape(anchor), raw):
+            changed = raw[:match.start()] + 'crate::dmaguard::Claim::Ok' + raw[match.end():]
+            errors = user_claims(changed)
+            if len(errors) != 1:
+                print('[dma-sites] missing user claim was not isolated', file=sys.stderr)
+                return 1
+            print('[dma-sites] killed mutant:', errors[0])
         for what, f, old, new in MUTANTS:
             if srcs[f].count(old) != 1:
                 print(f"[dma-sites] FAIL mutant '{what}': pattern not found exactly once in {f}", file=sys.stderr)
