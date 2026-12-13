@@ -123,6 +123,31 @@ replace('        pub fn init(dev:', '''        fn probe_retries(dev: &PciDevice)
                     assert_eq!(ledger - crate::iommu::usage().1, addresses.len() - 2);
                 };
                 check();
+                // Only invoke the production bitmap operations on synthetic
+                // BDFs; never program PCI registers or DMA for those peers.
+                let (word, mask) = super::plan::claim_slot(dev.bus, dev.dev, dev.func).unwrap();
+                let bits = || CLAIMED[word].load(Ordering::Acquire);
+                assert_eq!(bits(), mask);
+                let mut peers = alloc::vec::Vec::new();
+                for bit in 0..64u8 {
+                    if 1u64 << bit == mask { continue; }
+                    let peer = PciDevice { dev: (dev.dev & !7) | (bit >> 3), func: bit & 7, ..dev };
+                    let before = bits();
+                    let token = ControllerClaim::acquire(&peer).unwrap();
+                    assert_eq!(bits(), before | (1u64 << bit));
+                    assert!(ControllerClaim::acquire(&peer).is_err());
+                    peers.push((bit, token));
+                }
+                assert_eq!(bits(), u64::MAX);
+                for (bit, token) in peers {
+                    let before = bits();
+                    drop(token);
+                    assert_eq!(bits(), before & !(1u64 << bit));
+                    assert!(ControllerClaim::acquire(&dev).is_err());
+                }
+                assert_eq!(bits(), mask);
+                check();
+                crate::kprintln!("NVMe quarantine survived 63 simultaneous sibling claims and releases");
                 for irq in [false, true, false, true, false, true] {
                     let result = if irq { Self::init_irq(&dev) } else { Self::init(&dev) };
                     assert_eq!(result.err(), Some("NVMe function owned or quarantined"));
@@ -315,6 +340,7 @@ for kind in revoke bounce probe; do
 done
 RK_TEST_PARTIAL_RESET_LOSS=pair timeout 300 scripts/run-qemu.sh >target/pair.log 2>&1 || { tail -50 target/pair.log; exit 1; }
 grep -aF 'NVMe paired loss: only first and final pins retained across six retries' target/pair.log
+grep -aF 'NVMe quarantine survived 63 simultaneous sibling claims and releases' target/pair.log
 # A generic guest failure is not a witness: require the dirty DMA byte itself.
 python3 - <<'MUTANT'
 from pathlib import Path
