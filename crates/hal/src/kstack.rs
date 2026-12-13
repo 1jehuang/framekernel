@@ -25,11 +25,14 @@ const GUARD_SLACK: u64 = 64;
 /// (#DF, RSP0, NMI, `trap::ap_prepare_trap_stacks`). The old capacity
 /// (8 per AP) forgot the IST stacks: with more than ~205 APs the last
 /// registrations were silently dropped and those stacks ran unguarded.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const GUARDS_PER_AP: usize = 1 + 6 + 3;
 /// `acpi::MAX_CPUS`, restated so the Verus root needs no other module.
-const MAX_CPUS: usize = 256;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const MAX_CPUS: usize = 256;
 #[cfg(not(verus_keep_ghost))]
 const _: () = assert!(MAX_CPUS == crate::acpi::MAX_CPUS);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const GUARD_CAP: usize = MAX_CPUS * GUARDS_PER_AP;
 static AP_GUARDS: [AtomicU64; GUARD_CAP] = [const { AtomicU64::new(0) }; GUARD_CAP];
 static AP_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -42,6 +45,29 @@ static AP_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
 fn guard_slot(i: usize, cap: usize) -> Option<usize> {
     if i < cap { Some(i) } else { None }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// An AP can append one kernel, six entry and three IST guards. Keep this
+// demand independent of GUARDS_PER_AP so under-sizing the table fails.
+// `before` may be smaller than the worst case if earlier allocations failed.
+// Proves slot isolation, not atomic publication or the caller's append count.
+fn ap_guard_append_is_fresh(ap: usize, before: usize, kind: usize, prior: usize)
+    requires
+        ap < MAX_CPUS - 1,
+        before <= ap * 10,
+        kind < 1 + 6 + 3,
+        prior <= before + kind,
+{
+    let next = before + kind;
+    let slot = guard_slot(next, GUARD_CAP);
+    assert(slot == Some(next));
+    if prior < next {
+        let old = guard_slot(prior, GUARD_CAP);
+        assert(old == Some(prior) && old != slot);
+    }
+}
+} // verus!
 
 /// Record the guard page (lowest page) of a freshly allocated AP stack.
 /// A full table is a kernel bug (capacity is sized for `MAX_CPUS`): refuse
