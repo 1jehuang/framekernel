@@ -1,0 +1,79 @@
+import Std
+
+/- Chronological, serialized edits to one live lease. Identity and all
+non-signal payload are opaque. The returning fault mask is applied last. -/
+namespace RkProofs.LeaseSignals
+
+abbrev Mask := BitVec 64
+
+structure State (I P : Type) where
+  identity : I
+  payload : P
+  pending : Mask
+  blocked : Mask
+
+inductive Edit where
+  | post (mask : Mask)
+  | clear (mask : Mask)
+  | block (mask : Mask)
+
+variable {I P : Type}
+
+def step (s : State I P) : Edit → State I P
+  | .post m => { s with pending := s.pending ||| m }
+  | .clear m => { s with pending := s.pending &&& ~~~m }
+  | .block m => { s with blocked := m }
+
+def finish (s : State I P) (history : List Edit) (fault : Mask) :=
+  let live := history.foldl step s
+  { live with pending := live.pending ||| fault }
+
+/-- A pending edit only assigns the bits selected by its mask. -/
+def pendingWrite (i : Fin 64) : Edit → Option Bool
+  | .post m => if m.getLsbD i then some true else none
+  | .clear m => if m.getLsbD i then some false else none
+  | .block _ => none
+
+def blockedWrite (i : Fin 64) : Edit → Option Bool
+  | .block m => some (m.getLsbD i)
+  | _ => none
+
+/-- Scan newest first, falling back to the initial bit if never written. -/
+def latest (writes : Edit → Option Bool) (history : List Edit) (initial : Bool) :=
+  (history.reverse.findSome? writes).getD initial
+
+theorem history_bits (s : State I P) (history : List Edit) (i : Fin 64) :
+    (history.foldl step s).pending.getLsbD i =
+      latest (pendingWrite i) history (s.pending.getLsbD i) ∧
+    (history.foldl step s).blocked.getLsbD i =
+      latest (blockedWrite i) history (s.blocked.getLsbD i) := by
+  rw [← List.reverse_reverse history]
+  generalize history.reverse = rev
+  induction rev with
+  | nil => simp [latest]
+  | cons e rest ih =>
+    simp only [List.reverse_cons, List.foldl_append, List.foldl_cons, List.foldl_nil]
+    cases e with
+    | post m | clear m | block m =>
+      cases h : m[(i : Nat)] <;>
+        simp only [step, BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_not, ih.1, ih.2] <;>
+        simp [latest, List.findSome?, pendingWrite, blockedWrite, h]
+
+theorem finish_bits (s : State I P) (history : List Edit) (fault : Mask) (i : Fin 64) :
+    (finish s history fault).pending.getLsbD i =
+      (latest (pendingWrite i) history (s.pending.getLsbD i) || fault.getLsbD i) ∧
+    (finish s history fault).blocked.getLsbD i =
+      latest (blockedWrite i) history (s.blocked.getLsbD i) := by
+  obtain ⟨hp, hb⟩ := history_bits s history i
+  simp only [finish, BitVec.getLsbD_or, hp, hb, and_self]
+
+theorem preserves (s : State I P) (history : List Edit) (fault : Mask) :
+    (finish s history fault).identity = s.identity ∧
+    (finish s history fault).payload = s.payload := by
+  induction history generalizing s with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons e rest ih =>
+    specialize ih (step s e)
+    cases e <;> exact ih
+
+end RkProofs.LeaseSignals

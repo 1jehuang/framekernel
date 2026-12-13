@@ -5960,7 +5960,7 @@ impl ProcessContext {
                     e.2.sig_pending &= !bit;
                 }
                 for e in self.leased.iter_mut() {
-                    e.1.sig_pending &= !bit;
+                    tasks::lease::edit_pending(&mut e.1.sig_pending, bit, false);
                 }
             }
         }
@@ -9360,7 +9360,7 @@ impl ProcessContext {
                     th.sig_pending |= bit;
                 } else if let Some(e) = self.leased.iter_mut().find(|e| e.1.tid == t) {
                     // Merged back at its next tick, then delivered.
-                    e.1.sig_pending |= bit;
+                    tasks::lease::edit_pending(&mut e.1.sig_pending, bit, true);
                     tasks::lease::recall(e.0);
                 } else if let Some(i) = self.futex_parked.iter().position(|e| e.2.tid == t) {
                     self.futex_parked[i].2.sig_pending |= bit;

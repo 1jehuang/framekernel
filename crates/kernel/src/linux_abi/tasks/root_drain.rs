@@ -313,6 +313,19 @@ pub(super) fn matches_record(record_pid: i64, record_cpu: usize, record_tid: u64
     record_pid == pid && record_cpu == cpu && record_tid == tid
 }
 
+/// Only the pending word is writable. A clear never changes blocked signals.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures
+    *final(word) == if post { *old(word) | mask } else { *old(word) & !mask },
+))]
+pub(crate) fn edit_pending(word: &mut u64, mask: u64, post: bool) {
+    if post {
+        *word |= mask;
+    } else {
+        *word &= !mask;
+    }
+}
+
 /// The adapter projects only the saved thread ID, not registers or signals.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(super) trait Record {

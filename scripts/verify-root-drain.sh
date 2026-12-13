@@ -21,6 +21,17 @@ for clause in (
     if s.count(clause) != 1:
         raise SystemExit('review scheduler drain adapter: ' + clause)
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
+abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
+for text, clause in (
+    (abi, 'for e in self.leased.iter_mut() { tasks::lease::edit_pending(&mut e.1.sig_pending, bit, false); }'),
+    (abi, 'if let Some(e) = self.leased.iter_mut().find(|e| e.1.tid == t) { '
+          '// Merged back at its next tick, then delivered. '
+          'tasks::lease::edit_pending(&mut e.1.sig_pending, bit, true); tasks::lease::recall(e.0); }'),
+    (lease, 'pub(in crate::linux_abi) use super::root_drain::edit_pending;'),
+    (lease, 't.sig_blocked = new; IN_PLACE.fetch_add(1, Ordering::Relaxed);'),
+):
+    if text.count(clause) != 1:
+        raise SystemExit('review saved signal edit: ' + clause)
 for owner in ('old', 'cur'):
     discard = f'lease::discard(&mut s, {owner}.task.pml4, {owner}.pid);'
     clear = f'{owner}.leased.clear();'
@@ -54,7 +65,7 @@ def confined(text):
         'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);',
         'fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) { '
         'let mut t = take_saved(&mut p.leased, p.pid, pid, cpu, tid) .expect("missing lease record"); '
-        'if let Some(r) = regs { t.regs = r; } t.sig_pending |= sig; p.runnable.push_back(t); }',
+        'if let Some(r) = regs { t.regs = r; } edit_pending(&mut t.sig_pending, sig, true); p.runnable.push_back(t); }',
         'fn take_saved( leased: &mut Vec<(usize, SavedThread)>, owner: i64, pid: i64, cpu: usize, tid: u64, '
         ') -> Option<SavedThread> { super::root_drain::take_record(leased, owner, pid, cpu, tid) }',
         'impl super::root_drain::Record for SavedThread { #[inline] fn saved_tid(&self) -> u64 { self.tid } }',
@@ -73,7 +84,7 @@ for old, new in (
     ('take_saved(&mut p.leased, p.pid, pid', 'take_saved(&mut p.leased, pid, pid'),
     ('take_record(leased, owner, pid, cpu, tid)', 'take_record(leased, owner, pid, 0, tid)'),
     ('fn saved_tid(&self) -> u64 { self.tid }', 'fn saved_tid(&self) -> u64 { self.flags }'),
-    ('t.sig_pending |= sig;', 't.sig_pending = sig;'),
+    ('edit_pending(&mut t.sig_pending, sig, true);', 't.sig_pending = sig;'),
     ('p.runnable.push_back(t);', 'p.runnable.push_front(t);'),
     ('if h.pid != pid ||', 'if false ||'),
     ('struct Handback {', '#[derive(Clone)] struct Handback {'),
@@ -147,6 +158,15 @@ PY
 scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,lease_step,cpu_acct,wake_ring}.rs crates/hal/verus/{spinlock_plan,tlb_ack,tlb_retire}.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
+signals=RkProofs/LeaseSignals.lean
+{ cat "$signals"; printf '\n#print axioms RkProofs.LeaseSignals.%s\n' finish_bits preserves; } | lean -DwarningAsError=true --stdin
+for change in 's/live.pending ||| fault/fault/' 's/s.pending \&\&\& ~~~m/s.pending \&\&\& m/' 's/blocked := m/pending := m/'; do
+    if out=$(sed "$change" "$signals" | lean --stdin 2>&1); then
+        echo "lease signal mutant survived: $change" >&2; exit 1
+    fi
+    grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Lease signals: rejected $change"
+done
 remove=RkProofs/LeaseRemove.lean
 { cat "$remove"; printf '\n#print axioms LeaseRemove.%s\n' preserves_other removes_unique restorable; } | lean -DwarningAsError=true --stdin
 for change in 's/pre ++ last :: rest.reverse/pre ++ last :: last :: rest.reverse/' \

@@ -19,6 +19,7 @@
 //! the images (put back by freeze, dropped by exit/exec/kill).
 
 use super::*;
+pub(in crate::linux_abi) use super::root_drain::edit_pending;
 use crate::lease_handshake::{Lease, Merge};
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -507,11 +508,16 @@ fn handback_preserves_all_other_leases() {
         let mut regs = UserRegs::default();
         regs.rax = 99;
         let tid = 10 + chosen as u64;
+        let saved = &mut p.leased[chosen - 1].1;
+        saved.sig_blocked = 0x400;
+        edit_pending(&mut saved.sig_pending, 0x480, true);
+        edit_pending(&mut saved.sig_pending, 0x80, false);
         let pid = p.pid;
         put_back(&mut p, pid, chosen, tid, Some(regs), 0x100);
         assert_eq!(p.runnable.len(), 1);
         let t = p.runnable.front().unwrap();
-        assert_eq!((t.tid, t.regs.rax, t.sig_pending), (tid, 99, tid | 0x100));
+        assert_eq!((t.tid, t.regs.rax, t.sig_pending), (tid, 99, tid | 0x500));
+        assert_eq!(t.sig_blocked, 0x400);
         assert_eq!(p.leased.len(), 3);
         for cpu in (1..=4).filter(|&c| c != chosen) {
             let (_, t) = p.leased.iter().find(|e| e.0 == cpu).unwrap();
@@ -525,7 +531,7 @@ fn handback_preserves_all_other_leases() {
         put_back(&mut p, pid, next, id, None, 0x200);
         assert_eq!((p.leased.len(), p.runnable.len()), (2, 2));
         let first = p.runnable.front().unwrap();
-        assert_eq!((first.tid, first.regs.rax, first.sig_pending), (tid, 99, tid | 0x100));
+        assert_eq!((first.tid, first.regs.rax, first.sig_pending), (tid, 99, tid | 0x500));
         let last = p.runnable.back().unwrap();
         assert_eq!((last.tid, last.regs.rax, last.sig_pending), (id, id, id | 0x200));
         assert!(p.leased.iter().all(|e| e.0 != chosen && e.0 != next));
@@ -649,7 +655,7 @@ fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option
     if let Some(r) = regs {
         t.regs = r;
     }
-    t.sig_pending |= sig;
+    edit_pending(&mut t.sig_pending, sig, true);
     p.runnable.push_back(t);
 }
 
