@@ -123,6 +123,20 @@ def check(files, vdso):
     if gr.split() != expected_getrandom.split():
         errs.append('getrandom must use wiped storage and copy only after successful generation')
     rng = files.get('rng.rs', '')
+    # A ghost counter alone would still pass if a source word were replaced
+    # with zero, or if the mix were removed but credit were still awarded.
+    draws = ' '.join(['hal::rng::hardware_entropy_u64(),'] * 4)
+    legacy = {
+        'from_hardware': f'state: [ {draws} ], fork_epoch: 0, #[cfg(any(test, kani))] fresh_words: 4,',
+        'reseed_on_fork': f'let e = [ {draws} ]; '
+            'rng_core::reseed_mix(&mut self.state, e, self.fork_epoch); '
+            '#[cfg(any(test, kani))] { self.fresh_words = self.fresh_words.saturating_add(4); }',
+        'fork': 'fresh_words: 0, }; c.reseed_on_fork(); c }',
+        'thaw': 'fresh_words: 0, }; r.reseed_on_fork(); r }',
+    }
+    for method, fragment in legacy.items():
+        if fragment not in ' '.join(fn_body(rng, method).split()):
+            errs.append(f'{method}: review legacy draw provenance')
     drbg = files.get('sandbox_drbg.rs', '')
     for source, declaration, fields in [
         (rng, 'impl<const N: usize> Drop for SecretBytes<N>', ['0']),
@@ -196,6 +210,11 @@ def load():
 
 
 MUTANTS = [
+    ('rng.rs', 'state: [\n                hal::rng::hardware_entropy_u64(),', 'state: [0,'),
+    ('rng.rs', 'let e = [\n            hal::rng::hardware_entropy_u64(),', 'let e = [0,'),
+    ('rng.rs', 'rng_core::reseed_mix(&mut self.state, e, self.fork_epoch);', ''),
+    ('rng.rs', 'c.reseed_on_fork();', ''),
+    ('rng.rs', 'r.reseed_on_fork();', ''),
     ('rng.rs', 'hal::rng::wipe_bytes(&mut self.0);', ''),
     ('sandbox_drbg.rs', 'hal::rng::wipe_bytes(&mut self.key);', ''),
     ('sandbox_drbg.rs', 'hal::rng::wipe_bytes(&mut self.value);', ''),
