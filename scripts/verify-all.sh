@@ -83,6 +83,7 @@ GATES=(
   "check-worker-lifecycle|light|python3 scripts/check-worker-lifecycle.py --selftest|acceptance-worker"
   "ena-retire-sites|light|python3 scripts/verify-ena-retire.py --selftest|isolation"
   "ena-reset-lean|mem64|scripts/verify-ena-reset.sh|isolation"
+  "dma-guard-cas|mem64|scripts/verify-dma-guard-cas.sh|isolation"
   "peer-pressure-tests|light|python3 scripts/test-memcg-pressure.py|tenancy"
   "peer-pressure-lean|mem64|scripts/verify-peer-pressure.sh|tenancy"
   "peer-pressure-qemu|std|scripts/run-qemu-memcg-peer.sh|tenancy"
