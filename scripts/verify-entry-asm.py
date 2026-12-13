@@ -492,6 +492,13 @@ AX_EXIT = ("iretq", "sysretq")
 
 
 PREEMPT_STUBS = {"isr_lapic_timer", "isr_resched"}
+FAULT_VECTORS = {"isr_page_fault": 14, "isr_general_protection": 13,
+                 **{"isr_exc_" + name: vector for name, vector in (
+                     ("de", 0), ("db", 1), ("of", 4), ("br", 5), ("ud", 6), ("nm", 7),
+                     ("ts", 10), ("np", 11), ("ss", 12), ("mf", 16), ("ac", 17),
+                     ("mc", 18), ("xm", 19))}}
+DISPATCH = {**dict.fromkeys(PREEMPT_STUBS, "preempt_user"),
+            **dict.fromkeys(FAULT_VECTORS, "user_trap")}
 ENTRY_CS = ("cs", ("ld", "TS", -32, 1, 0))
 
 
@@ -807,8 +814,8 @@ class Checker:
                 else:
                     raise Fail(f"instruction outside the modelled subset: {txt}")
                 pc = nxt
-        if s.name in PREEMPT_STUBS:
-            need(s.origins == {True, False}, "missing kernel or user preemption path")
+        if s.name in DISPATCH or s.name == "isr_db":
+            need(s.origins == {True, False}, "missing kernel or user dispatch path")
         return s.paths
 
     def xsave_rfbm(s, st, mn):
@@ -911,8 +918,9 @@ class Checker:
             raise Fail(f"call {callee}: Rust entered on the {st.cr3} CR3 (KPTI kernel CR3 not loaded)")
         if s.spec.get("smap") and not st.ac0 and not getattr(st, "smap_off", False):
             raise Fail(f"call {callee}: SMAP on but AC not cleared")
-        if callee == "preempt_user":
-            st.preempt_calls = getattr(st, "preempt_calls", 0) + 1
+        if callee in ("preempt_user", "user_trap"):
+            need(DISPATCH.get(s.name) == callee, f"unexpected {callee} in {s.name}")
+            st.dispatch_calls = getattr(st, "dispatch_calls", 0) + 1
         c = CONTRACTS[callee]
         c.get("pre", lambda st: None)(st)
         # callee frame below rsp
@@ -935,11 +943,16 @@ class Checker:
 
     def end(s, st, how):
         s.paths += 1
-        if s.name in PREEMPT_STUBS:
+        if s.name in DISPATCH:
             kernel = st.facts.get(ENTRY_CS)
             need(kernel is not None, "missing original saved CS")
-            need(getattr(st, "preempt_calls", 0) == int(not kernel),
-                 "preempt_user must run exactly once for user entry and never for kernel entry")
+            need(getattr(st, "dispatch_calls", 0) == int(not kernel),
+                 f"{DISPATCH[s.name]} must run exactly once for user entry and never for kernel entry")
+            s.origins.add(kernel)
+        if s.name == "isr_db":
+            kernel = st.facts.get(ENTRY_CS)
+            need(kernel is not None and (how == "tailjmp") == (not kernel),
+                 "#DB continuation must be taken exactly for user origin")
             s.origins.add(kernel)
         if how not in s.spec["exits"]:
             raise Fail(f"unexpected exit {how}")
@@ -1147,6 +1160,9 @@ def trap_spec(name, errcode, smap, slots):
     seq = [syms[m.group(1)] for m in (re.match(r"call \{(\w+)\}", i) for i in srcins) if m]
     paranoid = "swapgs" in srcins
     vec = f_vec(name)
+    if name in FAULT_VECTORS:
+        need(vec == FAULT_VECTORS[name], f"{name}: unexpected vector {vec}")
+        need(errcode == (vec in {10, 11, 12, 13, 14, 17}), f"{name}: incorrect error frame")
 
     def init():
         st = St()
@@ -1165,7 +1181,7 @@ def trap_spec(name, errcode, smap, slots):
         if cal == "user_trap":
             def pre(st):
                 need(st.facts.get(ENTRY_CS) is False,
-                     "preempt_user reachable without user-origin CS")
+                     "user_trap reachable without user-origin CS")
                 need(st.r["rdi"] == P("TS", -40 - 120), "user_trap(frame) must point at PreemptFrame")
                 need(st.r["rsi"] == st.vec, f"user_trap vector esi={st.r['rsi']!r}, IDT stub is {st.vec}")
                 want = ("ld", "TS", -48, 8, 0) if st.errcode else 0
@@ -1306,14 +1322,17 @@ def _sub(old, new, nth=0):
     return m
 
 
-def _invert_dispatch(ins):
-    i = next(i for i, (_, t) in enumerate(ins) if t == "test   QWORD PTR [rsp+0x8],0x3") + 1
+def _invert_dispatch(ins, width="QWORD"):
+    tests = {f"test   {width} PTR [rsp+{offset}],0x3" for offset in ("0x8", "0x10")}
+    i = next(i for i, (_, t) in enumerate(ins) if t in tests) + 1
     a, branch = ins[i]
     assert branch.startswith("je ")
     return ins[:i] + [(a, "jne" + branch[2:])] + ins[i+1:]
 
 
 MUTANTS = [
+    ("kernel debug trap takes user continuation", "isr_db", lambda ins: _invert_dispatch(ins, "BYTE")),
+    *(("kernel fault enters user_trap", name, _invert_dispatch) for name in FAULT_VECTORS),
     ("kernel tick enters preemption", "isr_lapic_timer", _invert_dispatch),
     ("kernel IPI enters preemption", "isr_resched", _invert_dispatch),
     ("exit swapgs dropped", "syscall_entry", _drop(lambda t: t == "swapgs", 1)),
@@ -1510,7 +1529,7 @@ def main():
         elif n.startswith("isr_"):
             err = has_err(n)
             jobs.append((n, TRAP_RS, trap_spec(n, err, smap, slots)))
-    need(set(fns) >= PREEMPT_STUBS | {"syscall_entry", "iret_resume", "exit_to_kernel", "isr_nmi", "isr_db"}, "stubs missing from PDB")
+    need(set(fns) >= DISPATCH.keys() | {"syscall_entry", "iret_resume", "exit_to_kernel", "isr_nmi", "isr_db"}, "stubs missing from PDB")
     for name, text, spec in jobs:
         try:
             compare_source(name, text, fns[name])
