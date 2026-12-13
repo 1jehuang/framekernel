@@ -3,6 +3,15 @@ Memory contains bytes; CALL writes the little-endian return address. This models
 ordinary successful instruction execution, not faults, firmware or interrupt entry. -/
 namespace UefiStack
 
+/-- Four-level paging: the lower 39 bits identify the complete walk below
+the PML4, including the byte offset. The last high slot stays reserved. -/
+theorem mirror (a : Nat) (covered : a < 255 * 2^39) :
+    let hi := a + 0xffff800000000000
+    hi < 2^64 ∧ hi / 2^39 % 512 = a / 2^39 + 256 ∧
+      hi / 2^39 % 512 < 511 ∧ hi % 2^39 = a % 2^39 := by
+  dsimp
+  omega
+
 structure State where
   rsp : Nat
   rbp : Nat

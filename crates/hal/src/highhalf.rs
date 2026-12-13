@@ -302,10 +302,11 @@ mod imp {
             // memory types.
             unsafe {
                 let lo = pml4.add(i).read_volatile();
-                let hi = pml4.add(256 + i);
-                assert!(hi.read_volatile() & 1 == 0, "firmware maps the kernel half");
-                if lo & 1 != 0 {
-                    hi.write_volatile(lo & !(1 << 2));
+                let hi = pml4.add(plan::mirror_index(i).expect("invalid mirror slot"));
+                let old = hi.read_volatile();
+                assert!(old & 1 == 0, "firmware maps the kernel half");
+                if let Some(word) = plan::mirror_entry(lo, old) {
+                    hi.write_volatile(word);
                 }
             }
         }
@@ -401,6 +402,18 @@ mod tests {
             v.extend_from_slice(&e.to_le_bytes());
         }
         v
+    }
+
+    #[test]
+    fn mirror_preserves_lower_walk_and_reserves_last_slot() {
+        for i in 0..512 {
+            assert_eq!(plan::mirror_index(i), (i < 255).then_some(i + 256));
+        }
+        for flags in 0..4096 {
+            let low = 0x800f_ffff_ffff_f000 | flags;
+            assert_eq!(plan::mirror_entry(low, 1), None);
+            assert_eq!(plan::mirror_entry(low, 0), (flags & 1 != 0).then_some(low & !4));
+        }
     }
 
     #[test]

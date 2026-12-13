@@ -111,6 +111,9 @@ with tempfile.TemporaryDirectory() as d:
     need(top == checked_top and fn and 'CODE' in fn[3], 'LEA target mismatch')
     code = list(text[offset:offset+9])
     proof = scripts.parent / 'proofs/lean/RkProofs/UefiStack.lean'
+    phys = (scripts.parent / 'crates/hal/src/phys.rs').read_text()
+    literal, = re.findall(r'^pub const DIRECT_MAP_BASE: u64 = (0x[0-9a-fA-F_]+);$', phys, re.M)
+    direct = int(literal, 16)
     witness = work / 'Witness.lean'
     pre = list(text[offset-21:offset])
     def verify(code, top, prefix=pre):
@@ -133,6 +136,11 @@ theorem stable (slide i : Nat) (hi : i < 30) (xs : List (Nat × (Nat → UInt8))
     (later : ∀ x ∈ xs, {min(slots)} ≤ x.1) (m : Nat → UInt8) :
     UefiStack.patches slide xs m ({pc - 21} + i + slide) = m ({pc - 21} + i + slide) :=
   UefiStack.untouched slide {min(slots)} _ xs later (by omega) m
+theorem directAlias (a : Nat) (h : a < 255 * 2^39) :
+    let hi := a + {direct}
+    hi < 2^64 ∧ hi / 2^39 % 512 = a / 2^39 + 256 ∧
+      hi / 2^39 % 512 < 511 ∧ hi % 2^39 = a % 2^39 := UefiStack.mirror a h
+#print axioms directAlias
 #print axioms stable
 #print axioms parked
 ''')
@@ -141,7 +149,7 @@ theorem stable (slide i : Nat) (hi : i < 30) (xs : List (Nat × (Nat → UInt8))
                               text=True, capture_output=True)
     ok = verify(code, top)
     need(ok.returncode == 0, ok.stdout + ok.stderr)
-    for name in ('stable', 'parked'):
+    for name in ('stable', 'parked', 'directAlias'):
         audit = re.search(rf"'{name}' depends on axioms: \[([^\]]*)\]", ok.stdout)
         need(audit and set(audit[1].split(', ')) <= {'propext', 'Quot.sound', 'Classical.choice'},
              'unexpected axiom audit: ' + ok.stdout)

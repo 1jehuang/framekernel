@@ -10,6 +10,36 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// Skip the final low slot so the alias never touches reserved slot 511.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() <==> i < 255,
+        r matches Some(j) ==> j == i + 256 && 256 <= j < 511,
+))]
+pub const fn mirror_index(i: usize) -> Option<usize> {
+    if i < 255 { Some(i + 256) } else { None }
+}
+
+/// Neither overwrite a live destination nor synthesize a present entry.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() <==> low & 1 == 1 && high & 1 == 0,
+        r matches Some(word) ==> word & 4 == 0 && word & 1 == 1
+            && word & !4u64 == low & !4u64,
+))]
+pub fn mirror_entry(low: u64, high: u64) -> Option<u64> {
+    if low & 1 != 1 || high & 1 != 0 {
+        return None;
+    }
+    let word = low & !4u64;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(word & 4 == 0 && word & 1 == 1 && word & !4u64 == low & !4u64)
+            by (bit_vector) requires low & 1 == 1, word == low & !4u64;
+    }
+    Some(word)
+}
+
 /// RVA of one DIR64 relocation entry `v` in the block for `page`, if the
 /// 8-byte slot lies inside the image.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
