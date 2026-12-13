@@ -1531,6 +1531,18 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     // the word changed since (Linux: the wakeup dequeued us).
     let me = (proc.pid, proc.active_tid);
     let nonpriv = args.a2 & futex_shared::FUTEX_PRIVATE_FLAG == 0;
+    // A leased sibling is not a single-threaded process. Otherwise a
+    // private untimed wait could reach Legacy and return 0 without waking.
+    // The caller holds the dock. Restore before the final word check so
+    // writes from the recalled sibling are observed before parking.
+    if !nonpriv && proc.runnable.is_empty() && !proc.leased.is_empty() {
+        let mut scheduler = SCHED.lock();
+        let images = lease::reclaim(&mut scheduler, proc.task.pml4, proc.pid);
+        lease::restore(proc, images);
+        if proc.runnable.is_empty() {
+            return FutexWait::Act(SyscallAction::Return(-EAGAIN));
+        }
+    }
     let shared = nonpriv && proc.runnable.is_empty();
     if shared && SCHED.lock().life.futexes.take_woken(me.0, me.1) {
         proc.task.wait_deadline = None;

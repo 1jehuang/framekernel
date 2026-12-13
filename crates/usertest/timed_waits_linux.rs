@@ -262,7 +262,16 @@ fn tgkill_interrupts_sibling() {
         sleep_ms(20); // let it park in FUTEX_WAIT
         let pid = sys(SYS_GETPID, [0; 6]).0;
         check("gettid is per-thread", tid.load(SeqCst) != pid);
-        let (r, _) = sys(SYS_TGKILL, [pid, tid.load(SeqCst), SIGUSR1 as i64, 0, 0, 0]);
+        let target = tid.load(SeqCst);
+        let (r, err) = sys(SYS_TGKILL, [pid, target, SIGUSR1 as i64, 0, 0, 0]);
+        if r != 0 {
+            println!("timed_waits: tgkill pid={pid} tid={target} restart={restart} result={r} errno={err} finished={}", w.is_finished());
+            if w.is_finished() {
+                println!("timed_waits: premature futex result {:?}", w.join());
+                check("tgkill sibling", false);
+                return;
+            }
+        }
         check("tgkill sibling", r == 0);
         let t = Instant::now();
         while USR1_TID.load(SeqCst) == 0 && t.elapsed() < Duration::from_secs(2) {

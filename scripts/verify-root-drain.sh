@@ -6,6 +6,7 @@ python3 - <<'PY'
 from pathlib import Path
 s = ' '.join(Path('crates/kernel/src/linux_abi/tasks.rs').read_text().split())
 for clause in (
+    'if !nonpriv && proc.runnable.is_empty() && !proc.leased.is_empty() { let mut scheduler = SCHED.lock(); let images = lease::reclaim(&mut scheduler, proc.task.pml4, proc.pid); lease::restore(proc, images); if proc.runnable.is_empty() { return FutexWait::Act(SyscallAction::Return(-EAGAIN)); } } let shared = nonpriv && proc.runnable.is_empty();',
     'static NEXT: AtomicU64 = AtomicU64::new(1); let Ok(epoch) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |e| e.checked_add(1)) else { return false; }; self.lease_epoch = epoch;',
     'let ticket = root_drain::issue(self.root, self.lease_epoch, self.draining, pid)?; self.draining = true; Some(ticket)',
     'fn finish_drain(&mut self, ticket: root_drain::Ticket) -> bool { if !root_drain::accepts(self.root, self.lease_epoch, self.draining, ticket) { return false; }',
@@ -45,13 +46,18 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.HandbackNative
+lake build RkProofs.HandbackNative RkProofs.FormMigration
 audit=$(lake env lean --stdin <<'LEAN'
 import RkProofs.HandbackNative
+import RkProofs.FormMigration
+#print axioms LeaseMigration.delayed_after_moves
+#print axioms LeaseMigration.returned_after_moves
 #print axioms FormLang.Experiments.LeaseHandback.nativeDecision
 #print axioms FormLang.Experiments.LeaseHandback.decoded
 LEAN
 )
+grep -Fx "'LeaseMigration.delayed_after_moves' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+grep -Fx "'LeaseMigration.returned_after_moves' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
 for theorem in nativeDecision decoded; do
   grep -Fx "'FormLang.Experiments.LeaseHandback.$theorem' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
 done

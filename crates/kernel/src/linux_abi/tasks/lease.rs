@@ -722,3 +722,37 @@ fn moved_dock_preserves_lease_until_reclaim() {
     assert!(lease.settled(0x1000));
     lease.finish();
 }
+
+#[cfg(test)]
+#[test]
+fn private_wait_without_recovered_sibling_cannot_claim_wake() {
+    let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+    // No active hardware lease: reclaim cannot provide an image. A stale
+    // process-side record is not evidence that FUTEX_WAKE occurred.
+    p.task.pml4 = 0;
+    p.leased.push((
+        1,
+        SavedThread {
+            tid: 11,
+            sig_blocked: 0,
+            sig_pending: 0,
+            wait_deadline: None,
+            regs: UserRegs::default(),
+            child_tidptr: 0,
+            flags: 0,
+        },
+    ));
+    let args = SyscallArgs {
+        nr: SYS_FUTEX,
+        a1: 0x5000,
+        a2: 128,
+        a3: 0,
+        a4: 0,
+        a5: 0,
+        a6: 0,
+    };
+    assert!(
+        matches!(futex_wait(&mut p, &args), FutexWait::Act(SyscallAction::Return(e)) if e == -EAGAIN)
+    );
+    assert_eq!(p.leased.len(), 1);
+}
