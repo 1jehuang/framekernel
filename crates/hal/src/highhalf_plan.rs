@@ -68,6 +68,19 @@ pub const fn outside_directory(slot: u32, start: u32, len: u32) -> bool {
     len == 0 || slot as u64 + 8 <= start as u64 || start as u64 + len as u64 <= slot as u64
 }
 
+/// ELF64 static PIE uses symbol zero, type R_X86_64_RELATIVE. Compare
+/// mathematical endpoints even when a malformed slot would wrap a u64.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r <==> info == 8 && lo <= slot && slot as int + 8 <= hi as int
+        && (len == 0 || slot as int + 8 <= table as int || table as int + len as int <= slot as int),
+))]
+pub fn relative_slot(info: u64, slot: u64, lo: u64, hi: u64, table: u64, len: u64) -> bool {
+    let end = slot as u128 + 8;
+    info == 8 && lo <= slot && end <= hi as u128
+        && (len == 0 || end <= table as u128 || table as u128 + len as u128 <= slot as u128)
+}
+
 /// Move `v` by `off` iff it points into the image `[base, base + size)`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

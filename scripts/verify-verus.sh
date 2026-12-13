@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|    info == 8 && lo <= slot|    info as u32 == 8 && lo <= slot|ELF silently truncates symbol index"
+  "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|end <= table as u128|end <= table as u128 + 1|ELF patch overlaps first table byte"
+  "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|len as u128 <= slot as u128|len as u128 <= slot as u128 + 1|ELF patch overlaps final table byte"
   "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|Some(i + 256)|Some(i + 255)|mirror selects previous PML4 slot"
   "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|    Some(word)|    Some(word \| 4)|mirror exposes supervisor alias to user"
   "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|    Some(word)|    Some(word ^ 4096)|mirror substitutes adjacent table"

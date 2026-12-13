@@ -136,7 +136,8 @@ pub const R_X86_64_RELATIVE: u32 = 8;
 /// Walk an ELF64 `.rela.dyn` table of a static-pie image linked (and loaded)
 /// at `[lo, hi)`: calls `f(slot_va, link_value)` for each entry. Validates
 /// the whole table first: every entry must be `R_X86_64_RELATIVE` with its
-/// 8-byte slot inside the image, else `None` and `f` is never called.
+/// symbol index zero and its 8-byte slot inside the image but disjoint
+/// from the live table, else `None` and `f` is never called.
 pub fn for_each_relative(
     rela: &[u8],
     lo: u64,
@@ -152,8 +153,7 @@ pub fn for_each_relative(
     };
     for c in rela.chunks_exact(24) {
         let (off, info, _) = ent(c);
-        if info as u32 != R_X86_64_RELATIVE || off < lo || off.checked_add(8).is_none_or(|e| e > hi)
-        {
+        if !plan::relative_slot(info, off, lo, hi, rela.as_ptr() as u64, rela.len() as u64) {
             return None;
         }
     }
@@ -483,6 +483,7 @@ mod tests {
         for bad in [
             e(0x1ffc, 8, 0),
             e(0x1000, 1, 0),
+            e(0x1000, (1 << 32) | 8, 0),
             e(0x1000, 8, 0)[..20].to_vec(),
         ] {
             let mut t2 = t.clone();
@@ -492,6 +493,21 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn relative_slots_never_touch_live_table() {
+        let mut entries = [0u8; 48];
+        let start = entries.as_ptr() as u64;
+        entries[..8].copy_from_slice(&(start - 8).to_le_bytes());
+        entries[8] = 8;
+        entries[32] = 8;
+        for slot in start - 7..start + 48 {
+            entries[24..32].copy_from_slice(&slot.to_le_bytes());
+            assert_eq!(for_each_relative(&entries, 0, u64::MAX, |_, _| panic!()), None);
+        }
+        entries[24..32].copy_from_slice(&(start + 48).to_le_bytes());
+        assert_eq!(for_each_relative(&entries, 0, u64::MAX, |_, _| {}), Some(2));
     }
 
     #[test]
