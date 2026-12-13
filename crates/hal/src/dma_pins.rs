@@ -79,6 +79,34 @@ proof fn holds_at(s: Seq<DmaPin>, hw: int, i: int, a: u64)
     assert(i == j);
 }
 
+/// A single-slot update can't change any peer's count or pending free,
+/// even when both addresses hash to the same bucket.
+proof fn holds_other(s: Seq<DmaPin>, t: Seq<DmaPin>, h: int, g: int, i: int, addr: u64)
+    requires
+        wf(s, h), wf(t, g), 0 <= i < s.len(), t.len() == s.len(),
+        s[i].count == 0 || s[i].addr == addr,
+        t[i].count == 0 || t[i].addr == addr,
+        forall|j: int| 0 <= j < s.len() && j != i ==> t[j] == s[j],
+    ensures
+        forall|a: u64| a != addr ==> holds(t, a) == holds(s, a),
+        forall|a: u64| a != addr ==> (pinned(t, a) <==> pinned(s, a)),
+{
+    assert forall|a: u64| a != addr implies
+        holds(t, a) == holds(s, a) && (pinned(t, a) <==> pinned(s, a)) by {
+        if pinned(s, a) {
+            let j = choose|j: int| 0 <= j < s.len() && live_for(s, j, a);
+            assert(j != i);
+            holds_at(s, h, j, a);
+            holds_at(t, g, j, a);
+            assert(live_for(t, j, a));
+        } else if pinned(t, a) {
+            let j = choose|j: int| 0 <= j < t.len() && live_for(t, j, a);
+            assert(j != i);
+            assert(live_for(s, j, a));
+        }
+    }
+}
+
 } // verus!
 
 /// Outcome of [`pin`].
@@ -397,6 +425,7 @@ pub fn find_b(pins: &[DmaPin], hw: usize, buckets: &[u16], addr: u64) -> Option<
         r != Pin::Refused ==> pinned(final(pins)@, addr),
         r == Pin::Refused ==> final(pins)@ == old(pins)@,
         forall|a: u64| a != addr ==> (pinned(final(pins)@, a) <==> pinned(old(pins)@, a)),
+        forall|a: u64| a != addr ==> holds(final(pins)@, a) == holds(old(pins)@, a),
         holds(final(pins)@, addr).0 == holds(old(pins)@, addr).0 + (if r == Pin::Refused { 0nat } else { 1nat }),
         holds(final(pins)@, addr).1 == holds(old(pins)@, addr).1,
 ))]
@@ -417,10 +446,7 @@ pub fn pin_b(pins: &mut [DmaPin], hw: &mut usize, buckets: &mut [u16], addr: u64
                     lemma_bcount_update(s0, nb, b, s0.len() as int, i,
                         DmaPin { count: (s0[i].count + 1) as u32, ..s0[i] });
                 }
-                assert forall|a: u64| a != addr implies (pinned(pins@, a) <==> pinned(s0, a)) by {
-                    if pinned(s0, a) { let k = choose|k: int| 0 <= k < s0.len() && live_for(s0, k, a); assert(k != i); assert(live_for(pins@, k, a)); }
-                    if pinned(pins@, a) { let k = choose|k: int| 0 <= k < pins@.len() && live_for(pins@, k, a); assert(k != i); assert(live_for(s0, k, a)); }
-                }
+                holds_other(s0, pins@, *old(hw) as int, *hw as int, i as int, addr);
             }
             _ => {}
         }
@@ -449,10 +475,7 @@ pub fn pin_b(pins: &mut [DmaPin], hw: &mut usize, buckets: &mut [u16], addr: u64
             }
             holds_at(pins@, *hw as int, i as int, addr);
             assert(live_for(pins@, i as int, addr));
-            assert forall|a: u64| a != addr implies (pinned(pins@, a) <==> pinned(s0, a)) by {
-                if pinned(s0, a) { let k = choose|k: int| 0 <= k < s0.len() && live_for(s0, k, a); assert(k != i as int); assert(live_for(pins@, k, a)); }
-                if pinned(pins@, a) { let k = choose|k: int| 0 <= k < pins@.len() && live_for(pins@, k, a); assert(k != i as int); assert(live_for(s0, k, a)); }
-            }
+            holds_other(s0, pins@, *old(hw) as int, *hw as int, i as int, addr);
         }
     }
     r
@@ -475,6 +498,7 @@ pub fn pin_b(pins: &mut [DmaPin], hw: &mut usize, buckets: &mut [u16], addr: u64
             && live_for(old(pins)@, i, addr) && old(pins)@[i].count == 1 && old(pins)@[i].free_deferred,
         r == Unpin::NotPinned ==> !pinned(old(pins)@, addr) && final(pins)@ == old(pins)@,
         forall|a: u64| a != addr ==> (pinned(final(pins)@, a) <==> pinned(old(pins)@, a)),
+        forall|a: u64| a != addr ==> holds(final(pins)@, a) == holds(old(pins)@, a),
         holds(final(pins)@, addr).0 + (if r == Unpin::NotPinned { 0nat } else { 1nat }) == holds(old(pins)@, addr).0,
         holds(final(pins)@, addr).1 == (r == Unpin::Held && holds(old(pins)@, addr).1),
 ))]
@@ -495,10 +519,7 @@ pub fn unpin_b(pins: &mut [DmaPin], hw: usize, buckets: &mut [u16], addr: u64) -
                         lemma_bcount_update(s0, nb, b, s0.len() as int, i,
                             DmaPin { count: (s0[i].count - 1) as u32, ..s0[i] });
                     }
-                    assert forall|a: u64| a != addr implies (pinned(pins@, a) <==> pinned(s0, a)) by {
-                        if pinned(s0, a) { let k = choose|k: int| 0 <= k < s0.len() && live_for(s0, k, a); assert(k != i); assert(live_for(pins@, k, a)); }
-                        if pinned(pins@, a) { let k = choose|k: int| 0 <= k < pins@.len() && live_for(pins@, k, a); assert(k != i); assert(live_for(s0, k, a)); }
-                    }
+                    holds_other(s0, pins@, hw as int, hw as int, i as int, addr);
                 }
         }
         Unpin::Released { .. } => {
@@ -523,10 +544,7 @@ pub fn unpin_b(pins: &mut [DmaPin], hw: usize, buckets: &mut [u16], addr: u64) -
                         lemma_bcount_update(s0, nb, c, s0.len() as int, i,
                             DmaPin { addr: 0, count: 0, free_deferred: false });
                     }
-                    assert forall|a: u64| a != addr implies (pinned(pins@, a) <==> pinned(s0, a)) by {
-                        if pinned(s0, a) { let k = choose|k: int| 0 <= k < s0.len() && live_for(s0, k, a); assert(k != i); assert(live_for(pins@, k, a)); }
-                        if pinned(pins@, a) { let k = choose|k: int| 0 <= k < pins@.len() && live_for(pins@, k, a); assert(k != i); assert(live_for(s0, k, a)); }
-                    }
+                    holds_other(s0, pins@, hw as int, hw as int, i as int, addr);
                 }
         }
     }
@@ -544,6 +562,7 @@ pub fn unpin_b(pins: &mut [DmaPin], hw: usize, buckets: &mut [u16], addr: u64) -
         bwf(final(pins)@, buckets@, buckets@.len() as usize),
         r == pinned(old(pins)@, addr),
         forall|a: u64| pinned(final(pins)@, a) <==> pinned(old(pins)@, a),
+        forall|a: u64| a != addr ==> holds(final(pins)@, a) == holds(old(pins)@, a),
         holds(final(pins)@, addr) == (holds(old(pins)@, addr).0, r),
 ))]
 pub fn defer_free_b(pins: &mut [DmaPin], hw: usize, buckets: &[u16], addr: u64) -> bool {
@@ -555,6 +574,7 @@ pub fn defer_free_b(pins: &mut [DmaPin], hw: usize, buckets: &[u16], addr: u64) 
         if r {
             let i = choose|i: int| 0 <= i < s0.len() && live_for(s0, i, addr)
                 && pins@ == s0.update(i, DmaPin { free_deferred: true, ..s0[i] });
+            holds_other(s0, pins@, hw as int, hw as int, i, addr);
             holds_at(s0, hw as int, i, addr);
             holds_at(pins@, hw as int, i, addr);
             assert forall|b: int| 0 <= b < nb implies #[trigger] buckets@[b] as nat
