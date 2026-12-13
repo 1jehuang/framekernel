@@ -14,9 +14,15 @@ case ${IOMMU:-0} in
 esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-"$ROOT/scripts/build-usertests.sh"
-"$ROOT/scripts/build-bios-img.sh"  # honours BIOS_KERNEL_CMDLINE (e.g. rk.x2apic)
+if [[ -n ${BIOS_REPLAY_SHA256:-} ]]; then
+  [[ $BIOS_REPLAY_SHA256 =~ ^[a-f0-9]{64}$ ]] || exit 2
+  printf '%s  target/rust-kernel-bios.img\n' "$BIOS_REPLAY_SHA256" | sha256sum -c -
+else
+  "$ROOT/scripts/build-usertests.sh"
+  "$ROOT/scripts/build-bios-img.sh"  # honours BIOS_KERNEL_CMDLINE (e.g. rk.x2apic)
+fi
 NVME_IMG="$ROOT/target/nvme-scratch.img"
+if [[ -n ${BIOS_REPLAY_SHA256:-} ]]; then NVME_IMG=$(mktemp "$ROOT/target/nvme-replay.XXXXXXXX"); fi
 truncate -s 8M "$NVME_IMG"
 if [[ ! -f "$ROOT/target/dyn-rootfs.tar" ]]; then
   "$ROOT/scripts/build-dyn-rootfs.sh" >/dev/null
@@ -34,7 +40,7 @@ set +e
 qemu-system-x86_64 -machine q35 -smp 2 -m 256M -nographic -serial stdio -monitor none \
   "${CPU_ARGS[@]}" \
   "${IOMMU_ARGS[@]}" \
-  -drive file="$ROOT/target/rust-kernel-bios.img",format=raw,if=ide \
+  -drive file="$ROOT/target/rust-kernel-bios.img",format=raw,if=ide,snapshot=on \
   -drive file="$NVME_IMG",format=raw,if=none,id=nvm \
   -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

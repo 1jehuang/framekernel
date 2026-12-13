@@ -7,14 +7,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/target/qemu-iommu-required-serial.log"
 mkdir -p "$ROOT/target"
+runner=run-qemu.sh
+if [[ $# == 1 && $1 == --bios ]]; then
+  runner=run-qemu-bios.sh
+  LOG="$ROOT/target/qemu-bios-iommu-required-serial.log"
+elif (( $# )); then exit 2; fi
 set +e
 # IOMMU=0 with RK_REQUIRE_IOMMU=1 overrides run-qemu.sh's dev opt-out default.
-IOMMU=0 RK_REQUIRE_IOMMU=1 "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
+IOMMU=0 RK_REQUIRE_IOMMU=1 "$ROOT/scripts/$runner" | tee "$LOG"
 status=("${PIPESTATUS[@]}")
 set -e
 [[ ${status[1]} == 0 ]] || { echo 'FAIL: serial log not retained' >&2; exit 1; }
 rc=${status[0]}
 echo "kernel boot rc=$rc"
+if [[ $runner == run-qemu-bios.sh ]]; then
+  grep -aFq '[rust-kernel] legacy BIOS boot via Multiboot2 (high half: image at ' "$LOG"
+fi
 case "$rc" in
   0|35) ;;
   *) echo "FAIL: no completed guest verdict (rc=$rc)" >&2; exit 1 ;;

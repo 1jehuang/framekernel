@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# One immutable BIOS disk, two translated boots and one missing-unit control.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+rev=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
+mkdir -p target
+run=$(mktemp -d "$PWD/target/bios-dma.XXXXXXXX")
+echo "BIOS DMA revision: $rev in $run"
+printf '%s\n' "$rev" > "$run/revision"
+git archive "$rev" | tar -xf - -C "$run"
+cd "$run"
+unset BIOS_REPLAY_SHA256 BIOS_FEATURES BIOS_RUSTFLAGS BIOS_KERNEL_CMDLINE QEMU_EXTRA_ARGS AMD_IOMMU_LOG
+export BIOS_LAYOUT=mbr BIOS_ELF_ONLY=0 RELEASE=1 RK_REQUIRE_IOMMU=1 AMD_IOMMU_MODE=amd
+scripts/build-usertests.sh
+scripts/build-bios-img.sh
+disk=target/rust-kernel-bios.img
+elf=target/bios/x86_64-unknown-none/release/boot-bios
+mtype -i "$disk@@1048576" ::/kernel.elf | cmp - "$elf"
+sha256sum "$disk" "$elf" > artifacts.sha256
+read -r BIOS_REPLAY_SHA256 _ < artifacts.sha256
+export BIOS_REPLAY_SHA256
+scripts/verify-bios-lean.sh "$elf" | tee proof.log
+scripts/run-qemu-iommu.sh --bios
+scripts/run-qemu-amd-iommu.sh --bios
+scripts/run-qemu-iommu-required.sh --bios
+sha256sum -c artifacts.sha256
+echo "PASS: BIOS $rev linked handoff, VT-d, AMD-Vi and missing-unit refusal"
