@@ -23,3 +23,15 @@ for change in 's/x.testBit (2\*j) = false/x.testBit (2*j) = true/' 's/2\^64-1/2^
     grep -Fq 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Form rejected packed claim error: $change"
 done
+
+lake build RkProofs.LeaseSpin >/dev/null
+model=RkProofs/DmaDrainSpin.lean
+audit=$({ cat "$model"; echo '#print axioms DmaDrainSpin.visible'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'DmaDrainSpin.visible' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+for change in 's/if decode (load t i) = 1/if decode (load t i) = 2/' 's/decode v + 1 →/decode v + 2 →/' 's/decode u.value = decode t.value →/True →/'; do
+    if out=$(sed "$change" "$model" | lake env lean --stdin 2>&1); then
+        echo "survived: $change" >&2; exit 1
+    fi
+    grep -Fq 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Form rejected allocator drain mutation: $change"
+done

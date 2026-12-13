@@ -24,6 +24,8 @@ every production file of `crates/hal/src` and `crates/kernel/src`
 * the frame allocator's DMA pin table (`dma_pins`, `pin_buckets`,
   `pins_hw`) is never indexed, iterated or assigned directly: only the Verus
   `dma_pins::{find_b, pin_b, unpin_b, defer_free_b}` operations touch it;
+* global pin, unpin, pin query and single/bulk free wrappers forward their
+  original arguments unchanged under `FRAME_ALLOC.lock()`;
 * every table row still matches a call (no stale rows).
 
 `--mutants` re-runs the check on in-memory mutations (each must FAIL).
@@ -146,21 +148,40 @@ def user_claims(raw):
 
 
 def deferred_release(raw):
-    """Pin both dma_unpin overloads and the success-only tag clear, not allocator internals."""
+    """Check locked forwarding separately from same-named allocator methods."""
     src = strip_comments(raw)
+    wrappers = {
+        'dma_pin': 'fn dma_pin(frame: &PhysFrame) -> bool { FRAME_ALLOC.lock().dma_pin(frame) }',
+        'dma_unpin': 'fn dma_unpin(addr: u64) -> bool { FRAME_ALLOC.lock().dma_unpin(addr) }',
+        'is_dma_pinned': 'fn is_dma_pinned(addr: u64) -> bool { FRAME_ALLOC.lock().is_dma_pinned(addr) }',
+        'dealloc_frame': 'fn dealloc_frame(frame: PhysFrame) { FRAME_ALLOC.lock().dealloc_frame(frame); }',
+        'dealloc_frames': ('fn dealloc_frames(frames: impl IntoIterator<Item = PhysFrame>) -> usize '
+                           '{ FRAME_ALLOC.lock().dealloc_frames(frames) }'),
+    }
+    forwarded = {name: [] for name in wrappers}
+    actual = []
+    for name, a, b in fn_spans(src):
+        if name not in wrappers and name != 'try_dealloc_frame':
+            continue
+        body = ' '.join(src[a:b+1].split())
+        if name in wrappers and not re.match(r'fn \w+\(\s*&(?:mut )?self\b', body):
+            forwarded[name].append(body)
+        elif name in ('dma_unpin', 'try_dealloc_frame'):
+            actual.append(body)
+    errors = [f'{MM}: review FRAME_ALLOC.lock() forwarding in `{name}`'
+              for name, expected in wrappers.items() if forwarded[name] != [expected]]
     expected = [
-        'fn dma_unpin(addr: u64) -> bool { FRAME_ALLOC.lock().dma_unpin(addr)',
         ('fn dma_unpin(&mut self, addr: u64) -> bool { match crate::dma_pins::unpin_b( '
          '&mut self.dma_pins, self.pins_hw, &mut self.pin_buckets, addr, ) { '
          'crate::dma_pins::Unpin::NotPinned => false, crate::dma_pins::Unpin::Held => true, '
          'crate::dma_pins::Unpin::Released { deferred } => { if deferred { '
-         'self.try_dealloc_frame(PhysFrame::from_raw(addr)); } true } }'),
+         'self.try_dealloc_frame(PhysFrame::from_raw(addr)); } true } } }'),
         ('fn try_dealloc_frame(&mut self, frame: PhysFrame) -> bool { let addr = frame.addr; '
-         'let freed = self.try_dealloc_frame_inner(frame); if freed { crate::dmaguard::on_free(addr); } freed'),
+         'let freed = self.try_dealloc_frame_inner(frame); if freed { crate::dmaguard::on_free(addr); } freed }'),
     ]
-    actual = [' '.join(src[a:b].split()) for name, a, b in fn_spans(src)
-              if name in ('dma_unpin', 'try_dealloc_frame')]
-    return [] if sorted(actual) == sorted(expected) else [f'{MM}: review locked deferred release and tag clear']
+    if sorted(actual) != sorted(expected):
+        errors.append(f'{MM}: review locked deferred release and tag clear')
+    return errors
 
 
 def check(srcs):
@@ -239,6 +260,16 @@ def check(srcs):
 
 
 MUTANTS = [
+    ('pin wrapper redirects frame', MM, 'FRAME_ALLOC.lock().dma_pin(frame)',
+     'FRAME_ALLOC.lock().dma_pin(&PhysFrame::from_raw(frame.addr() + PAGE_SIZE))'),
+    ('free wrapper redirects frame', MM, 'FRAME_ALLOC.lock().dealloc_frame(frame);',
+     'FRAME_ALLOC.lock().dealloc_frame(PhysFrame::from_raw(frame.addr() + PAGE_SIZE));'),
+    ('bulk free wrapper skips first frame', MM, 'FRAME_ALLOC.lock().dealloc_frames(frames)',
+     'FRAME_ALLOC.lock().dealloc_frames(frames.into_iter().skip(1))'),
+    ('pin query checks neighboring frame', MM, 'FRAME_ALLOC.lock().is_dma_pinned(addr)',
+     'FRAME_ALLOC.lock().is_dma_pinned(addr + PAGE_SIZE)'),
+    ('pin query ignores locked result', MM, 'FRAME_ALLOC.lock().is_dma_pinned(addr)',
+     'FRAME_ALLOC.lock().is_dma_pinned(addr); false'),
     ('unpin wrapper redirects frame', MM, 'FRAME_ALLOC.lock().dma_unpin(addr)',
      'FRAME_ALLOC.lock().dma_unpin(addr + PAGE_SIZE)'),
     ('release skips owner deferral check', MM, 'if deferred {', 'if true {'),
