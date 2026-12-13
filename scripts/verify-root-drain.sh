@@ -75,8 +75,9 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+lake build RkProofs.LeaseRecordSpin RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 audit=$(lake env lean --stdin <<'LEAN'
+import RkProofs.LeaseRecordSpin
 import RkProofs.LeaseReentry
 import RkProofs.LeaseSplit
 import RkProofs.LeaseRemote
@@ -90,6 +91,7 @@ import RkProofs.FormRecall
 #print axioms RkProofs.LeaseSplit.beforeDeposit
 #print axioms RkProofs.LeaseSplit.pendingPid
 #print axioms LeaseReentry.refused
+#print axioms LeaseRecordSpin.visible_unique
 #print axioms LeaseSpin.agreement
 #print axioms LeaseSpin.refusal
 #print axioms FormLang.Sys.Tso.Spin.split_cas_two_winners
@@ -126,9 +128,9 @@ if out=$(sed 's/expectFree : r e = 0/expectFree : r e = 1/g' RkProofs/LeaseReent
 fi
 grep -q 'case nil' <<<"$out" || { echo "$out"; exit 1; }
 echo 'Form rejected nested CAS expecting a busy lock'
-for theorem in LeaseReentry.refused LeaseSpin.agreement LeaseSpin.refusal FormLang.Sys.Tso.Spin.split_cas_two_winners FormLang.Sys.Tso.Spin.early_unlock_stale; do
+for theorem in LeaseRecordSpin.visible_unique LeaseReentry.refused LeaseSpin.agreement LeaseSpin.refusal FormLang.Sys.Tso.Spin.split_cas_two_winners FormLang.Sys.Tso.Spin.early_unlock_stale; do
     case "$theorem" in
-        LeaseReentry.*|LeaseSpin.*) axioms='[propext, Classical.choice, Quot.sound]' ;;
+        LeaseRecordSpin.*|LeaseReentry.*|LeaseSpin.*) axioms='[propext, Classical.choice, Quot.sound]' ;;
         *) axioms='[propext, Quot.sound]' ;;
     esac
     grep -Fx "'$theorem' depends on axioms: $axioms" <<<"$audit"
@@ -194,6 +196,12 @@ if out=$(sed 's/r.2 ≠ tid/True/' RkProofs/FormMigration.lean | lake env lean -
 fi
 grep -Fq 'r.snd ≠ (cpu, tid).snd' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form migration: rejected duplicate thread admission'
+if out=$(sed 's/r.1 ≠ cpu ∧ r.2 ≠ tid/r.1 ≠ cpu/' RkProofs/LeaseRecordSpin.lean | lake env lean --stdin 2>&1); then
+    echo 'TSO edit with duplicate thread survived' >&2
+    exit 1
+fi
+grep -Fq 'Reachable.lend current guard' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form TSO: rejected non-serializable lease insertion'
 grep -Fx "'FormLang.Experiments.LeaseRecall.nativeRecall' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
 if out=$(sed 's/sub one leased/sub one shared/' RkProofs/FormRecall.lean | lake env lean --stdin 2>&1); then
     echo 'private recall ignored lease count' >&2
