@@ -22,7 +22,16 @@ for clause in (
         raise SystemExit('review scheduler drain adapter: ' + clause)
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
+restore = 'proc.active_tid = next.tid; proc.sig_blocked = next.sig_blocked; proc.thread_pending = next.sig_pending;'
+if s.count(restore) != 2 or abi.count(restore) != 2:
+    raise SystemExit('review saved signal restore sites')
 for text, clause in (
+    (abi, 'fn ready_signals(&self) -> u64 { (self.sig_pending | self.thread_pending) & !self.sig_blocked }'),
+    (abi, 'fn take_pending_signal(&mut self, mask: u64) -> Option<u64> { '
+          'crate::signal::take_pending(&mut self.thread_pending, &mut self.sig_pending, mask) }'),
+    (abi, 'let Some((sig, bit)) = signal::next_delivery( proc.thread_pending, proc.sig_pending, proc.sig_blocked, '
+          ') else { return; }; // Thread-directed instances are taken before the shared one. '
+          'if proc.thread_pending & bit != 0 { proc.thread_pending &= !bit; } else { proc.sig_pending &= !bit; }'),
     (abi, 'for e in self.leased.iter_mut() { tasks::lease::edit_pending(&mut e.1.sig_pending, bit, false); }'),
     (abi, 'if let Some(e) = self.leased.iter_mut().find(|e| e.1.tid == t) { '
           '// Merged back at its next tick, then delivered. '
@@ -176,7 +185,7 @@ scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,lease_step,cpu_a
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 signals=RkProofs/LeaseSignals.lean
-{ cat "$signals"; printf '\n#print axioms RkProofs.LeaseSignals.%s\n' finish_bits preserves commit_safe delivery_after_commit; } | lean -DwarningAsError=true --stdin
+{ cat "$signals"; printf '\n#print axioms RkProofs.LeaseSignals.%s\n' finish_bits preserves commit_safe delivery_after_commit delivery_after_dual_history; } | lean -DwarningAsError=true --stdin
 for change in 's/history false || fault.getLsbD i/history false || false/' 's/!t.blocked.getLsbD i/true/'; do
     if out=$(sed "$change" "$signals" | lean --stdin 2>&1); then
         echo "delivery mutant survived: $change" >&2; exit 1
@@ -191,7 +200,7 @@ for change in 's/proposal \&\&\& ~~~forced/proposal \&\&\& forced/' 's/if proces
     grep -Eq 'error: (unsolved goals|Tactic `rewrite` failed)'  <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Lease mask: rejected $change"
 done
-for change in 's/live.pending ||| fault/fault/' 's/s.pending \&\&\& ~~~m/s.pending \&\&\& m/' 's/blocked := m/pending := m/'; do
+for change in 's/!latest (blockedWrite i) threadHistory (t.blocked.getLsbD i)/!t.blocked.getLsbD i/' 's/live.pending ||| fault/fault/' 's/s.pending \&\&\& ~~~m/s.pending \&\&\& m/' 's/blocked := m/pending := m/'; do
     if out=$(sed "$change" "$signals" | lean --stdin 2>&1); then
         echo "lease signal mutant survived: $change" >&2; exit 1
     fi

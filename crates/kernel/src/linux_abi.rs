@@ -9568,12 +9568,11 @@ fn sys_itimer(args: &SyscallArgs) -> i64 {
 fn deliver_pending_signal(ret: i64, out: &mut SyscallAction, rewind: bool) {
     let mut guard = cur_proc().lock();
     let Some(proc) = guard.as_mut() else { return };
-    let ready = proc.ready_signals();
-    if ready == 0 {
+    let Some((sig, bit)) = signal::next_delivery(
+        proc.thread_pending, proc.sig_pending, proc.sig_blocked,
+    ) else {
         return;
-    }
-    let sig = ready.trailing_zeros() as u64 + 1;
-    let bit = signal::sigbit(sig);
+    };
     // Thread-directed instances are taken before the shared one.
     if proc.thread_pending & bit != 0 {
         proc.thread_pending &= !bit;

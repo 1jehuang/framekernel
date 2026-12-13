@@ -118,4 +118,28 @@ theorem delivery_after_commit (s t : State I P) (proposal forced process fault :
   cases h : history.reverse.findSome? (pendingWrite i) <;>
     simp [latest, h] at clean ⊢ <;> grind
 
+/-- Independent histories may both change pending bits. An untouched bit can
+    survive from either initial set only if blocked at commit. Delivery uses
+    the latest thread mask, even when it unmasks such a surviving bit. -/
+theorem delivery_after_dual_history {J Q : Type} (s t : State I P) (process : State J Q)
+    (proposal forced fault : Mask) (processHistory threadHistory : List Edit) (i : Fin 64)
+    (ok : commitMask s proposal forced process.pending = some t) :
+    (((finish process processHistory 0).pending ||| (finish t threadHistory fault).pending) &&&
+      ~~~(finish t threadHistory fault).blocked).getLsbD i =
+      ((latest (pendingWrite i) processHistory
+          (process.pending.getLsbD i && t.blocked.getLsbD i) ||
+        latest (pendingWrite i) threadHistory (t.pending.getLsbD i && t.blocked.getLsbD i) ||
+        fault.getLsbD i) && !latest (blockedWrite i) threadHistory (t.blocked.getLsbD i)) := by
+  have clean := congrArg (fun x : Mask => x.getLsbD i)
+    (commit_safe s t proposal forced process.pending ok).2.2
+  have inherited : (process.pending.getLsbD i && t.blocked.getLsbD i) = process.pending.getLsbD i ∧
+      (t.pending.getLsbD i && t.blocked.getLsbD i) = t.pending.getLsbD i := by
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_not] at clean
+    cases h : t.blocked.getLsbD i <;> simp [h] at clean ⊢ <;> grind
+  obtain ⟨hp, _⟩ := finish_bits process processHistory 0 i
+  obtain ⟨ht, hb⟩ := finish_bits t threadHistory fault i
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_not, hp, ht, hb,
+    inherited.1, inherited.2, Bool.or_assoc]
+  simp
+
 end RkProofs.LeaseSignals

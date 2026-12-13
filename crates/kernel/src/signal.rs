@@ -101,6 +101,33 @@ impl SigTable {
     }
 }
 
+/// Ordinary delivery chooses the lowest unblocked number across both
+/// sources, unlike signalfd. The caller prefers the thread only on ties.
+#[inline]
+pub(crate) fn next_delivery(thread: u64, process: u64, blocked: u64) -> Option<(u64, u64)> {
+    let ready = (process | thread) & !blocked;
+    if ready == 0 {
+        return None;
+    }
+    let sig = u64::from(ready.trailing_zeros()) + 1;
+    Some((sig, sigbit(sig)))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn prove_next_delivery_exact() {
+    let (t, p, blocked): (u64, u64, u64) = kani::any();
+    match next_delivery(t, p, blocked) {
+        None => assert!(t & !blocked == 0 && p & !blocked == 0),
+        Some((sig, bit)) => {
+            assert!(sig >= 1 && sig <= 64 && bit == 1u64 << (sig - 1));
+            assert!(bit & blocked == 0 && (bit & t != 0 || bit & p != 0));
+            let lower = (bit - 1) & !blocked;
+            assert!(lower & t == 0 && lower & p == 0);
+        }
+    }
+}
+
 /// Thread-directed signals take precedence; select the lowest eligible
 /// number within that source. Leave the other source intact even on ties.
 #[inline]
@@ -121,6 +148,8 @@ pub(crate) fn take_pending(thread: &mut u64, process: &mut u64, mask: u64) -> Op
 fn pending_priority_and_ties() {
     let mut thread = (1u64 << 63) | 2;
     let mut process = thread | 1;
+    assert_eq!(next_delivery(thread, process, 2), Some((1, 1)));
+    assert_eq!(next_delivery(thread, process, !0), None);
     assert_eq!(take_pending(&mut thread, &mut process, !2), Some(64));
     assert_eq!(take_pending(&mut thread, &mut process, 0), None);
     for sig in [2, 1, 2, 64] {
