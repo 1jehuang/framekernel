@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
-# dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+# Require translated DMA and interrupt remapping throughout the five boots.
 STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
-export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
+export RK_REQUIRE_IOMMU=1
 # Live snapshot phase 3d two-boot test: a sealed image exported on one boot
 # imports and thaws on the next boot with the same firmware host key
 # (UEFI variable RkSnapKey, NV+BS only) and is refused otherwise.
@@ -71,11 +70,12 @@ boot() { # n vars
   fi
   truncate -s 64M "$img"
   dd if="$RUN/rootfs$n.tar" of="$img" bs=512 seek=100 conv=notrunc status=none
+  cmp -n "$(stat -c %s "$RUN/rootfs$n.tar")" "$RUN/rootfs$n.tar" "$img" 0 51200
   set +e
   # Console-stall kill (180s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
   : > "$RUN/boot$n.log"
   "$STALL_RUN" "${QEMU_STALL_SECS:-180}" "$RUN/boot$n.log" \
-  timeout 300 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp 2 -m 1G \
+  timeout 300 qemu-system-x86_64 -machine q35,kernel-irqchip=split -device intel-iommu,aw-bits=48,intremap=on -enable-kvm -cpu host -smp 2 -m 1G \
     -nographic -serial stdio -monitor none \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive if=pflash,format=raw,file="$RUN/$vars.fd" \
@@ -86,6 +86,8 @@ boot() { # n vars
   set -e
   grep -av '^[0-9a-f]\{64,\}$' "$RUN/boot$n.log" | grep -aE 'host key|XBOOT-(IMG|END|THAWED|LOCAL-THAWED|REJECTED)|acct\] snapshot|snap_xboot|PANIC|CHECK' | sed "s/^/[boot$n] /"
   [[ $rc -eq 33 ]] || { echo "boot $n: QEMU rc=$rc" >&2; tail -30 "$RUN/boot$n.log" >&2; exit 1; }
+  python3 scripts/check-dma-ledger.py "$RUN/boot$n.log" --backend VT-d
+  grep -aFq 'interrupt remapping on (256 IRTEs, all blocked; compat format blocked)' "$RUN/boot$n.log"
 }
 need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; exit 1; }; }
 
@@ -95,7 +97,9 @@ boot 1 keyA
 need 1 'snapshot host key: Firmware'; need 1 XBOOT-LOCAL-THAWED; need 1 XBOOT-END
 python3 scripts/extract-xboot-image.py "$RUN/boot1.log" "$RUN/export.img"
 python3 scripts/xboot_store.py publish "$RUN/store" workspace "$RUN/export.img" > "$RUN/published.digest"
-python3 scripts/xboot_store.py read "$RUN/store" workspace "$STAGE/xboot/in.img"
+digest=$(sha256sum < "$RUN/export.img" | cut -d' ' -f1)
+cmp <(printf '%s\n' "$digest") "$RUN/published.digest"
+python3 scripts/xboot_store.py read-digest "$RUN/store" "$digest" "$STAGE/xboot/in.img"
 want=$(stat -c %s "$STAGE/xboot/in.img")
 
 sha256sum < "$RUN/export.img" > "$RUN/export-image.sha256"
