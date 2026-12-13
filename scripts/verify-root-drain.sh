@@ -15,6 +15,7 @@ for clause in (
         raise SystemExit('review scheduler drain adapter: ' + clause)
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 for clause, count in (
+    ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, tid, regs, sig); s.rq.release_on(cpu, now_ns()); s.rq.remove((pid, tid));', 1),
     ('match scan_owner(&s, c) { Some(pid) => (pid, s.life.lease_epoch),', 1),
     ('let domain = admitting_domain(s)?; if !super::root_drain::scan_valid(s.life.lease_epoch, epoch, scan_owner(s, cpu), pid) { return None; } Some(domain)', 1),
     ('let mut s = SCHED.lock(); let domain = revalidate(&s, c, epoch, pid)?; let t = p.runnable.remove(i)?;', 1),
@@ -28,6 +29,14 @@ PY
 scripts/verify-verus.sh --roots crates/kernel/verus/root_drain.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
+migration=RkProofs/LeaseMigration.lean
+lean -DwarningAsError=true "$migration"
+if out=$(sed 's/^    else s$/    else { s with pending := none }/' "$migration" | lean --stdin 2>&1); then
+    echo 'drop on migrated dock survived' >&2
+    exit 1
+fi
+grep -q 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Lease migration: rejected drop on miss'
 model=RkProofs/RootDrain.lean
 lean -DwarningAsError=true "$model"
 if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1); then

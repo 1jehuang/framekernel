@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|_ => Destination::Retry,|_ => Destination::Dock,|stale dock consumes migrated lease"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|Some(p) => active == epoch && epoch != 0 && p == pid|Some(p) => epoch != 0 && p == pid|dock scan accepts replacement root"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|    pid as u64|    pid as u32 as u64|AP handback truncates signed PID"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|active == epoch && p == pid|p == pid|AP reply ignores active epoch"

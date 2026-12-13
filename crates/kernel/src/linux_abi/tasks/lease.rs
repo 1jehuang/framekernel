@@ -266,11 +266,18 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
         if !owns_completion(&s, epoch, cpu, pid, tid) {
             return true;
         }
-        if let Some(p) = g.as_mut().filter(|p| p.pid == pid) {
-            put_back(p, tid, regs, sig);
-        } else if let Some(p) = s.parked.get_mut(&pid) {
-            put_back(&mut p.proc, tid, regs, sig);
-        }
+        // The owner may have migrated between dropping SCHED and locking
+        // its old dock. Retry from the owner lookup without consuming pid
+        // or releasing the runqueue claim. Reclaim can still request SLOT.
+        use super::root_drain::{Destination, destination};
+        let target = match destination(g.as_ref().map(|p| p.pid), pid, s.parked.contains_key(&pid))
+        {
+            Destination::Dock => g.as_mut(),
+            Destination::Parked => s.parked.get_mut(&pid).map(|p| &mut *p.proc),
+            Destination::Retry => return false,
+        };
+        let Some(target) = target else { return false };
+        put_back(target, tid, regs, sig);
         s.rq.release_on(cpu, now_ns());
         s.rq.remove((pid, tid));
         true
@@ -685,4 +692,33 @@ pub(super) fn nudge(cpu: usize) {
     if let Some(c) = idle {
         kick_cpu(c);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn moved_dock_preserves_lease_until_reclaim() {
+    use super::root_drain::{Destination, destination};
+    let lease = Lease::new();
+    lease.publish(7, 0x1000);
+    for dock in [None, Some(8), None] {
+        assert_eq!(
+            lease.merge_step(
+                || panic!(),
+                || { destination(dock, 7, false) != Destination::Retry }
+            ),
+            Merge::Retry
+        );
+        assert_eq!(lease.leased(), 7);
+    }
+    assert_eq!(destination(Some(8), 7, true), Destination::Parked);
+    assert_eq!(destination(Some(7), 7, false), Destination::Dock);
+    assert!(lease.request(0x1000, 7));
+    let mut deposits = 0;
+    assert_eq!(lease.merge_step(|| deposits += 1, || panic!()), Merge::Slot);
+    assert_eq!(lease.merge_step(|| deposits += 1, || panic!()), Merge::None);
+    assert_eq!(deposits, 1);
+    assert!(!lease.settled(0x1000));
+    lease.left();
+    assert!(lease.settled(0x1000));
+    lease.finish();
 }

@@ -66,6 +66,29 @@ pub(super) fn scan_valid(active: u64, epoch: u64, owner: Option<i64>, pid: i64) 
     }
 }
 
+/// Only for a still-current lease after dropping SCHED to try the dock.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Destination {
+    Dock,
+    Parked,
+    Retry,
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures (r is Dock) == (dock == Some(pid)),
+            (r is Parked) == (dock != Some(pid) && parked),
+            (r is Retry) == (dock != Some(pid) && !parked),
+))]
+pub(super) fn destination(dock: Option<i64>, pid: i64, parked: bool) -> Destination {
+    match dock {
+        Some(found) if found == pid => Destination::Dock,
+        _ if parked => Destination::Parked,
+        _ => Destination::Retry,
+    }
+}
+
 /// A lease completion must still belong to the same lifetime and thread.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
