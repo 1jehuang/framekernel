@@ -29,6 +29,15 @@ pub const fn dir64_rva(page: u32, v: u16, size_of_image: u32) -> Option<u32> {
     Some(rva)
 }
 
+/// An unaligned patch must not touch even one byte of the live directory.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r <==> len == 0 || slot as int + 8 <= start as int || start as int + len as int <= slot as int,
+))]
+pub const fn outside_directory(slot: u32, start: u32, len: u32) -> bool {
+    len == 0 || slot as u64 + 8 <= start as u64 || start as u64 + len as u64 <= slot as u64
+}
+
 /// Move `v` by `off` iff it points into the image `[base, base + size)`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

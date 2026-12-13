@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|slot as u64 + 8 <= start as u64|slot as u64 + 7 <= start as u64|DIR64 overlaps first directory byte"
+  "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|len as u64 <= slot as u64|len as u64 <= slot as u64 + 1|DIR64 overlaps last directory byte"
   "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    acknowledged && !still_stale|    acknowledged|CoW copy ignores racing failure"
   "crates/hal/verus/fork_plan.rs|crates/hal/src/fork_plan.rs|    acknowledged && !still_stale|    !still_stale|CoW copy ignores missing recovery ACK"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|e.extend_scan(index);|let _ = index;|join omits scan extension"

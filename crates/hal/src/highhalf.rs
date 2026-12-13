@@ -108,6 +108,17 @@ pub fn for_each_dir64(relocs: &[u8], size_of_image: u32, mut f: impl FnMut(u32))
     Some(n)
 }
 
+fn preflight(relocs: &[u8], layout: &PeLayout) -> Option<usize> {
+    if relocs.len() != layout.reloc_size as usize {
+        return None;
+    }
+    let mut safe = true;
+    let count = for_each_dir64(relocs, layout.size_of_image, |slot| {
+        safe &= plan::outside_directory(slot, layout.reloc_rva, layout.reloc_size);
+    })?;
+    safe.then_some(count)
+}
+
 /// Relocated value of one DIR64 slot: only pointers into the image move.
 #[inline]
 pub fn relocate_value(v: u64, base: u64, size: u64) -> u64 {
@@ -255,7 +266,9 @@ mod imp {
             )
         };
         // Validate the whole directory before touching anything.
-        let n = for_each_dir64(relocs, l.size_of_image, |_| {}).expect("malformed PE relocations");
+        // The second pass holds a shared slice throughout. Even an in-image
+        // write must not alias it or rewrite a later block after validation.
+        let n = preflight(relocs, &l).expect("malformed or self-modifying PE relocations");
         with_wp_clear(|| {
             mirror_low(pml4);
             for_each_dir64(relocs, l.size_of_image, |rva| {
@@ -388,6 +401,20 @@ mod tests {
             v.extend_from_slice(&e.to_le_bytes());
         }
         v
+    }
+
+    #[test]
+    fn preflight_preserves_directory() {
+        let layout = PeLayout {
+            size_of_image: 0x3000,
+            reloc_rva: 0x1100,
+            reloc_size: 12,
+        };
+        for offset in 0xf8..=0x10c {
+            let d = block(0x1000, &[0xa000 + offset, 0xa200]);
+            let adjacent = offset == 0xf8 || offset == 0x10c;
+            assert_eq!(preflight(&d, &layout), adjacent.then_some(2));
+        }
     }
 
     #[test]
