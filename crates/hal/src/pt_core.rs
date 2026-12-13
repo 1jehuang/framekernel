@@ -1204,6 +1204,18 @@ pub(crate) proof fn lemma_walk_same_upto<M: TableMemory>(a: M, b: M, root: u64, 
 
 } // verus!
 
+#[cfg(verus_keep_ghost)]
+verus! {
+/// The physical frame and U/S decision checked before publication must
+/// survive software metadata and the final walk. No ownership assumption.
+pub(crate) open spec fn claim_matches(entry: Option<u64>, frame: u64, flags: u64) -> bool {
+    match entry {
+        Some(e) => e & 0x000f_ffff_ffff_f000u64 == frame && e & 4 == flags & 4,
+        None => false,
+    }
+}
+} // verus!
+
 /// Admit and install a 4 KiB leaf under `root`. Replaces an existing 4K leaf.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -1211,6 +1223,7 @@ pub(crate) proof fn lemma_walk_same_upto<M: TableMemory>(a: M, b: M, root: u64, 
     ensures
         path_effect(*old(m), *final(m), root, vaddr, if r is Ok { 3int } else { 2int }),
         upper_bits(*old(m), *final(m), root, vaddr, flags.0 & FLAG_USER),
+        r is Ok ==> claim_matches(pe(*final(m), root, vaddr, 3), frame, flags.0),
         r is Ok ==> pe(*final(m), root, vaddr, 3) == Some(leaf_spec(frame, flags.0)),
         r is Ok ==> leaf_ok(leaf_spec(frame, flags.0), vaddr),
         r is Ok ==> r->Ok_0 == match view(*old(m), root, vaddr) { Some(e) => e, None => 0u64 },
@@ -1237,6 +1250,7 @@ pub(crate) fn map_4k_in<M: TableMemory>(
     ensures
         path_effect(*old(m), *final(m), root, vaddr, if r is Ok { 3int } else { 2int }),
         upper_bits(*old(m), *final(m), root, vaddr, flags.0 & FLAG_USER),
+        r is Ok ==> claim_matches(pe(*final(m), root, vaddr, 3), frame, flags.0),
         r is Ok ==> pe(*final(m), root, vaddr, 3) == Some(leaf_spec(frame, flags.0) | soft),
         r is Ok ==> leaf_ok(leaf_spec(frame, flags.0) | soft, vaddr),
         r is Ok ==> soft & !(FLAG_SHARED | COW_SOFT) == 0,
@@ -1265,6 +1279,12 @@ pub(crate) fn map_4k_soft_in<M: TableMemory>(
     proof! {
         let l = leaf_spec(frame, flags.0);
         let va = vaddr;
+        let f = flags.0;
+        assert((l | soft) & 0x000f_ffff_ffff_f000u64 == frame && (l | soft) & 4 == f & 4) by (bit_vector)
+            requires l & 0x000f_ffff_ffff_f000u64 == frame,
+                l == frame | f || l == frame | f | 1u64,
+                soft & !((1u64 << 9) | (1u64 << 11) | (1u64 << 52) | (0x3fu64 << 53)) == 0;
+        assert(claim_matches(Some(leaf), frame, f));
         // Soft bits never add W, U or P, nor remove NX: leaf_ok survives.
         assert(soft & !((1u64 << 9) | (1u64 << 11) | (1u64 << 52) | (0x3fu64 << 53)) == 0 ==> (
             ((l | soft) & 2 != 0) == (l & 2 != 0) && ((l | soft) & 4 != 0) == (l & 4 != 0)
