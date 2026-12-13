@@ -27,7 +27,9 @@ jobs:
           lake env lean RkProofs/Audit.lean 2>&1 | tee "$RUNNER_TEMP/lean-audit.log"
           python3 ../../scripts/check-lean-audit-output.py RkProofs/Audit.lean "$RUNNER_TEMP/lean-audit.log"
       - name: Lean-Rust link gate (drift + proofs + mutants)
-        run: ./scripts/verify-lean-link.sh
+        run: bash scripts/verify-lean-link.sh
+      - name: Form invocation reuse and cache negative controls
+        run: scripts/verify-form-reuse.sh
       - name: Embedded vDSO time conversion and changed-divisor control
         run: bash scripts/verify-vdso-time-lean.sh
       - name: Lean BIOS trampoline (actual linked Multiboot2 ELF)

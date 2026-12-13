@@ -14,3 +14,7 @@ import RkProofs.RustIsolation
 import RkProofs.RustCost
 import RkProofs.RustSnapshot
 import RkProofs.BiosTrace
+import RkProofs.UpstreamKScrub
+import RkProofs.InvocationReuse
+import RkProofs.UpstreamBootCacheLive
+import RkProofs.FormFrameBridge

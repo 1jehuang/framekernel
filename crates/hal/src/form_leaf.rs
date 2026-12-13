@@ -49,6 +49,32 @@ pub const FRAME_WORDS: usize = 512;
 #[cfg(all(feature = "form-leaf", form_leaf_linked))]
 include!("../form_frame_abi.rs");
 
+/// Form leaves receive word indices. For a valid aligned slice every
+/// addressed byte, including the last byte of the last word, is preserved.
+#[cfg(any(verus_keep_ghost, test, all(feature = "form-leaf", form_leaf_linked)))]
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == addr / 8,
+        addr % 8 == 0 ==> 8 * r == addr,
+))]
+fn word_index(addr: u64) -> u64 {
+    addr / 8
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub proof fn indexed_byte(addr: u64, r: u64, i: nat, byte: nat)
+        requires
+            8 * r == addr,
+            byte < 8,
+            addr + 8 * i + 7 <= u64::MAX,
+        ensures
+            8 * (r + i) + byte == addr + 8 * i + byte,
+            8 * (r + i) + byte <= u64::MAX,
+    {}
+}
+
 /// Shim: pointer API to the word-index leaf.
 #[cfg(all(feature = "form-leaf", form_leaf_linked))]
 #[inline]
@@ -56,7 +82,7 @@ unsafe fn rk_form_bulk_copy(dst: *mut u64, src: *const u64, n: usize) {
     debug_assert!(dst.is_aligned() && src.is_aligned());
     // SAFETY: forwarded from the caller; aligned pointers make `addr / 8`
     // exact, so the leaf addresses exactly `[dst, dst + n)`, `[src, src + n)`.
-    unsafe { form_bulk_copy(dst as u64 / 8, src as u64 / 8, n as u64) }
+    unsafe { form_bulk_copy(word_index(dst as u64), word_index(src as u64), n as u64) }
 }
 
 /// Shim: pointer API to the word-index frame-zero leaf (`FRAME_WORDS` words).
@@ -65,7 +91,7 @@ unsafe fn rk_form_bulk_copy(dst: *mut u64, src: *const u64, n: usize) {
 unsafe fn rk_form_frame_zero(dst: *mut u64) {
     debug_assert!(dst.is_aligned());
     // SAFETY: forwarded from the caller (`FRAME_WORDS` writable words at `dst`).
-    unsafe { form_frame_zero(dst as u64 / 8) }
+    unsafe { form_frame_zero(word_index(dst as u64)) }
 }
 
 /// True when the FormLang leaves are linked into this build.
@@ -270,6 +296,18 @@ mod tests {
                 zero_words_rust(&mut b, FRAME_WORDS);
                 assert_eq!(a, b, "frame zero diverged: len={len} iter={iter}");
                 assert!(copy_post(&old, &zeros, FRAME_WORDS, &a));
+            }
+        }
+    }
+
+    #[test]
+    fn shim_word_addresses() {
+        for base in [0, 4096, 1 << 48, u64::MAX - 4095] {
+            for offset in 0..4096 {
+                assert_eq!(
+                    (word_index(base) + offset / 8) * 8 + offset % 8,
+                    base + offset
+                );
             }
         }
     }

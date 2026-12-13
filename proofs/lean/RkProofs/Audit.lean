@@ -25,3 +25,11 @@ import RkProofs.RustCost
 #print axioms FormLang.RustSnapshot.restore_child_reseeded
 #print axioms FormLang.RustSnapshot.snapshot_facts_pinned
 #print axioms FormLang.RustIsolation.noninterference
+#print axioms UpstreamKScrub.scrub_frames
+#print axioms UpstreamKScrub.tenant_reuse
+#print axioms RkProofs.UpstreamKGuest.invocation_bound
+#print axioms RkProofs.UpstreamBootCacheLive.tenant_miss_after_loads
+#print axioms RkProofs.InvocationReuse.independent
+#print axioms RkProofs.InvocationReuse.exterior
+#print axioms RkProofs.InvocationReuse.bounded_reuse
+#print axioms RkProofs.FormFrameBridge.same_bytes

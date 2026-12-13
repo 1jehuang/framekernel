@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/form_leaf.rs|crates/hal/src/form_leaf.rs|    addr / 8|    addr / 4|Form shim doubles word index"
   "crates/hal/verus/session_step.rs|crates/hal/src/session_step.rs|current >= 0xffff_ffff_ffff {|current > 0xffff_ffff_ffff {|session exceeds 48-bit core owner"
   "crates/hal/verus/session_step.rs|crates/hal/src/session_step.rs|Some(current + 1)|Some(current)|session ID reused"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|wait_transition(s, limit, 1)|wait_transition(s, limit, 0)|NVMe disable waits for enable instead"
