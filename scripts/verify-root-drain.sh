@@ -49,7 +49,7 @@ def confined(text):
         'fn reclaim(life: &RootLifetime, rq: &mut RunQueue, pml4: u64, pid: i64)',
         'if h.pid != pid || !retire_handback(life, rq, c, &h)',
         'matches_claim(&s.life, &s.rq, serial, epoch, cpu, pid, tid)',
-        'at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed); p.leased.push((cpu, t)); '
+        'at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed); super::root_drain::append_record(&mut p.leased, cpu, t); '
         '// Publish before dropping SCHED so a drain cannot miss the claim. '
         'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);',
         'fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) { '
@@ -67,8 +67,8 @@ if not confined(lease):
     raise SystemExit('review scheduler handback confinement')
 for old, new in (
     ('if p.proc.pid != pid', 'if false'),
-    ('p.leased.push((cpu, t));', ''),
-    ('p.leased.push((cpu, t));', 'p.leased.push((0, t));'),
+    ('super::root_drain::append_record(&mut p.leased, cpu, t);', ''),
+    ('super::root_drain::append_record(&mut p.leased, cpu, t);', 'super::root_drain::append_record(&mut p.leased, 0, t);'),
     ('.expect("missing lease record")', '.unwrap()'),
     ('take_saved(&mut p.leased, p.pid, pid', 'take_saved(&mut p.leased, pid, pid'),
     ('take_record(leased, owner, pid, cpu, tid)', 'take_record(leased, owner, pid, 0, tid)'),
@@ -93,7 +93,7 @@ for clause, count in (
     ('rq.release_on(cpu, now); rq.remove((pid, tid)); if parked && rq.is_blocked((pid, 0)) { rq.enqueue((pid, 0)); }', 1),
     ('match scan_owner(&s, c) { Some(pid) => (pid, s.life.lease_epoch),', 1),
     ('let domain = admitting_domain(s)?; if !super::root_drain::scan_valid(s.life.lease_epoch, epoch, scan_owner(s, cpu), pid) { return None; } Some(domain)', 1),
-    ('let mut s = SCHED.lock(); let gate = s.life.ap_gate()?; let domain = revalidate(&s, c, epoch, pid)?; // SCHED excludes concurrent publication and reclaim. A busy SLOT // is a retry, never a reason to wait or consume a runnable thread. let lease = LEASE.get(cpu)?; let occupied = SLOT.get(cpu)?.try_lock()?.is_some(); if !super::root_drain::available( cpu, NCPU, lease.leased(), lease.held.load(Ordering::Acquire), lease.want.load(Ordering::Acquire), occupied, ) { return None; } // The dock and SCHED stay locked through insertion. Check both // projections before consuming a serial or removing the runnable. let candidate = p.runnable.get(i)?.tid; if !p .leased .iter() .all(|(owner, t)| super::root_drain::distinct_record(*owner, t.tid, cpu, candidate)) { return None; } static NEXT: AtomicU64 = AtomicU64::new(1); let serial = reserve(&NEXT)?; let t = p.runnable.remove(i)?; at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);', 1),
+    ('let mut s = SCHED.lock(); let gate = s.life.ap_gate()?; let domain = revalidate(&s, c, epoch, pid)?; // SCHED excludes concurrent publication and reclaim. A busy SLOT // is a retry, never a reason to wait or consume a runnable thread. let lease = LEASE.get(cpu)?; let occupied = SLOT.get(cpu)?.try_lock()?.is_some(); if !super::root_drain::available( cpu, NCPU, lease.leased(), lease.held.load(Ordering::Acquire), lease.want.load(Ordering::Acquire), occupied, ) { return None; } // The dock and SCHED stay locked through insertion. Check both // projections before consuming a serial or removing the runnable. let candidate = p.runnable.get(i)?.tid; if !super::root_drain::can_lend(&p.leased, cpu, candidate) { return None; } static NEXT: AtomicU64 = AtomicU64::new(1); let serial = reserve(&NEXT)?; let t = p.runnable.remove(i)?; at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);', 1),
     ('let active = life.lease_epoch; let current = rq.current_on(cpu); let assigned = at(&ASSIGN, cpu).load(Ordering::Relaxed); let fresh = verdict(assigned, serial, current, pid, tid); let allowed = verdict(active, epoch, current, pid, tid); if let Some((owner, thread)) = current { let (root, assignment) = paired_words(active, epoch, assigned, serial, owner, pid, thread, tid); hal::form_handback::check_pair(root, allowed, assignment, fresh); } allowed && fresh', 1),
     ('let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed);', 1),
     ('let image = Handback { cpu, serial, epoch, pid, tid, regs, sig, };', 1),

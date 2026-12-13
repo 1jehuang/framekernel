@@ -363,6 +363,38 @@ pub(super) fn take_record<T: Record>(xs: &mut Vec<(usize, T)>, owner: i64, pid: 
     Some(remove_at(xs, i)?.1)
 }
 
+/// A collision on either projection prevents admission, even when the full
+/// pair does not occur. Check before consuming a serial or runnable image.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> forall|j:int| 0 <= j < xs@.len() ==>
+        (#[trigger] xs@[j]).0 != cpu && xs@[j].1.id() != tid,
+))]
+pub(super) fn can_lend<T: Record>(xs: &[(usize, T)], cpu: usize, tid: u64) -> bool {
+    let mut n = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        n <= xs@.len(),
+        forall|j:int| 0 <= j < n ==> (#[trigger] xs@[j]).0 != cpu && xs@[j].1.id() != tid,
+        decreases xs@.len() - n,
+    ))]
+    while n < xs.len() {
+        let e = &xs[n];
+        if !distinct_record(e.0, e.1.saved_tid(), cpu, tid) {
+            return false;
+        }
+        n += 1;
+    }
+    true
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures
+    final(xs)@ == old(xs)@.push((cpu, image)),
+))]
+pub(super) fn append_record<T>(xs: &mut Vec<(usize, T)>, cpu: usize, image: T) {
+    xs.push((cpu, image));
+}
+
 /// A process cannot lend the same thread twice or have two records on one AP.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

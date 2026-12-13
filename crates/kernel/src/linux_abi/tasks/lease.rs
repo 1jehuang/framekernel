@@ -217,11 +217,7 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         // The dock and SCHED stay locked through insertion. Check both
         // projections before consuming a serial or removing the runnable.
         let candidate = p.runnable.get(i)?.tid;
-        if !p
-            .leased
-            .iter()
-            .all(|(owner, t)| super::root_drain::distinct_record(*owner, t.tid, cpu, candidate))
-        {
+        if !super::root_drain::can_lend(&p.leased, cpu, candidate) {
             return None;
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -236,7 +232,7 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         s.rq.pin_ap((pid, tid));
         s.rq.run_on(cpu, (pid, tid), now_ns());
         at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed);
-        p.leased.push((cpu, t));
+        super::root_drain::append_record(&mut p.leased, cpu, t);
         // Publish before dropping SCHED so a drain cannot miss the claim.
         at(&TID, cpu).store(tid, Ordering::Relaxed);
         at(&LEASE, cpu).publish(pid as u64, pml4);
@@ -683,6 +679,7 @@ fn prove_take_saved_projection() {
     let keys: [(usize, u64); 3] = kani::any();
     let mut leased = Vec::with_capacity(3);
     let mut found = None;
+    let mut fresh = true;
     for i in 0..3 {
         let (c, t) = keys[i];
         for j in 0..i {
@@ -690,14 +687,17 @@ fn prove_take_saved_projection() {
         }
         let mut regs = UserRegs::default();
         regs.rax = i as u64;
-        leased.push((c, SavedThread {
+        assert!(super::root_drain::can_lend(&leased, c, t));
+        super::root_drain::append_record(&mut leased, c, SavedThread {
             tid: t, regs, sig_blocked: 0, sig_pending: 0, wait_deadline: None,
             child_tidptr: 0, flags: 0,
-        }));
+        });
+        fresh &= c != cpu && t != tid;
         if (owner, c, t) == (pid, cpu, tid) {
             found = Some(i);
         }
     }
+    assert!(super::root_drain::can_lend(&leased, cpu, tid) == fresh);
     let result = take_saved(&mut leased, owner, pid, cpu, tid);
     assert!(result.is_some() == found.is_some());
     if let Some(t) = result {

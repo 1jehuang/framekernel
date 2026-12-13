@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|while n < xs.len() {|while n < xs.len() / 2 {|lease admission skips tail collision"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|distinct_record(e.0, e.1.saved_tid(), cpu, tid)|distinct_record(e.0, e.1.saved_tid(), cpu, 0)|lease admission checks thread zero"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|xs.push((cpu, image));|xs.push((0, image));|lease append substitutes CPU zero"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|while i < xs.len() {|while i < xs.len() / 2 {|lease scan misses tail records"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|entry.1.saved_tid(), pid|tid, pid|lease scan trusts reply thread"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|record_index(xs.as_slice(), owner, pid|record_index(xs.as_slice(), pid, pid|lease lookup substitutes reply owner"
