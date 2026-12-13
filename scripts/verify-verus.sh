@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|append_record(&mut xs, other, candidate);|append_record(&mut xs, cpu, candidate);|peer offer overwrites tracked CPU identity"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if can_lend(xs.as_slice(), other, candidate.saved_tid())|if true|peer offer bypasses TID admission"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|*word \|= mask;|*word = mask;|leased signal post loses earlier pending bits"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|*word &= !mask;|*word &= mask;|leased signal clear drops unrelated bits"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|append_record(&mut xs, cpu, image);|append_record(&mut xs, 0, image);|lease history publishes on the wrong CPU"

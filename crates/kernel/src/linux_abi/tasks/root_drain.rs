@@ -432,7 +432,7 @@ verus! {
 // not just its TID, even if removing a peer moves the tail into its hole.
 spec fn saved<T: Record>(xs: Seq<(usize, T)>, cpu: usize, image: T) -> bool {
     (exists|i:int| 0 <= i < xs.len() && #[trigger] xs[i] == (cpu, image)) &&
-    (forall|i:int| 0 <= i < xs.len() && (#[trigger] xs[i]).0 == cpu ==> xs[i].1 == image)
+    (forall|i:int| 0 <= i < xs.len() && ((#[trigger] xs[i]).0 == cpu || xs[i].1.id() == image.id()) ==> xs[i] == (cpu, image))
 }
 
 proof fn peer_swap<T: Record>(a: Seq<(usize,T)>, b: Seq<(usize,T)>, k: int, cpu: usize, image: T)
@@ -445,13 +445,13 @@ proof fn peer_swap<T: Record>(a: Seq<(usize,T)>, b: Seq<(usize,T)>, k: int, cpu:
     let dst = if i == b.len() { k } else { i };
     assert(0 <= dst < b.len());
     assert(b[dst] == (cpu, image));
-    assert forall|j:int| 0 <= j < b.len() && (#[trigger] b[j]).0 == cpu implies b[j].1 == image by {
+    assert forall|j:int| 0 <= j < b.len() && ((#[trigger] b[j]).0 == cpu || b[j].1.id() == image.id()) implies b[j] == (cpu, image) by {
         if j == k { assert(b[j] == a[b.len() as int]); }
     }
 }
 
 fn restore_after_peers<T: Record>(mut xs: Vec<(usize,T)>, pid: i64, cpu: usize, image: T,
-    peers: &[(usize,u64)]) -> (r: Option<T>)
+    mut peers: Vec<(usize,u64,Option<T>)>) -> (r: Option<T>)
     requires forall|j:int| 0 <= j < peers@.len() ==> (#[trigger] peers@[j]).0 != cpu,
     ensures r == if forall|j:int| 0 <= j < xs@.len() ==>
         (#[trigger] xs@[j]).0 != cpu && xs@[j].1.id() != image.id() { Some(image) } else { None },
@@ -462,13 +462,25 @@ fn restore_after_peers<T: Record>(mut xs: Vec<(usize,T)>, pid: i64, cpu: usize, 
     let ghost end = xs@.len();
     append_record(&mut xs, cpu, image);
     assert(xs@[end as int] == (cpu, original));
-    let mut n = 0usize;
-    while n < peers.len()
-        invariant n <= peers@.len(), saved(xs@, cpu, original), tid == original.id(),
+    // A stack of serialized operations, next event last. Some offers a new
+    // peer image, None returns the named thread (possibly a stale request).
+    while peers.len() > 0
+        invariant saved(xs@, cpu, original), tid == original.id(),
             forall|j:int| 0 <= j < peers@.len() ==> (#[trigger] peers@[j]).0 != cpu,
-        decreases peers@.len() - n,
+        decreases peers@.len(),
     {
-        let (other, thread) = peers[n];
+        let (other, thread, offer) = peers.pop().unwrap();
+        if let Some(candidate) = offer {
+            if can_lend(xs.as_slice(), other, candidate.saved_tid()) {
+                let ghost prev = xs@;
+                append_record(&mut xs, other, candidate);
+                proof {
+                    let i = choose|i:int| 0 <= i < prev.len() && #[trigger] prev[i] == (cpu, original);
+                    assert(xs@[i] == (cpu, original));
+                }
+            }
+            continue;
+        }
         let ghost before = xs@;
         if let Some(t) = take_record(&mut xs, pid, pid, other, thread) {
             proof {
@@ -478,13 +490,13 @@ fn restore_after_peers<T: Record>(mut xs: Vec<(usize,T)>, pid: i64, cpu: usize, 
                 peer_swap(before, xs@, k, cpu, original);
             }
         }
-        n += 1;
     }
     let ghost before = xs@;
     let result = take_record(&mut xs, pid, pid, cpu, tid);
     proof {
         let i = choose|i:int| 0 <= i < before.len() && #[trigger] before[i] == (cpu, original);
         assert(before[i].1.id() == tid);
+        assert(before[i].0 == cpu);
         assert(result.is_some());
     }
     result
