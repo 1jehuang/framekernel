@@ -117,7 +117,7 @@ for text, clause in (
     if text.count(clause) != 1:
         raise SystemExit('review same-AP publication adapter: ' + clause)
 PY
-scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,cpu_acct,wake_ring}.rs crates/hal/verus/spinlock_plan.rs
+scripts/verify-verus.sh --roots crates/kernel/verus/{root_drain,cpu_acct,wake_ring}.rs crates/hal/verus/{spinlock_plan,tlb_ack}.rs
 cd proofs/lean
 export PATH="$PATH:$HOME/.elan/bin"
 timing=RkProofs/ExclusiveTime.lean
@@ -277,6 +277,17 @@ for m in 's/then true else b/then b else true/' 's/| .publish _ _ => false/| .pu
     fi
     grep -Fq 'Tactic `decide` proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Form publication rejected $m"
+done
+lake build RkProofs.StackPublish >/dev/null
+ack=RkProofs/StackAck.lean
+audit=$({ cat "$ack"; echo '#print axioms StackAlias.Publish.ackFresh'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'StackAlias.Publish.ackFresh' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+for m in 's/some (.invalidate c)/some (.invalidate 0)/' 's/| .silent => none/| .silent => some (.invalidate 0)/'; do
+    if out=$(sed "$m" "$ack" | lake env lean --stdin 2>&1); then
+        echo "ACK projection mutant survived: $m" >&2; exit 1
+    fi
+    grep -Fq 'Tactic `decide` proved that the proposition' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Form ACK projection rejected $m"
 done
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)

@@ -227,3 +227,12 @@ current cold walk, allowing arbitrary peer translations and A/D updates.
 that flushing only the peer leaves a stale writable hit on the original CPU.
 The model does not split walks into racing loads or derive flush credit from
 production acknowledgements. The credit is a proof monitor, not a HAL field.
+
+`StackAck.lean` consumes the shape of `tlb_ack::lemma_scan_witnesses`:
+each selected CPU has a flush transition with a sufficient sampled generation
+before its own observation cut. It projects these indices through erased
+read/ACK events and derives cold-walk agreement from the last local flush,
+assuming no publication or local translation after that flush. Peer
+translations can continue. The Verus and Lean gates run together, but the
+mapping from actual responder execution to this shared trace is still a
+refinement obligation; no automatic Verus-to-Lean extraction is claimed.
