@@ -74,11 +74,12 @@ ALLOWED = {
 
 # Required bodies: (file, impl-or-None, fn, [regexes that must all match]).
 BODIES = [
-    (TLB, None, "publish_then_flush", [r"^\s*extend_scan\(\);\s*publish\(\);\s*flush\(\);\s*$"]),
-    (TLB, None, "register_cpu", [r"publish_then_flush\(\s*\|\| \{\s*NCPUS\.fetch_max\(index as u32 \+ 1, Ordering::SeqCst\);\s*\},\s*\|\| ONLINE\[index\]\.store\(true, Ordering::SeqCst\),"]),
+    (TLB, None, "register_cpu", [r"crate::tlb_ack::enroll\(&mut X86Join, index\);\s*$"]),
+    (TLB, "impl crate::tlb_ack::Enrollment for X86Join", "extend_scan", [r"^\s*NCPUS\.fetch_max\(index as u32 \+ 1, Ordering::SeqCst\);\s*$"]),
+    (TLB, "impl crate::tlb_ack::Enrollment for X86Join", "mark_online", [r"^\s*ONLINE\[index\]\.store\(true, Ordering::SeqCst\);\s*$"]),
     (TLB, None, "flush_all_cpus", [r"^\s*flush_all_cpus_scoped\(false\)\s*$"]),
     (TLB, None, "flush_all_cpus_scoped", [r"hw::flush_all\(\);\s*flush_page_targets\(0, user_only, 0, Kind::Full\)\s*$"]),
-    (TLB, None, "register_cpu", [r"hw::irq_off\(\|\| \{\s*hw::flush_all\(\);\s*prune_roots\(index\);\s*\}\);"]),
+    (TLB, "impl crate::tlb_ack::Enrollment for X86Join", "flush_joiner", [r"hw::irq_off\(\|\| \{\s*hw::flush_all\(\);\s*prune_roots\(index\);\s*\}\);"]),
     (PROTO, None, "prune", [
         r"\A\s*let last = s\.last\(\);\s*let mut snap = \[0u64; SLOTS\];\s*let mut i = 0;\s*"
         r"while i < SLOTS \{\s*snap\[i\] = s\.get\(i\);\s*i \+= 1;\s*\}\s*"
@@ -251,7 +252,9 @@ MUTANTS = [
      "let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);\n    let ok = ok || shootdown(&mut generation, &mut a, va, SPINS);"),
     ("all CPU flush filters user CPUs", TLB, "    flush_all_cpus_scoped(false)\n", "    flush_all_cpus_scoped(true)\n"),
     ("scan reads relaxed bound", TLB, "NCPUS.load(Ordering::SeqCst) as usize", "NCPUS.load(Ordering::Relaxed) as usize"),
-    ("enrollment extends scan too late", TLB, "    extend_scan();\n    publish();", "    publish();\n    extend_scan();"),
+    ("enrollment substitutes CPU zero", TLB, "enroll(&mut X86Join, index)", "enroll(&mut X86Join, 0)"),
+    ("enrollment omits final CPU", TLB, "NCPUS.fetch_max(index as u32 + 1", "NCPUS.fetch_max(index as u32"),
+    ("enrollment loses SC", TLB, "ONLINE[index].store(true, Ordering::SeqCst)", "ONLINE[index].store(true, Ordering::Release)"),
     ("target user observation loses SC", TLB, "|| USER_CPU[cpu].load(Ordering::SeqCst),", "|| USER_CPU[cpu].load(Ordering::Acquire),"),
     ("target substitutes root zero", TLB, "            self.root,\n            || rootset::holds", "            0,\n            || rootset::holds"),
     ("is_target ignores the root set (mm active set)",
@@ -264,7 +267,7 @@ MUTANTS = [
     ("polling responder re-enables IRQ before pruning", TLB,
      "            prune_roots(self_index());\n        });", "        });\n        prune_roots(self_index());"),
     ("enrollment prune outside IRQ guard", TLB,
-     "                prune_roots(index);\n            });", "            });\n            prune_roots(index);"),
+     "            prune_roots(index);\n        });", "        });\n        prune_roots(index);"),
     ("prune drops overflow before slot writes", PROTO, "if let Some(v) = plan[i] {",
      "s.set_ovf(false); if let Some(v) = plan[i] {"),
     ("prune overwrites slot zero", PROTO, "s.set(i, v);", "s.set(0, v);"),

@@ -585,13 +585,24 @@ pub fn send_nmi(cpu: usize) {
     );
 }
 
-/// Publishing before invalidation closes the gap in which a remote scan
-/// could skip this CPU after its sole enrollment flush.
-#[inline(always)]
-fn publish_then_flush(extend_scan: impl FnOnce(), publish: impl FnOnce(), flush: impl FnOnce()) {
-    extend_scan();
-    publish();
-    flush();
+struct X86Join;
+
+impl crate::tlb_ack::Enrollment for X86Join {
+    fn extend_scan(&mut self, index: usize) {
+        NCPUS.fetch_max(index as u32 + 1, Ordering::SeqCst);
+    }
+
+    fn mark_online(&mut self, index: usize) {
+        ONLINE[index].store(true, Ordering::SeqCst);
+    }
+
+    fn flush_joiner(&mut self, index: usize) {
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        hw::irq_off(|| {
+            hw::flush_all();
+            prune_roots(index);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -613,19 +624,7 @@ pub fn register_cpu(index: usize, base: u64) {
             e.store(index as u32 + 1, Ordering::Release);
         }
     }
-    publish_then_flush(
-        || {
-            NCPUS.fetch_max(index as u32 + 1, Ordering::SeqCst);
-        },
-        || ONLINE[index].store(true, Ordering::SeqCst),
-        || {
-            #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-            hw::irq_off(|| {
-                hw::flush_all();
-                prune_roots(index);
-            });
-        },
-    );
+    crate::tlb_ack::enroll(&mut X86Join, index);
 }
 
 /// Invalidate `va` on this CPU only, in both KPTI PCIDs. For permission

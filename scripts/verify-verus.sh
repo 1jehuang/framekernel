@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|e.extend_scan(index);|let _ = index;|join omits scan extension"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|e.mark_online(index);|e.mark_online(0);|join publishes wrong CPU"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|e.flush_joiner(index);|let _ = index;|join omits final flush"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|queue.1 = 0;|queue.1 = out.1;|table drain replays consumed batch"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|!may_release(true, acked) {|!may_release(true, true) {|table drain ignores failed shootdown"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|Some(tables.split_at(count).0)|Some(tables.split_at(count).1)|table drain releases stale suffix"

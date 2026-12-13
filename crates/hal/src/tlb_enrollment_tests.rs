@@ -1,7 +1,7 @@
 //! One enrolling CPU at the old scan boundary, one PTE removal and one walk.
 //! Under SC, merge the three enrollment steps, the three scanner steps, and
 //! the walk. A selected remote flush completes at the scan (ack assumed).
-use core::cell::RefCell;
+
 
 #[derive(Clone, Copy, Debug)]
 enum Event {
@@ -17,13 +17,22 @@ enum Event {
 #[test]
 fn skipped_joiner_cannot_retain_prechange_translation() {
     use Event::*;
-    let join = RefCell::new(std::vec::Vec::new());
-    super::publish_then_flush(
-        || join.borrow_mut().push(Extend),
-        || join.borrow_mut().push(Online),
-        || join.borrow_mut().push(Flush),
-    );
-    let join = join.into_inner();
+    impl crate::tlb_ack::Enrollment for std::vec::Vec<Event> {
+        fn extend_scan(&mut self, index: usize) {
+            assert_eq!(index, 1);
+            self.push(Extend);
+        }
+        fn mark_online(&mut self, index: usize) {
+            assert_eq!(index, 1);
+            self.push(Online);
+        }
+        fn flush_joiner(&mut self, index: usize) {
+            assert_eq!(index, 1);
+            self.push(Flush);
+        }
+    }
+    let mut join = std::vec::Vec::new();
+    crate::tlb_ack::enroll(&mut join, 1);
     assert_eq!(join.len(), 3);
     let mut outcomes = [0; 3]; // outside bound, offline, targeted
     for mask in 0u8..128 {

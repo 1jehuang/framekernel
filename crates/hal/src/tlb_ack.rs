@@ -96,6 +96,44 @@ verus! {
 pub enum Response { Sample(u64), Flush, Ack(usize, u64) }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub enum Join { Extend(usize), Online(usize), Flush(usize) }
+}
+
+/// Per-enrollment actions, not an atomic transition across CPUs.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) trait Enrollment {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        uninterp spec fn history(&self) -> Seq<Join>;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).history() == old(self).history().push(Join::Extend(index)),
+    ))]
+    fn extend_scan(&mut self, index: usize);
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).history() == old(self).history().push(Join::Online(index)),
+    ))]
+    fn mark_online(&mut self, index: usize);
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).history() == old(self).history().push(Join::Flush(index)),
+    ))]
+    fn flush_joiner(&mut self, index: usize);
+}
+
+/// A scan skipping this joiner cannot follow its enrollment flush under SC.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures
+    final(e).history() == old(e).history().push(Join::Extend(index))
+        .push(Join::Online(index)).push(Join::Flush(index)),
+))]
+pub(crate) fn enroll<E: Enrollment>(e: &mut E, index: usize) {
+    e.extend_scan(index);
+    e.mark_online(index);
+    e.flush_joiner(index);
+}
+
 /// Actions of this responder instance only. Other instances can interleave;
 /// a hook records its own action, not a stable global generation.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
