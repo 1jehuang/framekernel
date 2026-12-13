@@ -2392,6 +2392,55 @@ mod tests {
         }
     }
 
+    // Real allocator and lock; device revocation is assumed complete.
+    #[test]
+    #[cfg(not(any(target_os = "uefi", target_os = "none")))]
+    fn concurrent_final_unpin_recycles_once() {
+        extern crate std;
+        use std::{sync::Barrier, thread};
+
+        let mut info = BootInfo::empty();
+        info.push_usable_region(MIN_ALLOC_ADDR, PAGE_SIZE);
+        let lock = SpinLock::new(FrameAllocator::empty());
+        lock.lock().init_from_boot_info(&info);
+        let mut frame = lock.lock().alloc_frame().unwrap();
+        let addr = frame.addr;
+        for _ in 0..16 {
+            for _ in 0..4 {
+                assert!(lock.lock().dma_pin(&frame));
+            }
+            lock.lock().dealloc_frame(frame);
+            let start = Barrier::new(4);
+            let mut counts = thread::scope(|scope| {
+                let workers = core::array::from_fn::<_, 4, _>(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let mut alloc = lock.lock();
+                        assert!(alloc.dma_unpin(addr));
+                        let remaining = alloc.pin_slot(addr).map_or(0, |k| {
+                            assert!(alloc.dma_pins[k].free_deferred);
+                            alloc.dma_pins[k].count
+                        });
+                        assert_eq!(alloc.allocated_frames(), if remaining == 0 { 0 } else { 1 });
+                        if remaining != 0 {
+                            assert!(alloc.alloc_frame().is_none());
+                        }
+                        remaining
+                    })
+                });
+                workers.map(|worker| worker.join().unwrap())
+            });
+            counts.sort_unstable();
+            assert_eq!(counts, [0, 1, 2, 3]);
+            let mut alloc = lock.lock();
+            assert!(!alloc.dma_unpin(addr));
+            frame = alloc.alloc_frame().unwrap();
+            assert_eq!(frame.addr, addr);
+            assert!(alloc.alloc_frame().is_none());
+        }
+        lock.lock().dealloc_frame(frame);
+    }
+
     #[test]
     fn dma_pinned_frames_are_never_reissued_until_unpinned() {
         let mut info = BootInfo::empty();
