@@ -205,25 +205,77 @@ def naked_src(text, name):
 
 
 # ---------------------------------------------------------------- binary ---
+def decode_interval(dis, start, end):
+    # Keep byte counts: skipping a bad decode or padding in the middle would
+    # otherwise silently splice two distinct instruction streams together.
+    cursor = start
+    insns = []
+    padding = False
+    for line in dis.splitlines():
+        mm = re.fullmatch(r'\s*([0-9a-f]+):\t([0-9a-f ]+)\t(.*)', line)
+        if not mm:
+            continue
+        addr, raw, text = mm.groups()
+        size = len(bytes.fromhex(raw))
+        txt = text.strip()
+        if (int(addr, 16) != cursor or not 1 <= size <= 15 or not txt
+                or '(bad)' in txt or txt.startswith('.')):
+            raise ValueError(f'invalid instruction at {cursor:#x}: {line}')
+        if txt in ('int3', 'xchg   ax,ax') or re.match(r'(cs |data16 )*nop\b', txt):
+            padding = True
+        elif padding:
+            raise ValueError(f'interior padding before {cursor:#x}')
+        else:
+            insns.append((cursor, txt))
+        cursor += size
+    if not insns or cursor != end:
+        raise ValueError(f'incomplete entry range {start:#x}..{end:#x}')
+    return insns
+
+
+def decode_selftest():
+    good = '10:\tfa\tcli\n11:\tc3\tret\n12:\tcc\tint3'
+    if decode_interval(good, 16, 19) != [(16, 'cli'), (17, 'ret')]:
+        raise ValueError('trailing padding control failed')
+    for dis in (good.replace('11:', '10:'), good.replace('11:', '12:'),
+                good.replace('fa\tcli', 'cc\tint3'), good.replace('ret', '(bad)'),
+                good.replace('ret', '.byte 0xc3'), good.split('\n12:')[0]):
+        try:
+            decode_interval(dis, 16, 19)
+        except ValueError:
+            continue
+        raise ValueError(f'invalid disassembly accepted: {dis}')
+    print('verify-entry-asm: rejected 6 malformed instruction streams')
+
+
 def load_functions(efi, pdb):
     runpy.run_path(os.path.join(ROOT, 'scripts/verify-efi-usercopy.py'))['require_matching_pdb'](efi, pdb)
-    pub = subprocess.run(["llvm-pdbutil", "dump", "--publics", pdb],
-                         capture_output=True, text=True, check=True).stdout
-    syms = re.findall(r"`([^`]*)`\s*\n\s*flags = ([^,]*), addr = (\d+):(\d+)", pub)
-    # PDB section numbers are 1-based indices into the PE section table.
-    hdr = subprocess.run(["objdump", "-h", efi], capture_output=True, text=True,
-                         check=True).stdout
+    from pathlib import Path
+    def reader(module):
+        return runpy.run_path(os.path.join(ROOT, 'scripts', module + '.py'))['extract']
+
+    spans = reader('linked_sections')(Path(efi))
+    hdr = subprocess.check_output(['objdump', '-h', efi], text=True)
     secs = {int(i) + 1: (name, int(vma, 16)) for i, name, vma in
             re.findall(r"^\s*(\d+) (\S+)\s+[0-9a-f]+\s+([0-9a-f]+)", hdr, re.M)}
-    code = {i for i, (name, _v) in secs.items() if name in (".text", ".kentry")}
-    fns = sorted({(secs[int(s)][1] + int(o), n, secs[int(s)][0])
-                  for n, _f, s, o in syms if int(s) in code})
-    from pathlib import Path
-    extract = runpy.run_path(os.path.join(ROOT, 'scripts/linked_functions.py'))['extract']
+    code = {i: size for i, name, rva, size in spans}
+    if (any(secs[i][0] != name for i, name, _, _ in spans) or
+            len({secs[i][1] - rva for i, _, rva, _ in spans}) != 1):
+        raise ValueError('inconsistent executable section layout')
+    fns = []
+    for i, offset, name in reader('linked_publics')(Path(pdb)):
+        if i in code:
+            if offset >= code[i]:
+                raise ValueError(f'public outside executable section: {name}')
+            fns.append((secs[i][1] + offset, name, secs[i][0]))
+    entry_end = next(secs[i][1] + size for i, name, _, size in spans if name == '.kentry')
+    extract = reader('linked_functions')
     PROCEDURES.clear()
     CALLNAME.clear()
     for section, offset, length, name in extract(Path(pdb)):
         if section in code and secs[section][0] == '.text':
+            if not 0 < length <= code[section] - offset:
+                raise ValueError(f"procedure exceeds .text: {name}")
             PROCEDURES.setdefault(secs[section][1] + offset, []).append(name)
     for va, n, _s in fns:
         CALLNAME[va] = n
@@ -236,25 +288,13 @@ def load_functions(efi, pdb):
         # there are entry stubs; one left in .text is reported missing.
         if sec != ".kentry":
             continue
-        nxt = fns[k + 1][0] if k + 1 < len(fns) else va + 4096
-        end = min(nxt, va + 4096)
-        dis = subprocess.run(
-            ["objdump", "-d", "-M", "intel", "--no-show-raw-insn",
-             f"--start-address={va}", f"--stop-address={end}", efi],
-            capture_output=True, text=True, check=True).stdout
-        insns = []
-        for line in dis.splitlines():
-            mm = re.match(r"\s*([0-9a-f]+):\s+(.*)$", line)
-            if not mm:
-                continue
-            txt = mm.group(2).strip()
-            # Inter-function padding: int3 in .text, multi-byte NOPs in .kentry
-            # (no stub source uses nop or a 16-bit xchg).
-            if (txt in ("int3", "", "nop", "xchg   ax,ax") or txt.startswith("(bad)")
-                    or re.match(r"(cs |data16 )*nop\b", txt)):
-                continue
-            insns.append((int(mm.group(1), 16), txt))
-        out[m.group(1)] = insns
+        end = next((v for v, _, label in fns[k+1:] if label == sec and v > va), entry_end)
+        if not 0 < end - va <= 4096 or m.group(1) in out:
+            raise ValueError(f'ambiguous or oversized entry: {n}')
+        dis = subprocess.check_output(
+            ['objdump', '-dwz', '-j', sec, '-M', 'intel', f'--start-address={va}',
+             f'--stop-address={end}', efi], text=True)
+        out[m.group(1)] = decode_interval(dis, va, end)
     return out
 
 
@@ -1561,6 +1601,7 @@ def main():
         return trampoline_spec(stub), SYSCALL_RS
 
     if "--selftest" in sys.argv:
+        decode_selftest()
         bad = selftest(fns, jobs_for) + premise_selftest()
         print(f"verify-entry-asm selftest: {len(MUTANTS)} mutants + {len(PREMISE_MUTANTS)} premise mutants, {bad} failure(s)")
         sys.exit(1 if bad else 0)

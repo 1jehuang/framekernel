@@ -48,5 +48,6 @@ fi
 if [[ ${LIVE_TRANSPORT:-internal} == host ]]; then
   python3 scripts/linked-inventory.py "$PEER_EFI" "$(dirname "$PEER_EFI")/boot_uefi.pdb" \
     --output "$run/linked-inventory.json"
+  python3 scripts/verify-entry-asm.py --with-usercopy "$PEER_EFI" "$(dirname "$PEER_EFI")/boot_uefi.pdb"
 fi
 scripts/run-qemu-live-worker.sh
