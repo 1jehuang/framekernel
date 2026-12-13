@@ -121,16 +121,16 @@ pub fn clear_mask(shift: u64) -> u64 {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         match r {
-            None => addr < base || (addr - base) as int / PAGE as int / PER_WORD as int >= words as int,
+            None => addr % 4096 != 0 || base % 4096 != 0 || addr < base || (addr - base) as int / PAGE as int / PER_WORD as int >= words as int,
             Some((i, s)) => base <= addr && i < words && s <= 62 && s % 2 == 0
                 && i as int == (addr - base) as int / PAGE as int / PER_WORD as int
                 && s as int == ((addr - base) as int / PAGE as int) % PER_WORD as int * 2
-                && (base % 4096 == 0 && addr % 4096 == 0 ==>
-                    addr as int == base as int + (32 * i as int + s as int / 2) * 4096),
+                && base % 4096 == 0 && addr % 4096 == 0 &&
+                    addr as int == base as int + (32 * i as int + s as int / 2) * 4096,
         },
 ))]
 pub fn slot_of(addr: u64, base: u64, words: usize) -> Option<(usize, u64)> {
-    if addr < base {
+    if addr % PAGE != 0 || base % PAGE != 0 || addr < base {
         return None;
     }
     let idx = (addr - base) / PAGE;
@@ -154,6 +154,9 @@ mod tests {
         assert_eq!(slot_of(0x2000 + 33 * 4096, 0x2000, 2), Some((1, 2)));
         assert_eq!(slot_of(0x2000 + 64 * 4096, 0x2000, 2), None);
         assert_eq!(slot_of(0x1000, 0x2000, 2), None);
+        assert_eq!(slot_of(0x2001, 0x2000, 2), None);
+        assert_eq!(slot_of(0x3000, 0x2001, 2), None);
+        assert_eq!(slot_of(0x2000, 0x2000, 0), None);
     }
 }
 

@@ -142,14 +142,13 @@ pub(crate) fn covers_frame(addr: u64) -> bool {
     addr % crate::dmaguard_step::PAGE == 0 && slot(addr).is_some()
 }
 
-/// Before mapping `addr` into a user address space. Frames outside the
-/// table (e.g. before `install`) are never DMA-pinned: `claim_dma` refuses
-/// them once a table exists.
+/// Refuse untracked user mappings, including before table publication:
+/// an early untagged mapping could outlive boot and conflict with a later pin.
 #[inline]
 pub fn claim_user(addr: u64) -> Claim {
     match slot(addr) {
         Some((w, s)) => claim_in(w, s, USER, DMA),
-        None => Claim::Ok,
+        None => Claim::Conflict,
     }
 }
 
@@ -237,6 +236,11 @@ mod proofs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unpublished_user_claim_is_refused() {
+        assert_eq!(super::claim_user(4096), super::Claim::Conflict);
+    }
+
     use super::*;
 
     #[test]

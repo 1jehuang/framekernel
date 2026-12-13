@@ -150,6 +150,9 @@ def check(srcs):
                     if "dma_isolation::" + why[5:] not in window:
                         errs.append(f"{f}:{line}: dma_unpin in `{name}` not conditioned on dma_isolation::{why[5:]}")
     guard = strip_comments(srcs[GUARD])
+    user = [' '.join(guard[a:b+1].split()) for n, a, b in fn_spans(guard) if n == 'claim_user']
+    if user != ['fn claim_user(addr: u64) -> Claim { match slot(addr) { Some((w, s)) => claim_in(w, s, USER, DMA), None => Claim::Conflict, } }']:
+        errs.append('review uncovered user claim refusal')
     coverage = [' '.join(guard[a:b+1].split()) for n, a, b in fn_spans(guard) if n == 'covers_frame']
     if coverage != ['fn covers_frame(addr: u64) -> bool { addr % crate::dmaguard_step::PAGE == 0 && slot(addr).is_some() }']:
         errs.append('review DMA frame coverage decision')
@@ -191,6 +194,9 @@ def check(srcs):
 
 
 MUTANTS = [
+    ("unpublished user mapping admitted", GUARD,
+     "claim_in(w, s, USER, DMA),\n        None => Claim::Conflict,",
+     "claim_in(w, s, USER, DMA),\n        None => Claim::Ok,"),
     ("uncovered aligned frame accepted",
      GUARD, "&& slot(addr).is_some()", "|| slot(addr).is_some()"),
     ("device grant before exclusion table publication",
