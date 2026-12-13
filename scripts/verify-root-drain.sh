@@ -42,7 +42,7 @@ for text, clause in (
     (handshake, 'Plan::Deposit => { deposit(); self.pid.store(0, Ordering::Release); Merge::Slot'),
     (handshake, 'pub fn left(&self) { self.held.store(0, Ordering::Release); }'),
     (handshake, 'is_settled(self.held.load(Ordering::Acquire), pml4)'),
-    (lease, 'let held = lease.held.load(Ordering::Acquire); let kernel = hal::tlb::kernel_root(); let current = hal::paging::active_pml4(); assert!( super::root_drain::departed(held, kernel, current), "unsafe lease departure" ); lease.left();'),
+    (lease, 'let held = lease.held.load(Ordering::Acquire); let kernel = hal::tlb::kernel_root(); let current = hal::paging::active_pml4(); assert!( super::root_drain::departed(lease.leased(), held, kernel, current), "unsafe lease departure" ); lease.left();'),
     (lease, 'at(&LEASE, c).finish(); if let Some(h) = at(&SLOT, c).lock().take() {'),
     (handshake, 'self.held.store(pml4, Ordering::Release); self.pid.store(pid, Ordering::Release);'),
     (handshake, 'pub fn leased(&self) -> u64 { self.pid.load(Ordering::Acquire) }'),
@@ -71,9 +71,9 @@ if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1);
 fi
 grep -q 'omega could not prove' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Root drain: rejected epoch reuse'
-lake build RkProofs.LeaseCycle RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
+lake build RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 audit=$(lake env lean --stdin <<'LEAN'
-import RkProofs.LeaseCycle
+import RkProofs.LeaseSplit
 import RkProofs.LeaseRemote
 import RkProofs.HandbackNative
 import RkProofs.FormMigration
@@ -82,6 +82,8 @@ import RkProofs.FormRecall
 #print axioms LeaseTso.Remote.delayedTake
 #print axioms RkProofs.LeaseSlot.first_success_until_take
 #print axioms RkProofs.LeaseCycle.guardedDeposit
+#print axioms RkProofs.LeaseSplit.beforeDeposit
+#print axioms RkProofs.LeaseSplit.pendingPid
 #print axioms LeaseSpin.agreement
 #print axioms LeaseSpin.refusal
 #print axioms FormLang.Sys.Tso.Spin.split_cas_two_winners
@@ -101,6 +103,14 @@ if out=$(sed 's/ \&\& s.slot.isNone then/ then/' RkProofs/LeaseCycle.lean | lake
 fi
 grep -q 'case admit.isTrue' <<<"$out" || { echo "$out"; exit 1; }
 echo 'Lease cycle rejected reissue over pending handback'
+grep -Fx "'RkProofs.LeaseSplit.beforeDeposit' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+grep -Fx "'RkProofs.LeaseSplit.pendingPid' does not depend on any axioms" <<<"$audit"
+if out=$(sed 's/decide (c.phase = .publishing ∨ c.phase = .running)/pidLive c.phase/' RkProofs/LeaseSplit.lean | lake env lean --stdin 2>&1); then
+    echo 'PID-only linearization survived' >&2
+    exit 1
+fi
+grep -q 'case deposit' <<<"$out" || { echo "$out"; exit 1; }
+echo 'Lease split rejected PID-only linearization'
 for theorem in LeaseSpin.agreement LeaseSpin.refusal FormLang.Sys.Tso.Spin.split_cas_two_winners FormLang.Sys.Tso.Spin.early_unlock_stale; do
     case "$theorem" in
         LeaseSpin.*) axioms='[propext, Classical.choice, Quot.sound]' ;;

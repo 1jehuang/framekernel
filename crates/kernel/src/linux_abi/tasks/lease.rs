@@ -341,7 +341,7 @@ pub(super) fn left(cpu: usize) {
     let kernel = hal::tlb::kernel_root();
     let current = hal::paging::active_pml4();
     assert!(
-        super::root_drain::departed(held, kernel, current),
+        super::root_drain::departed(lease.leased(), held, kernel, current),
         "unsafe lease departure"
     );
     lease.left();
