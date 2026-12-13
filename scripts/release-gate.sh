@@ -50,6 +50,8 @@ if [[ ${1:-} == --selftest ]]; then
   rm -f "$t"; echo "release-gate: selftest PASS"; exit 0
 fi
 
+# Local replacement refs must not silently change the tree behind the receipt.
+export GIT_NO_REPLACE_OBJECTS=1
 REV=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}") || exit 2
 SHORT=${REV:0:12}
 base="$ROOT/target/release-gate"
@@ -68,10 +70,6 @@ publish() {
 tree=$(git rev-parse "$REV^{tree}") || exit 2
 printf 'rev %s\ntree %s\ndate %s\nattempt %s\n' "$REV" "$tree" "$(date -u +%FT%TZ)" "${attempt##*/}" >"$R" || exit 2
 publish
-# Outside target/: tree walkers skip any path containing /target.
-D=$(mktemp -d "${TMPDIR:-/tmp}/rk-release-gate.XXXXXXXX") || exit 2
-git archive "$REV" | tar -x -C "$D" || exit 2
-echo "release-gate: $REV in clean archive $D"
 
 gate() { # name, dir, cmd...
   local name=$1 dir=$2; shift 2
@@ -82,11 +80,22 @@ gate() { # name, dir, cmd...
   [[ $rc == 0 ]] || { tail -n 15 "$log"; echo "release-gate: $name rc=$rc (log $log)"; }
 }
 
-gate light-gates "$D" ./scripts/light-gates.sh
+# A prior test can generate files or rewrite sources. Do not let those
+# become evidence for the next gate. This is not a sandbox for hostile code.
+local_gate() {
+  local name=$1 dir; shift
+  # Outside target/: tree walkers skip any path containing /target.
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/rk-release-$name.XXXXXXXX") || exit 2
+  git archive "$REV" | tar -x -C "$dir" || exit 2
+  echo "release-gate: $REV $name in clean archive $dir"
+  gate "$name" "$dir" "$@"
+}
+
+local_gate light-gates ./scripts/light-gates.sh
 # Pathless light-gates treats lint findings as warnings. A release must not.
-gate syscall-panics "$D" python3 scripts/lint-syscall-panics.py
-gate check-proof-wiring "$D" python3 scripts/check-proof-wiring.py
-gate run-qemu "$D" ./scripts/run-qemu.sh
+local_gate syscall-panics python3 scripts/lint-syscall-panics.py
+local_gate check-proof-wiring python3 scripts/check-proof-wiring.py
+local_gate run-qemu ./scripts/run-qemu.sh
 if [[ ${RELEASE_GATE_SKIP_CLOUD:-0} == 1 ]]; then
   printf 'verify-verus rc=skipped\nkani-safety rc=skipped\n' >>"$R" || exit 2
 else

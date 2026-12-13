@@ -16,27 +16,38 @@ class Attempts(unittest.TestCase):
             scripts.mkdir(parents=True)
             shutil.copy2(Path(__file__).with_name('release-gate.sh'), scripts)
             for name, code in {
-                'light-gates.sh': 'echo fixture-light',
-                'run-qemu.sh': 'echo fixture-boot',
+                # A shared extraction would silently turn a failing lint green.
+                'light-gates.sh': 'set -e\ntouch light.marker\n'
+                                  'echo "raise SystemExit(0)" > scripts/lint-syscall-panics.py',
+                'run-qemu.sh': 'test ! -e light.marker && test ! -e wiring.marker && '
+                               'test ! -e lint.marker && cat boot.input',
                 'cloud-qemu.sh': 'test "$RK_NO_LAUNCH" = 1 && echo simulated',
             }.items():
                 p = scripts / name
                 p.write_text('#!/bin/sh\n' + code + '\n')
                 p.chmod(0o755)
-            (scripts / 'check-proof-wiring.py').write_text('print("fixture")\n')
+            (scripts / 'check-proof-wiring.py').write_text(
+                'from pathlib import Path\n'
+                'if any(Path(".").glob("*.marker")): raise SystemExit(2)\n'
+                'Path("wiring.marker").touch()\n')
             (scripts / 'lint-syscall-panics.py').write_text(
-                'import os\nraise SystemExit(int(os.environ["FIXTURE_LINT"]))\n')
+                'import os\nopen("lint.marker", "w").close()\n'
+                'raise SystemExit(int(os.environ["FIXTURE_LINT"]))\n')
+            (repo / 'boot.input').write_bytes(b'fixture-boot\n')
             for args in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture']):
                 subprocess.run(['git', *args], cwd=repo, check=True)
             rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+            tree = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=repo, text=True).strip()
+            (repo / 'boot.input').write_bytes(b'dirty checkout\n')
             base = repo / 'target/release-gate'
             current = base / (rev[:12] + '.txt')
 
             def run(skip, expected, temp=tmp, lint=0):
+                env = dict(os.environ, TMPDIR=temp, RELEASE_GATE_SKIP_CLOUD=str(skip),
+                           FIXTURE_LINT=str(lint))
+                env.pop('GIT_NO_REPLACE_OBJECTS', None)
                 result = subprocess.run(['scripts/release-gate.sh'], cwd=repo,
-                    env=dict(os.environ, TMPDIR=temp, RELEASE_GATE_SKIP_CLOUD=str(skip),
-                             FIXTURE_LINT=str(lint)),
-                    text=True, capture_output=True)
+                    env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 return current.read_text()
 
@@ -54,11 +65,22 @@ class Attempts(unittest.TestCase):
             lint_red = run(0, 1, lint=1)
             self.assertIn('syscall-panics rc=1\n', lint_red)
             self.assertTrue(lint_red.endswith('verdict RED\n'))
-            for receipt in (first, interrupted, second, lint_red):
+            # A local replacement must not keep the candidate ID but boot a
+            # different tree. The replacement exists only in this fixture.
+            subprocess.run(['git', 'add', 'boot.input'], cwd=repo, check=True)
+            other = subprocess.check_output(['git', 'write-tree'], cwd=repo, text=True).strip()
+            self.assertNotEqual(other, tree)
+            replacement = subprocess.check_output(['git', 'commit-tree', other, '-m', 'replacement'],
+                                                   cwd=repo, text=True).strip()
+            subprocess.run(['git', 'replace', rev, replacement], cwd=repo, check=True)
+            replaced = run(0, 0)
+            self.assertTrue(replaced.startswith(f'rev {rev}\ntree {tree}\n'))
+            for receipt in (first, interrupted, second, lint_red, replaced):
                 attempt = base / receipt.splitlines()[3].split()[1]
                 self.assertEqual((attempt / 'receipt.txt').read_text(), receipt)
                 if receipt != interrupted:
-                    self.assertEqual((attempt / 'run-qemu.log').read_text(), 'fixture-boot\n')
+                    self.assertIn('run-qemu rc=0\n', receipt)
+                    self.assertEqual((attempt / 'run-qemu.log').read_bytes(), b'fixture-boot\n')
 
 
 if __name__ == '__main__':
