@@ -527,4 +527,32 @@ pub proof fn lemma_fork_then_write(e: u64, shared: bool)
             && b & (1u64 | 2u64 | 4u64) == (1u64 | 2u64 | 4u64)) by (bit_vector);
 }
 
+/// A shared write after fork must copy. Given a fresh, representable frame
+/// from the allocator, the writable user entry maps exactly that frame.
+pub proof fn lemma_fork_then_copy(e: u64, claimed: u64)
+    requires
+        e & (P | U | SHARED | HUGE | G) == (P | U),
+        e & (W | COW_W) != 0,
+        claimed & ADDR == claimed,
+        claimed != e & ADDR,
+    ensures
+        break_post(mark_spec(e), true, CowStep::Copy),
+        break_spec(mark_spec(e), claimed) & ADDR == claimed,
+        break_spec(mark_spec(e), claimed) & ADDR != e & ADDR,
+        hw_writable(break_spec(mark_spec(e), claimed)),
+        break_spec(mark_spec(e), claimed) & COW_SOFT == 0,
+{
+    lemma_fork_then_write(e, true);
+    lemma_k();
+    let m = mark_spec(e);
+    let b = break_spec(m, claimed);
+    assert(m & (1u64 | 4u64) == (1u64 | 4u64)
+        && claimed & 0x000f_ffff_ffff_f000u64 == claimed
+        && b == (m & !(0x000f_ffff_ffff_f000u64 | 0x07f0_0000_0000_0800u64))
+            | (claimed & 0x000f_ffff_ffff_f000u64) | 2u64
+        ==> b & 0x000f_ffff_ffff_f000u64 == claimed
+            && b & (1u64 | 2u64 | 4u64) == (1u64 | 2u64 | 4u64)
+            && b & 0x07f0_0000_0000_0800u64 == 0) by (bit_vector);
+}
+
 } // verus!
