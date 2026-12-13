@@ -268,3 +268,14 @@ insertion restores a writable global mapping after removal and a full flush.
 completion on the issuing CPU checks a nonwrapping local invalidation epoch.
 This ghost clock specifies cancellation, not a hardware implementation or
 a kernel counter. The experiment does not establish the assumption on x86.
+
+`SplitWalk.lean` mirrors local Form experiment `cee0f73`. An arbitrary
+memory transformation may occur before each paging level. Each slot read
+and its accessed-bit update remain indivisible. If the visited slots agree
+with a reference walk including its own accessed-bit writes, the returned
+leaf and number of reads agree, not necessarily the whole memory image.
+`StackRace.lean` applies this to stack translations and shows why endpoint
+checks alone are insufficient: an old parent read followed by a read of a
+repurposed child yields a writable leaf even though the initial, detached
+and final coherent walks all fault. This is a model witness, not evidence
+that the kernel reuses a table while an old walk can still reference it.

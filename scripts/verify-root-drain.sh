@@ -302,6 +302,22 @@ for pair in 'WalkEpoch:s/s i + 1/s i + 0/' 'DelayedFill:s/now = p.epoch/now ≠ 
     grep -Eq 'unsolved goals|Tactic `decide` proved' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Form delayed fill rejected $pair"
 done
+lake build RkProofs.SplitWalk >/dev/null
+race=RkProofs/StackRace.lean
+audit=$({ cat "$race"; for t in SplitWalk.consistent StackAlias.splitStack StackAlias.detachedChild StackAlias.detachedNotConsistent; do echo "#print axioms $t"; done; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'SplitWalk.consistent' depends on axioms: [propext]" <<<"$audit"
+grep -Fx "'StackAlias.splitStack' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+grep -Fx "'StackAlias.detachedChild' does not depend on any axioms" <<<"$audit"
+grep -Fx "'StackAlias.detachedNotConsistent' depends on axioms: [propext]" <<<"$audit"
+if out=$(sed 's/(w && wBit e)/(w || wBit e)/' RkProofs/SplitWalk.lean | lake env lean --stdin 2>&1); then
+    echo 'split walk permission widening survived' >&2; exit 1
+fi
+grep -Fq 'Application type mismatch' <<<"$out" || { echo "$out" >&2; exit 1; }
+if out=$(sed 's/if n = 2 then reuse/if n = 3 then reuse/' "$race" | lake env lean --stdin 2>&1); then
+    echo 'premature table reuse survived' >&2; exit 1
+fi
+grep -Fq 'Tactic `decide` proved' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Form rejected permission widening and wrong reuse interval'
 paired=RkProofs/PairedRestore.lean
 paired_audit=$({ cat "$paired"; echo '#print axioms LeaseMigration.pairedRestore'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'LeaseMigration.pairedRestore' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$paired_audit"
