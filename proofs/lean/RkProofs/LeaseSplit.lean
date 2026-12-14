@@ -132,3 +132,99 @@ theorem three_changes {α : Type} (v : α) :
   exact Window.more d .leave rfl
 
 end RkProofs.LeaseSplit
+
+namespace RkProofs.LeaseSplit
+variable {α : Type}
+
+/-- Local projection of a shared schedule, padded by stutters after the
+    AP settles. The window ends before finish clears the request. -/
+structure RecallTrace (s : Nat → Cpu α) : Prop where
+  pending : ∀ k, (s k).want = true
+  ready : (s 0).phase ≠ .publishing
+  step : ∀ k, s (k+1) = s k ∨ ∃ ops, Edge (s k) ops (s (k+1))
+
+theorem RecallTrace.prefix {s : Nat → Cpu α} (h : RecallTrace s) (k : Nat) :
+    ∃ n, Window (s 0) n (s k) := by
+  induction k with
+  | zero => exact ⟨0, .start (h.pending 0) h.ready⟩
+  | succ k ih =>
+    obtain ⟨n, w⟩ := ih
+    rcases h.step k with eq | ⟨ops, edge⟩
+    · exact ⟨n, eq.symm ▸ w⟩
+    · exact ⟨_, .more w edge (h.pending _)⟩
+
+theorem RecallTrace.monotone {s : Nat → Cpu α} (h : RecallTrace s) {i j : Nat} (le : i ≤ j) :
+    remaining (s j).phase ≤ remaining (s i).phase := by
+  induction le with
+  | refl => exact Nat.le_refl _
+  | @step j _ ih =>
+    rcases h.step j with eq | ⟨ops, edge⟩
+    · rw [eq]; exact ih
+    · obtain ⟨_, w⟩ := h.prefix j
+      have a := (window_balance w).2.2.2.1
+      have b := (window_balance (.more w edge (h.pending _))).2.2.2.1
+      change remaining (s (j+1)).phase ≤ remaining (s i).phase
+      omega
+
+/-- B is a bound in shared schedule steps on leaving a nonidle phase,
+    not a bound on raw ticks or instructions. It is an explicit premise. -/
+def Responsive (s : Nat → Cpu α) (B : Nat) : Prop :=
+  ∀ k, (s k).phase ≠ .idle → ∃ j, k < j ∧ j ≤ k + B ∧ (s j).phase ≠ (s k).phase
+
+theorem deadline {s : Nat → Cpu α} (h : RecallTrace s) {B : Nat} (fair : Responsive s B)
+    (n k stop : Nat) (rank : remaining (s k).phase ≤ n) (budget : k + n * B ≤ stop) :
+    held (s stop).phase = false := by
+  induction n generalizing k with
+  | zero =>
+    have le := h.monotone (i := k) (j := stop) (by omega)
+    cases eq : (s stop).phase <;> simp [eq, remaining, held] at le rank ⊢ <;> omega
+  | succ n ih =>
+    rw [Nat.succ_mul] at budget
+    by_cases idle : (s k).phase = .idle
+    · apply ih k _ (by omega)
+      simp [idle, remaining]
+    obtain ⟨j, lt, bound, changed⟩ := fair k idle
+    have le := h.monotone (Nat.le_of_lt lt)
+    apply ih j _ (by omega)
+    cases a : (s k).phase <;> cases b : (s j).phase <;>
+      simp [a, b, remaining] at changed le rank ⊢ <;> omega
+
+theorem all_settled {N B : Nat} (runs : Fin N → Nat → Cpu α)
+    (valid : ∀ i, RecallTrace (runs i)) (fair : ∀ i, Responsive (runs i) B) :
+    ∀ i, held (runs i (3 * B)).phase = false := by
+  intro i
+  apply deadline (valid i) (fair i) 3 0 _ _ (by simp)
+  have ready := (valid i).ready
+  cases eq : (runs i 0).phase <;> simp [eq, remaining] at ready ⊢
+
+end RkProofs.LeaseSplit
+
+namespace RkProofs.LeaseSplit
+
+private def prompt : Nat → Cpu Unit
+  | 0 => ⟨.running,true,none⟩
+  | 1 => ⟨.clearing,true,some ()⟩
+  | 2 => ⟨.leaving,true,some ()⟩
+  | _ => ⟨.idle,true,some ()⟩
+
+/-- Two steps do not suffice even with a response every step. -/
+theorem tight : ∃ s : Nat → Cpu Unit, RecallTrace s ∧ Responsive s 1 ∧
+    held (s 2).phase = true ∧ held (s 3).phase = false := by
+  refine ⟨prompt, ⟨?_, by simp [prompt], ?_⟩, ?_, rfl, rfl⟩
+  · intro k
+    match k with | 0 | 1 | 2 | _+3 => rfl
+  · intro k
+    match k with
+    | 0 => exact .inr ⟨_, Edge.deposit ()⟩
+    | 1 => exact .inr ⟨_, Edge.clear⟩
+    | 2 => exact .inr ⟨_, Edge.leave⟩
+    | _+3 => exact .inl rfl
+  · intro k live
+    refine ⟨k+1, Nat.lt_succ_self _, Nat.le_refl _, ?_⟩
+    match k with | 0 | 1 | 2 | _+3 => simp [prompt] at live ⊢
+
+/-- Mere persistence of WANT cannot rule out starvation. -/
+theorem starved : ∃ s : Nat → Cpu Unit, RecallTrace s ∧ ∀ k, held (s k).phase = true := by
+  exact ⟨fun _ => ⟨.running,true,none⟩, ⟨fun _ => rfl, by simp, fun _ => .inl rfl⟩, fun _ => rfl⟩
+
+end RkProofs.LeaseSplit
