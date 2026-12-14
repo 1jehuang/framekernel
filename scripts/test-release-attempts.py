@@ -9,13 +9,47 @@ import unittest
 
 
 class Attempts(unittest.TestCase):
+    def test_verify_all_requires_fresh_selected_results(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
+            repo = Path(tmp)
+            scripts = repo / 'scripts'
+            scripts.mkdir()
+            for name in ('verify-all.sh', 'check-revision-tree.py'):
+                shutil.copy2(Path(__file__).with_name(name), scripts)
+            (scripts / 'test-release-attempts.py').write_text('print("fixture")\n')
+            (repo / 'unused.input').touch()
+            for args in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture']):
+                subprocess.run(['git', *args], cwd=repo, check=True)
+
+            def run(pattern='^release-attempts$', temp=tmp):
+                return subprocess.run([scripts / 'verify-all.sh', '--rev', 'HEAD', '--only', pattern],
+                    cwd=repo, env=dict(os.environ, TMPDIR=temp, RK_VA_LOCAL='1'),
+                    text=True, capture_output=True)
+
+            good = run()
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertIn('PASS', good.stdout)
+            self.assertEqual(run('^no-gates$').returncode, 2)
+            missing = run(temp=str(repo / 'absent'))
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn('missing or malformed result', missing.stderr)
+            attrs = repo / '.git/info/attributes'
+            attrs.parent.mkdir(exist_ok=True)
+            attrs.write_text('unused.input export-ignore\n')
+            changed = run()
+            self.assertEqual(changed.returncode, 1)
+            self.assertIn('FAIL', changed.stdout)
+            self.assertNotIn('PASS', changed.stdout)
+
     def test_guest_revision_inputs(self):
         with tempfile.TemporaryDirectory(dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
             repo = Path(tmp)
             scripts = repo / 'scripts'
             scripts.mkdir()
             runners = ('run-qemu-live-worker-revision.sh', 'verify-bios-dma-revision.sh')
-            for name in (*runners, 'check-revision-tree.py'):
+            injectors = ('run-qemu-nvme-command-timeout.sh', 'run-qemu-nvme-reset-timeout.sh',
+                         'verify-e1000-timeout.sh')
+            for name in (*runners, *injectors, 'check-revision-tree.py'):
                 shutil.copy2(Path(__file__).with_name(name), scripts)
             build = scripts / 'build-usertests.sh'
             build.write_text('#!/bin/sh\ncat source.input\nexit 42\n')
@@ -52,6 +86,22 @@ class Attempts(unittest.TestCase):
                 evidence = Path(result.stdout.splitlines()[0].split(' in ', 1)[1])
                 self.assertEqual((evidence / 'source-tree').read_text().strip(), tree)
                 self.assertEqual((evidence / 'revision').read_text().strip(), rev)
+
+            # No driver sources in this fixture: reaching the injection
+            # step must fail before any build, never launch a real guest.
+            for injector in injectors:
+                args = ['intel', rev] if 'nvme' in injector else [rev]
+                for omitted in (True, False):
+                    attrs.write_text('source.input export-ignore\n' if omitted else '')
+                    result = subprocess.run([scripts / injector, *args], cwd=repo,
+                        env=dict(os.environ, TMPDIR=tmp), text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    if omitted:
+                        self.assertIn('missing release input:', result.stderr)
+                        self.assertNotIn('Verified pre-injection', result.stdout)
+                    else:
+                        self.assertIn(f'Verified pre-injection source tree: {tree}', result.stdout)
+                        self.assertIn('FileNotFoundError', result.stderr)
 
     def test_repeated_and_concurrent_runs(self):
         with tempfile.TemporaryDirectory(dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:

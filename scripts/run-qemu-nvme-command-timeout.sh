@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Inject a deadline after a real doorbell but before observing any CQE.
 set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
 case "${1:-intel}" in
     intel) mode=1; unit=VT-d ;;
     amd) mode=amd; unit=AMD-Vi ;;
@@ -13,6 +14,9 @@ cd "$root"
 revision=$(git rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
 printf 'NVMe command-timeout clean source: %s\n' "$revision"
 git archive "$revision" | tar -x -C "$tmp"
+tree=$(git rev-parse "$revision^{tree}")
+python3 -I scripts/check-revision-tree.py "$tree" "$tmp"
+echo "Verified pre-injection source tree: $tree"
 cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path

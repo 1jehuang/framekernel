@@ -3,7 +3,7 @@
 # Each gate runs on the shared cloud runner (scripts/cloud-qemu.sh --rev REV,
 # a clean per-job checkout of REV); heavy proof gates go to the --mem64
 # runner (Kani ones with RK_IMAGE=rk-kani). Gates run in parallel (the runner
-# slots jobs); logs land in target/verify-all/<rev>/<gate>.log and a
+# slots jobs); logs land in target/verify-all/<rev>/attempt.*/<gate>.log and a
 # PASS/FAIL table is printed at the end. Exit 0 iff every gate passed.
 #
 # usage: scripts/verify-all.sh [--rev REV] [--only REGEX] [--list]
@@ -12,13 +12,14 @@
 #   --list       print the gate table and exit
 #   RK_VA_LOCAL=1  run each gate locally in a git-archive export instead
 #                  (only sensible for the light gates)
-set -u
-cd "$(git rev-parse --show-toplevel)"
+set -uo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
+cd "$(git rev-parse --show-toplevel)" || exit 2
 rev=origin/main only='' list=0
 while [ $# -gt 0 ]; do
   case $1 in
     --rev) rev=$2; shift 2 ;;
-    --only) only=$2; shift 2 ;;
+    --only) [[ -n ${2:-} ]] || exit 2; only=$2; shift 2 ;;
     --list) list=1; shift ;;
     *) echo "unknown arg $1" >&2; exit 2 ;;
   esac
@@ -116,15 +117,20 @@ GATES=(
   "run-qemu-amd-iommu|std|scripts/run-qemu-amd-iommu.sh|iommu-dma"
   "nvme-reset-timeout|local|scripts/run-qemu-nvme-reset-timeout.sh intel REV|iommu-dma"
   "nvme-command-timeout|local|scripts/run-qemu-nvme-command-timeout.sh intel REV|iommu-dma"
+  "amd-nvme-reset-timeout|local|scripts/run-qemu-nvme-reset-timeout.sh amd REV|iommu-dma"
+  "amd-nvme-command-timeout|local|scripts/run-qemu-nvme-command-timeout.sh amd REV|iommu-dma"
+  "e1000-timeout|local|scripts/verify-e1000-timeout.sh REV|iommu-dma"
   "ir-gate|local|scripts/ir-gate.sh REV|irq-isolation"
 )
 
 if [ $list = 1 ]; then printf '%s\n' "${GATES[@]}" | column -t -s'|'; exit 0; fi
 
-git fetch -q origin 2>/dev/null
-sha=$(git rev-parse --verify "$rev^{commit}") || { echo "bad rev $rev" >&2; exit 2; }
-out=target/verify-all/${sha:0:12}
-mkdir -p "$out"
+if [[ $rev == origin/* ]]; then git fetch -q origin || exit 2; fi
+sha=$(git rev-parse --verify --end-of-options "$rev^{commit}") || { echo "bad rev $rev" >&2; exit 2; }
+tree=$(git rev-parse "$sha^{tree}") || exit 2
+base=target/verify-all/${sha:0:12}
+mkdir -p "$base" || exit 2
+out=$(mktemp -d "$base/attempt.XXXXXXXX") || exit 2
 echo "verify-all: ${sha:0:12} -> $out"
 
 run_gate() { # name runner cmd
@@ -133,9 +139,10 @@ run_gate() { # name runner cmd
     local) bash -c "$cmd" >"$log" 2>&1 ;;
     *)
       if [ "$runner" = light ] || [ "${RK_VA_LOCAL:-0}" = 1 ]; then
-        local d; d=$(mktemp -d "${TMPDIR:-/tmp}/rk-va.XXXXXX")
-        git archive "$sha" | tar -x -C "$d"
-        (cd "$d" && bash -c "$cmd") >"$log" 2>&1
+        local d; d=$(mktemp -d "${TMPDIR:-/tmp}/rk-va.XXXXXX") || return 2
+        (git archive "$sha" | tar -x -C "$d" &&
+          python3 -I scripts/check-revision-tree.py "$tree" "$d" &&
+          cd "$d" && bash -c "$cmd") >"$log" 2>&1
         rc=$?; rm -rf "$d"; (exit $rc)
       else
         local pre=()
@@ -159,7 +166,6 @@ for g in "${GATES[@]}"; do [[ $g =~ \|(mem64|kani)\| ]] && ORDERED+=("$g"); done
 for g in "${ORDERED[@]}"; do
   IFS='|' read -r name runner cmd owner <<<"$g"
   [ -n "$only" ] && ! [[ $name =~ $only ]] && continue
-  rm -f "$out/$name.rc"
   if [[ $runner == mem64 || $runner == kani ]]; then
     # Heavy gates share one mem64 host: cap concurrency (RK_VA_HEAVY, default 2)
     # so ten Kani/Verus/Lean jobs do not thrash 8 cores for hours.
@@ -174,14 +180,19 @@ for g in "${ORDERED[@]}"; do
   fi
   pids+=($!)
 done
+if (( ! ${#pids[@]} )); then echo 'verify-all: no gates selected' >&2; exit 2; fi
 wait "${pids[@]}" 2>/dev/null
 
 fail=0
 printf '\n%-26s %-5s %6s  %-20s %s\n' GATE RESULT SECS OWNER LOG
 for g in "${GATES[@]}"; do
   IFS='|' read -r name runner cmd owner <<<"$g"
-  [ -f "$out/$name.rc" ] || continue
-  read -r rc secs <"$out/$name.rc"
+  [ -n "$only" ] && ! [[ $name =~ $only ]] && continue
+  if ! read -r rc secs <"$out/$name.rc" || ! [[ $secs =~ ^[0-9]+$ ]]; then
+    echo "verify-all: FAIL missing or malformed result for $name" >&2
+    fail=1
+    continue
+  fi
   res=PASS; [ "$rc" = 0 ] || { res=FAIL; fail=1; }
   printf '%-26s %-5s %6s  %-20s %s\n' "$name" "$res" "$secs" "$owner" "$out/$name.log"
 done

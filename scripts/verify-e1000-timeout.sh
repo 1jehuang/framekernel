@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Suppress the observed DD bit in an isolated guest, not the IOMMU fault.
 set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
 cd "$(dirname "$0")/.."
-rev=$(git rev-parse --verify "${1:-HEAD}^{commit}")
+rev=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
 mkdir -p target
 d=$(mktemp -d "$PWD/target/e1000-timeout.XXXXXXXX")
 echo "e1000 missing DD: $rev in $d"
 git archive "$rev" | tar -x -C "$d"
+tree=$(git rev-parse "$rev^{tree}")
+python3 -I scripts/check-revision-tree.py "$tree" "$d"
+echo "Verified pre-injection source tree: $tree"
 cd "$d"
 python3 - <<'PY'
 from pathlib import Path
