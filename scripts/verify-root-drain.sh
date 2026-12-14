@@ -20,6 +20,26 @@ for clause in (
 ):
     if s.count(clause) != 1:
         raise SystemExit('review scheduler drain adapter: ' + clause)
+# Pin the successful rotation path. A missed lock is not a dispatch.
+turn_path = (
+    'if let Some(r) = lease::tick(regs) { return r; } if let Some(r) = rotate_to_rewound(regs) { return Some(r); }',
+    'fn rotate_to_rewound(regs: &UserRegs) -> Option<(UserRegs, u64)> { '
+    'if !lease::ENABLED.load(Ordering::Relaxed) { return None; } let mut g = cur_proc().try_lock()?; '
+    'let proc = g.as_mut()?; let i = lease::waiting_rewound(proc)?; let pml4 = proc.task.pml4; '
+    'swap_thread(proc, i, *regs).map(|r| (r, pml4)) }',
+    'fn swap_thread(proc: &mut ProcessContext, i: usize, regs: UserRegs) -> Option<UserRegs> { '
+    'let next = proc.runnable.remove(i)?; proc.runnable.push_back(SavedThread { owner_turn: false, tid: proc.active_tid,',
+)
+def rotates(text):
+    return all(text.count(part) == 1 for part in turn_path)
+if not rotates(s):
+    raise SystemExit('review owner turn scheduling path')
+for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
+                 ('let next = proc.runnable.remove(i)?;', 'let next = proc.runnable.pop_back()?;'),
+                 ('owner_turn: false, tid: proc.active_tid,', 'owner_turn: true, tid: proc.active_tid,')]:
+    if rotates(s.replace(old, new)):
+        raise SystemExit('missed owner rotation mutation: ' + new)
+print('Owner turn: rejected 3 scheduler mutations')
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
 restore = 'proc.active_tid = next.tid; proc.sig_blocked = next.sig_blocked; proc.thread_pending = next.sig_pending;'
@@ -225,8 +245,8 @@ for change in 's/!latest (blockedWrite i) threadHistory (t.blocked.getLsbD i)/!t
     echo "Lease signals: rejected $change"
 done
 turn=RkProofs/LeaseOwnerTurn.lean
-audit=$({ cat "$turn"; printf '\n#print axioms LeaseOwnerTurn.%s\n' ap_step owner_step append_fifo owner_after_append; } | lean -DwarningAsError=true --stdin)
-for theorem in ap_step owner_step owner_after_append; do
+audit=$({ cat "$turn"; printf '\n#print axioms LeaseOwnerTurn.%s\n' ap_step owner_step append_fifo owner_after_append serve_prefix; } | lean -DwarningAsError=true --stdin)
+for theorem in ap_step owner_step owner_after_append serve_prefix; do
     grep -Fx "'LeaseOwnerTurn.$theorem' depends on axioms: [propext, Quot.sound]" <<<"$audit"
 done
 grep -Fx "'LeaseOwnerTurn.append_fifo' depends on axioms: [propext]" <<<"$audit"
@@ -235,6 +255,14 @@ if out=$(sed 's/q.eraseP eligible/q.tail.eraseP eligible/' "$turn" | lean --stdi
 fi
 grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Owner turn: rejected queue eviction'
+for change in 's/dispatched (q ++ batch)/dispatched (batch ++ q)/' \
+              's/| _ :: es => opportunities es$/| _ :: es => opportunities es + 1/'; do
+    if out=$(sed "$change" "$turn" | lean --stdin 2>&1); then
+        echo "owner dispatch mutation survived: $change" >&2; exit 1
+    fi
+    grep -Eq 'error: (Tactic `apply` failed|Application type mismatch)' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Owner turn: rejected $change"
+done
 remove=RkProofs/LeaseRemove.lean
 { cat "$remove"; printf '\n#print axioms LeaseRemove.%s\n' preserves_other removes_unique restorable; } | lean -DwarningAsError=true --stdin
 for change in 's/pre ++ last :: rest.reverse/pre ++ last :: last :: rest.reverse/' \
