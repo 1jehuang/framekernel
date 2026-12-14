@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Exercise two actual shared PTE clears, separated by one real shootdown.
 set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/leaf-retire.XXXXXXXX")
+tmp=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/leaf-retire.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$root"
 revision=$(git rev-parse --verify 'HEAD^{commit}')
 printf 'Shared leaf retirement clean source: %s\n' "$revision"
 git archive "$revision" | tar -x -C "$tmp"
+tree=$(git rev-parse "$revision^{tree}")
+python3 -I scripts/check-revision-tree.py "$tree" "$tmp"
 cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path
@@ -84,7 +87,7 @@ p.write_text(s.replace(a, '''        crate::tlb::probe_pinned_failure(test_vaddr
         crate::kprintln!("shared PTE retirement: newer ACK for different root retained frame and charge");
         let owner = mm::alloc_frame_charged().unwrap().into_shm().unwrap();
         let held_addr = owner.addr();
-        owner.write_page(0, &[0x6b]).unwrap();
+        owner.write_page(0, &[0x6b; 4096]).unwrap();
         map_4k_shm(test_vaddr, &owner, PageFlags::KERNEL_RW).unwrap();
         owner.release();
         use crate::percpu::PROBE;
@@ -111,7 +114,21 @@ p.write_text(s.replace(a, '''        crate::tlb::probe_pinned_failure(test_vaddr
         crate::kprintln!("shared PTE timeout: software walk absent before and after global flush");
         let after_flush = mm::alloc_frame_charged().unwrap();
         assert_ne!(after_flush.addr(), held_addr);
-        mm::dealloc_frame(after_flush);
+        let replacement = after_flush.into_shm().unwrap();
+        replacement.write_page(0, &[0xd3; 4096]).unwrap();
+        map_4k_shm(test_vaddr, &replacement, PageFlags::KERNEL_RW).unwrap();
+        assert_eq!(translate(test_vaddr), Some(replacement.addr()));
+        replacement.release();
+        PROBE.store(4, Ordering::Release);
+        crate::percpu::send_resched_ipi(1);
+        while PROBE.load(Ordering::Acquire) != 5 { core::hint::spin_loop(); }
+        let fresh = unmap_4k_stale(test_vaddr).unwrap();
+        let fresh_ack = flush_stale(fresh.root());
+        assert!(fresh_ack.acked());
+        let _ = retire_stale(fresh, &fresh_ack);
+        assert_eq!(mm::shared_frame_stats(), (before_timeout.0.0, before_timeout.0.1 + 1));
+        assert_eq!(mm::domain_stats(mm::current_domain()), before_timeout.1);
+        crate::kprintln!("shared PTE replacement: AP1 checked both 4096-byte mappings at the same VA");
         crate::kprintln!("shared PTE timeout: retained frame still charged and not reissued after global flush");
         assert_eq!(translate(neighbor_va), Some(neighbor_addr));
         for i in 0..4096 {
@@ -131,12 +148,16 @@ p.write_text(s.replace(a, '''        crate::tlb::probe_pinned_failure(test_vaddr
 p = Path('crates/hal/src/percpu.rs'); s = p.read_text()
 a = '    NEED_RESCHED[me].store(true, Ordering::Release);'
 assert s.count(a) == 1
-p.write_text(s.replace(a, '''    if me == 1 && PROBE.load(Ordering::Acquire) == 1 {
+p.write_text(s.replace(a, '''    let phase = PROBE.load(Ordering::Acquire);
+    if me == 1 && matches!(phase, 1 | 4) {
         // SAFETY: BSP keeps the fixture mapping live until the release below;
         // this handler performs no access through it after the handshake.
-        let b = unsafe { (crate::phys::KERNEL_SCRATCH_BASE as *const u8).read_volatile() };
-        assert_eq!(b, 0x6b);
-        PROBE.store(2, Ordering::Release);
+        let expected = if phase == 1 { 0x6b } else { 0xd3 };
+        for i in 0..4096 {
+            let b = unsafe { (crate::phys::KERNEL_SCRATCH_BASE as *const u8).add(i).read_volatile() };
+            assert_eq!(b, expected, "AP1 shared remap byte {i}");
+        }
+        PROBE.store(phase + 1, Ordering::Release);
         while PROBE.load(Ordering::Acquire) == 2 { core::hint::spin_loop(); }
     }
 ''' + a) + '\npub(crate) static PROBE: AtomicU32 = AtomicU32::new(0);\n')
@@ -168,11 +189,13 @@ unset CARGO_TARGET_DIR; export SMP=4 CARGO_NET_OFFLINE=true
 mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
 evidence=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/leaf-retire-receipt.XXXXXXXX")
 printf '%s\n' "$revision" >"$evidence/revision"
+printf '%s\n' "$tree" >"$evidence/tree"
 printf 'Shared leaf retirement evidence: %s\n' "$evidence"
 log="$evidence/serial.log"
 timeout 300 scripts/run-qemu.sh >"$log" 2>&1 || { tail -45 "$log"; exit 1; }
 grep -aF 'pinned shootdown: only unrestricted recovery cleared stale state' "$log"
 grep -aF '4/4 CPUs online' "$log"
+grep -aF 'shared PTE replacement: AP1 checked both 4096-byte mappings at the same VA' "$log"
 grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse' "$log"
 grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' "$log"
 grep -aF 'shared PTE timeout: software walk absent before and after global flush' "$log"
@@ -183,4 +206,4 @@ grep -aF 'remote AP read live frame; missed shootdown retained frame and charge;
 grep -aF 'shared PTE retirement: covered frame reused, later frame retained and charged' "$log"
 # Hash the raw transcript, not the subset printed by this wrapper. Relative
 # paths allow an intact receipt directory to be copied and checked offline.
-(cd "$evidence" && sha256sum revision serial.log > SHA256SUMS)
+(cd "$evidence" && sha256sum revision tree serial.log > SHA256SUMS)
