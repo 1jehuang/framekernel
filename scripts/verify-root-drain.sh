@@ -457,10 +457,11 @@ s/upd lost.hw.mem Y 1/upd lost.hw.mem X 0/:Type mismatch
 SIGNAL_SPIN
 lake build RkProofs.LeaseClaimSpin RkProofs.LeaseRecordSpin RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 claim=RkProofs/LeaseClaimSpin.lean
-{ cat "$claim"; echo '#print axioms LeaseClaimSpin.visible'; } | lake env lean -DwarningAsError=true --stdin |
-    grep -Fx "'LeaseClaimSpin.visible' depends on axioms: [propext, Classical.choice, Quot.sound]"
-{ cat "$claim"; echo '#print axioms LeaseClaimSpin.visible_batch'; } | lake env lean -DwarningAsError=true --stdin |
-    grep -Fx "'LeaseClaimSpin.visible_batch' depends on axioms: [propext, Classical.choice, Quot.sound]"
+audit=$({ cat "$claim"; printf '\n#print axioms LeaseClaimSpin.%s\n' visible visible_batch batch_serial batch_effect; } |
+    lake env lean -DwarningAsError=true --stdin)
+for theorem in visible visible_batch batch_serial batch_effect; do
+    grep -Fx "'LeaseClaimSpin.$theorem' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+done
 while IFS='|' read -r mutation signature; do
     if out=$(sed "$mutation" "$claim" | lake env lean --stdin 2>&1); then
         echo "Form claim mutant survived: $mutation" >&2; exit 1
@@ -468,6 +469,9 @@ while IFS='|' read -r mutation signature; do
     grep -Fq "$signature" <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Form claim: rejected $mutation"
 done <<'CLAIMS'
+s/→ decode (load f i) = pre ++ tag/→ decode (load f 0) = pre ++ tag/|decode (readB (buf f.hw 0) f.hw.mem Y) = pre ++ tag :: post
+s/decode v = swapRemove pre post/decode v = pre ++ post/|Drain (change c tag Phase.free) (pre ++ post)
+s/(change c tag .free) tags u d/(change c tag .running) tags u d/|Drain (change c tag Phase.running)
 s/batch.Nodup ∧ ∀ tag/True ∧ ∀ tag/|drain_iff history batch
 s/c tag = .captured := by/c tag = .running := by/|drain_iff history batch
 s/(change c tag .captured)/(change c tag .free)/|Reach.capture ih.right live

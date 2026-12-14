@@ -68,3 +68,48 @@ theorem visible_batch {decode s t f c i} (trace : Trace decode s t c) (init : In
   exact drain_iff history batch
 
 end LeaseClaimSpin
+
+namespace LeaseClaimSpin
+open FormLang.Sys.Tso FormLang.Sys.Tso.Spin LeaseSpin LeaseRemove
+
+/-- A holder checks a captured tag against its own load and issues a
+    swap removal. Peer steps and buffered flushes can occur before each
+    commit. The encoding of each edit is a refinement assumption. -/
+inductive Batch (decode : Nat → List Nat) (i : Nat) :
+    State → Claims → List Nat → State → Claims → Prop where
+  | done (s c) : Batch decode i s c [] s c
+  | next {s f u : State} {c d tag pre post tags th m v} :
+      Inspect i s f → (hi : i < f.hw.ths.length) →
+      Act f.hw.ths[i] f.hw.mem (f.pc i) f.value th m .held v →
+      c tag = .captured → decode (load f i) = pre ++ tag :: post →
+      decode v = swapRemove pre post →
+      Batch decode i (advance f i th m .held v) (change c tag .free) tags u d →
+      Batch decode i s c (tag :: tags) u d
+
+theorem batch_serial {decode i s c tags u d} (b : Batch decode i s c tags u d)
+    (valid : Inv s) (held : s.pc i = .held) :
+    Inv u ∧ u.pc i = .held ∧ Drain c (decode s.value) tags d (decode u.value) := by
+  induction b with
+  | done => exact ⟨valid, held, .done⟩
+  | @next s f u c d tag pre post tags th m v path hi act cap read write _ ih =>
+    obtain ⟨_, inv, owner, stable⟩ := guarded path valid held
+    unfold load at read
+    rw [publication inv owner, stable] at read
+    obtain ⟨final, lock, drain⟩ := ih (step_inv inv (.cpu hi act)) (by simp [advance])
+    change Drain _ (decode v) _ _ _ at drain
+    rw [write] at drain
+    rw [read]
+    exact ⟨final, lock, .next cap drain⟩
+
+theorem batch_effect {decode i s t c tags u d} (trace : Trace decode s t c)
+    (init : Inv s) (empty : decode s.value = []) (held : t.pc i = .held)
+    (b : Batch decode i t c tags u d) :
+    Reach d (decode (load u i)) ∧ tags.Nodup ∧ (∀ tag ∈ tags, c tag = .captured) ∧
+      ∀ j, d j = if j ∈ tags then .free else c j := by
+  obtain ⟨valid, history⟩ := serial trace init empty
+  obtain ⟨final, owner, drain⟩ := batch_serial b valid held
+  unfold load
+  rw [publication final owner]
+  exact drain_effect history drain
+
+end LeaseClaimSpin
