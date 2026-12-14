@@ -135,3 +135,47 @@ fn exhausted_generation_rejects_stale_ack_even_on_retry() {
         }
     });
 }
+
+/// CPU1 finishes its first flush before the next PTE change, but can be
+/// delayed between that flush and ACK. The old ACK cannot certify the new
+/// mapping, even if it lands during the final scan of the second shootdown.
+#[test]
+fn late_ack_cannot_retire_a_new_mapping() {
+    struct Delayed<'a>(&'a Machine);
+    impl Responder for Delayed<'_> {
+        fn read_gen(&mut self) -> u64 {
+            self.0.cells().read()
+        }
+        fn flush_all(&mut self) {
+            Resp(self.0).flush_all();
+            // Signal flush completion, NOT acknowledgement, to CPU0.
+            self.0.ipi1.store(false, Ordering::Release);
+            thread::yield_now();
+        }
+        fn ack(&mut self, cpu: usize, generation: u64) {
+            self.0.cells().ack(cpu, generation)
+        }
+    }
+    loom::model(|| {
+        let m = Arc::new(Machine::new());
+        let mut g = 0;
+        assert!(!shootdown(&mut g, &mut Init(&m), OLD, 0));
+        let peer = m.clone();
+        let cpu1 = thread::spawn(move || {
+            respond(&mut Delayed(&peer), 1);
+            peer.tlb1
+                .store(peer.pte.load(Ordering::Acquire), Ordering::Relaxed);
+        });
+        while m.ipi1.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        m.pte.store(NEW, Ordering::Release);
+        assert!(!shootdown(&mut g, &mut Init(&m), OLD, 1));
+        cpu1.join().unwrap();
+        assert_eq!(m.cells().acked(1), 1);
+        assert_eq!(g, 2);
+        respond(&mut Resp(&m), 1);
+        assert_eq!(m.cells().acked(1), g);
+        assert_eq!(m.tlb1.load(Ordering::Relaxed), 0);
+    });
+}
