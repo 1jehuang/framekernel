@@ -41,6 +41,7 @@ GATES=(
   "form-reuse|mem64|scripts/verify-form-reuse.sh|lean-compose isolation"
   "verify-lean-link|mem64|bash scripts/verify-lean-link.sh|lean-compose"
   "verify-frame-scrub-lean|mem64|scripts/verify-frame-scrub-lean.sh|memory ownership"
+  "cross-domain-scrub|local|scripts/run-qemu-cross-domain-scrub.sh REV|memory ownership"
   "verify-frame-admission-lean|mem64|scripts/verify-frame-admission-lean.sh|memory ownership"
   "nvme-drop-sites|light|python3 scripts/verify-nvme-drop.py --selftest|iommu-dma"
   "verify-nvme-claim-lean|mem64|scripts/verify-nvme-claim-lean.sh|iommu-dma"

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Test real bytes, not the hosted HAL's no-op physical-memory backend.
 set -euo pipefail
+export GIT_NO_REPLACE_OBJECTS=1
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 base=${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}
 tmp=$(mktemp -d "$base/domain-scrub.XXXXXXXX")
 evidence=$(mktemp -d "$base/domain-scrub-logs.XXXXXXXX")
 echo "Frame scrub evidence: $evidence"
 trap 'rm -rf -- "$tmp"' EXIT
-cd "$root"; rev=$(git rev-parse HEAD); echo "Frame scrub clean source: $rev"
-git archive "$rev" | tar -x -C "$tmp"; cd "$tmp"
+cd "$root"; rev=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}"); echo "Frame scrub clean source: $rev"
+git archive "$rev" | tar -x -C "$tmp"
+python3 -I scripts/check-revision-tree.py "$(git rev-parse "$rev^{tree}")" "$tmp"
+cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path
 p = Path('crates/kernel/src/lib.rs'); s = p.read_text()
@@ -117,6 +120,34 @@ pub fn check_cross_domain_scrub() {
     set_current_domain(original);
     assert_eq!((domain_stats(1), domain_stats(2), frame_stats()), before);
     crate::kprintln!("cross-domain same-frame scrub: 4096 bytes and charge refund verified");
+    // Exercise the allocator pin ledger only: no actual device mappings.
+    set_current_domain(1);
+    let dma = alloc_frame_charged().unwrap();
+    let addr = dma.addr();
+    write_frame(&dma, 0, &[0xdb; 4096]).unwrap();
+    verify(&dma, 0xdb);
+    assert!(dma_pin(&dma) && dma_pin(&dma));
+    dealloc_frame(dma);
+    set_current_domain(2);
+    assert!(dma_unpin(addr));
+    assert!(is_dma_pinned(addr), "first unpin lost peer pin");
+    assert_eq!(domain_stats(1).0, before.0.0 + 1, "early DMA refund");
+    let other = alloc_frame_charged().unwrap();
+    assert_ne!(other.addr(), addr, "pinned frame reused");
+    write_frame(&other, 0, &[0x73; 4096]).unwrap();
+    assert!(dma_unpin(addr));
+    assert!(!is_dma_pinned(addr) && !dma_unpin(addr));
+    assert_eq!(domain_stats(1), before.0, "missing final DMA refund");
+    assert_eq!(domain_stats(2).0, before.1.0 + 1);
+    let recycled = alloc_frame_charged().unwrap();
+    assert_eq!(recycled.addr(), addr, "expected exact deferred DMA frame");
+    verify(&recycled, 0);
+    verify(&other, 0x73);
+    dealloc_frame(recycled);
+    dealloc_frame(other);
+    set_current_domain(original);
+    assert_eq!((domain_stats(1), domain_stats(2), frame_stats()), before);
+    crate::kprintln!("DMA pin scrub: final refund, same-frame zero and live peer verified");
 }
 ''')
 PY
@@ -127,6 +158,7 @@ printf '%s\n' "$rev" >"$evidence/revision"
 run positive || { tail -40 "$evidence/positive.log"; exit 1; }
 grep -aF 'uncharged allocation scrub: all 4096 seeded bytes zero on same-frame reuse' "$evidence/positive.log"
 grep -aF 'cross-domain same-frame scrub: 4096 bytes and charge refund verified' "$evidence/positive.log"
+grep -aF 'DMA pin scrub: final refund, same-frame zero and live peer verified' "$evidence/positive.log"
 grep -aF 'cross-domain scrub: all 4096 bytes of the live competitor preserved' "$evidence/positive.log"
 grep -aF 'contiguous scrub verified: all 12288 seeded bytes zero before caller use' "$evidence/positive.log"
 cp crates/hal/src/mm.rs target/seeded-mm.rs
@@ -171,3 +203,15 @@ PY
 rc=0; run uncharged-interior-byte || rc=$?
 [[ $rc == 35 ]]
 grep -aF 'physical frame scrub mismatch at byte 2048' "$evidence/uncharged-interior-byte.log"
+# Acknowledging the last pin without completing the deferred free must fail.
+python3 - <<'PY'
+from pathlib import Path
+s = Path('target/seeded-mm.rs').read_text()
+a = 'if deferred {\n                    self.try_dealloc_frame(PhysFrame::from_raw(addr));\n                }'
+if s.count(a) != 1:
+    raise SystemExit('review final DMA unpin anchor')
+Path('crates/hal/src/mm.rs').write_text(s.replace(a, '/* omitted deferred free */'))
+PY
+rc=0; run missing-refund || rc=$?
+[[ $rc == 35 ]]
+grep -aF 'missing final DMA refund' "$evidence/missing-refund.log"
