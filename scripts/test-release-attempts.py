@@ -9,12 +9,57 @@ import unittest
 
 
 class Attempts(unittest.TestCase):
+    def test_guest_revision_inputs(self):
+        with tempfile.TemporaryDirectory(dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
+            repo = Path(tmp)
+            scripts = repo / 'scripts'
+            scripts.mkdir()
+            runners = ('run-qemu-live-worker-revision.sh', 'verify-bios-dma-revision.sh')
+            for name in (*runners, 'check-revision-tree.py'):
+                shutil.copy2(Path(__file__).with_name(name), scripts)
+            build = scripts / 'build-usertests.sh'
+            build.write_text('#!/bin/sh\ncat source.input\nexit 42\n')
+            build.chmod(0o755)
+
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=repo, text=True).strip()
+
+            git('init', '-q')
+            source = repo / 'source.input'
+            source.write_text('original\n')
+            git('add', '.')
+            git('commit', '-qm', 'original')
+            rev = git('rev-parse', 'HEAD')
+            tree = git('rev-parse', 'HEAD^{tree}')
+            source.write_text('replacement\n')
+            git('commit', '-qam', 'replacement')
+            git('replace', rev, 'HEAD')
+            attrs = repo / '.git/info/attributes'
+            attrs.parent.mkdir(exist_ok=True)
+            for runner in runners:
+                def run():
+                    return subprocess.run([scripts / runner, rev], cwd=repo, text=True,
+                        env=dict(os.environ, PEER_WORKER_BIN=str(source)), capture_output=True)
+
+                attrs.write_text('source.input export-ignore\n')
+                refused = run()
+                self.assertIn('missing release input:', refused.stderr)
+                self.assertNotEqual(refused.returncode, 42)
+                attrs.write_text('')
+                result = run()
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], 'original')
+                evidence = Path(result.stdout.splitlines()[0].split(' in ', 1)[1])
+                self.assertEqual((evidence / 'source-tree').read_text().strip(), tree)
+                self.assertEqual((evidence / 'revision').read_text().strip(), rev)
+
     def test_repeated_and_concurrent_runs(self):
         with tempfile.TemporaryDirectory(dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
             repo = Path(tmp) / 'fixture'
             scripts = repo / 'scripts'
             scripts.mkdir(parents=True)
             shutil.copy2(Path(__file__).with_name('release-gate.sh'), scripts)
+            shutil.copy2(Path(__file__).with_name('check-revision-tree.py'), scripts)
             for name, code in {
                 # A shared extraction would silently turn a failing lint green.
                 'light-gates.sh': 'set -e\ntouch light.marker\n'

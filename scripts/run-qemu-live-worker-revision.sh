@@ -6,13 +6,17 @@ cd "$(dirname "$0")/.."
 worker=$(realpath -e "$PEER_WORKER_BIN")
 LIVE_WORKER_SHA256=$(sha256sum < "$worker" | cut -d' ' -f1)
 export LIVE_WORKER_SHA256
+export GIT_NO_REPLACE_OBJECTS=1
 rev=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
 mkdir -p target
 run=$(mktemp -d "$PWD/target/live-worker-revision.XXXXXXXX")
 echo "live-worker revision: $rev in $run"
 mkdir "$run/src"
-printf '%s\n' "$rev" > "$run/revision"
 git archive "$rev" | tar -xf - -C "$run/src"
+tree=$(git rev-parse "$rev^{tree}")
+python3 -I scripts/check-revision-tree.py "$tree" "$run/src"
+printf '%s\n' "$rev" > "$run/revision"
+printf '%s\n' "$tree" > "$run/source-tree"
 cd "$run/src"
 scripts/build-usertests.sh
 export CARGO_TARGET_DIR="$PWD/target"

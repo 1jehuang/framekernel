@@ -2,6 +2,7 @@
 # One immutable BIOS disk, two translated boots and one missing-unit control.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export GIT_NO_REPLACE_OBJECTS=1
 rev=$(git rev-parse --verify --end-of-options "${1:-HEAD}^{commit}")
 git cat-file -e "$rev:scripts/verify-bios-dma-revision.sh" || {
   echo 'FAIL: revision predates digest-bound BIOS replay' >&2; exit 1;
@@ -9,8 +10,11 @@ git cat-file -e "$rev:scripts/verify-bios-dma-revision.sh" || {
 mkdir -p target
 run=$(mktemp -d "$PWD/target/bios-dma.XXXXXXXX")
 echo "BIOS DMA revision: $rev in $run"
-printf '%s\n' "$rev" > "$run/revision"
 git archive "$rev" | tar -xf - -C "$run"
+tree=$(git rev-parse "$rev^{tree}")
+python3 -I scripts/check-revision-tree.py "$tree" "$run"
+printf '%s\n' "$rev" > "$run/revision"
+printf '%s\n' "$tree" > "$run/source-tree"
 cd "$run"
 unset BIOS_REPLAY_SHA256 BIOS_FEATURES BIOS_RUSTFLAGS BIOS_KERNEL_CMDLINE QEMU_EXTRA_ARGS AMD_IOMMU_LOG
 export BIOS_LAYOUT=mbr BIOS_ELF_ONLY=0 RELEASE=1 RK_REQUIRE_IOMMU=1 AMD_IOMMU_MODE=amd
