@@ -53,4 +53,18 @@ theorem visible {decode s t f c i tag} (trace : Trace decode s t c) (init : Inv 
   unfold load
   rw [publication final owner, stable]
   exact restorable history live
+
+-- This establishes a serial drain from the observed snapshot, not that a
+-- reclaimer will run or keep the lock until the batch has been applied.
+theorem visible_batch {decode s t f c i} (trace : Trace decode s t c) (init : Inv s)
+    (empty : decode s.value = []) (held : t.pc i = .held) (path : Inspect i t f)
+    (batch : List Nat) :
+    (∃ d ys, Drain c (decode (load f i)) batch d ys) ↔
+      batch.Nodup ∧ ∀ tag ∈ batch, c tag = .captured := by
+  obtain ⟨valid, history⟩ := serial trace init empty
+  obtain ⟨_, final, owner, stable⟩ := guarded path valid held
+  unfold load
+  rw [publication final owner, stable]
+  exact drain_iff history batch
+
 end LeaseClaimSpin

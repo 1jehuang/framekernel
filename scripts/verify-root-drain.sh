@@ -373,8 +373,10 @@ for change in 's/dispatched (q ++ batch)/dispatched (batch ++ q)/' \
     echo "Owner turn: rejected $change"
 done
 remove=RkProofs/LeaseRemove.lean
-{ cat "$remove"; printf '\n#print axioms LeaseRemove.%s\n' preserves_other removes_unique restorable; } | lean -DwarningAsError=true --stdin
+{ cat "$remove"; printf '\n#print axioms LeaseRemove.%s\n' preserves_other removes_unique restorable drain_effect drain_iff; } | lean -DwarningAsError=true --stdin
 for change in 's/pre ++ last :: rest.reverse/pre ++ last :: last :: rest.reverse/' \
+              's/then .free else c j/then .running else c j/' \
+              's/Drain c xs \[\] c xs/Drain c xs [] (fun _ => .free) xs/' \
               's/(xs ++ \[i\])/xs/' \
               's/Reach (change c i .captured) xs/Reach (change c i .free) xs/' \
               's/Reach (change c i .free) (swapRemove/Reach (change c i .running) (swapRemove/'; do
@@ -457,6 +459,8 @@ lake build RkProofs.LeaseClaimSpin RkProofs.LeaseRecordSpin RkProofs.LeaseReentr
 claim=RkProofs/LeaseClaimSpin.lean
 { cat "$claim"; echo '#print axioms LeaseClaimSpin.visible'; } | lake env lean -DwarningAsError=true --stdin |
     grep -Fx "'LeaseClaimSpin.visible' depends on axioms: [propext, Classical.choice, Quot.sound]"
+{ cat "$claim"; echo '#print axioms LeaseClaimSpin.visible_batch'; } | lake env lean -DwarningAsError=true --stdin |
+    grep -Fx "'LeaseClaimSpin.visible_batch' depends on axioms: [propext, Classical.choice, Quot.sound]"
 while IFS='|' read -r mutation signature; do
     if out=$(sed "$mutation" "$claim" | lake env lean --stdin 2>&1); then
         echo "Form claim mutant survived: $mutation" >&2; exit 1
@@ -464,6 +468,8 @@ while IFS='|' read -r mutation signature; do
     grep -Fq "$signature" <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Form claim: rejected $mutation"
 done <<'CLAIMS'
+s/batch.Nodup ∧ ∀ tag/True ∧ ∀ tag/|drain_iff history batch
+s/c tag = .captured := by/c tag = .running := by/|drain_iff history batch
 s/(change c tag .captured)/(change c tag .free)/|Reach.capture ih.right live
 s/(xs ++ \[i\])/xs/|Reach.lend current free
 s/(decode (load t i))/(decode (load t 0))/|Edit c (decode (readB (buf t.hw 0)

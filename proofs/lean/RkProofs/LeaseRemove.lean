@@ -87,3 +87,56 @@ theorem restorable {c xs i} (h : Reach c xs) (live : c i ≠ .free) :
   exact ⟨once, pre, post, rfl, .restore h live⟩
 
 end LeaseRemove
+
+namespace LeaseRemove
+
+/-- A serialized batch consumes only captured tags. No new loans or
+    captures occur between these removals. -/
+inductive Drain : Claims → List Nat → List Nat → Claims → List Nat → Prop where
+  | done {c xs} : Drain c xs [] c xs
+  | next {c pre post i batch d ys} : c i = .captured →
+      Drain (change c i .free) (swapRemove pre post) batch d ys →
+      Drain c (pre ++ i :: post) (i :: batch) d ys
+
+theorem drain_effect {c xs batch d ys} (h : Reach c xs) (steps : Drain c xs batch d ys) :
+    Reach d ys ∧ batch.Nodup ∧ (∀ i ∈ batch, c i = .captured) ∧
+      ∀ j, d j = if j ∈ batch then .free else c j := by
+  induction steps with
+  | done => exact ⟨h, by simp, by simp, by simp⟩
+  | @next c pre post i batch d ys cap _ ih =>
+    obtain ⟨reach, nd, captured, effect⟩ := ih (.restore h (by simp [cap]))
+    have fresh : i ∉ batch := by
+      intro mem
+      simpa [change] using captured i mem
+    refine ⟨reach, List.nodup_cons.mpr ⟨fresh, nd⟩, ?_, ?_⟩
+    · intro j mem
+      rcases List.mem_cons.mp mem with rfl | tail
+      · exact cap
+      · have ne : i ≠ j := fun eq => fresh (eq ▸ tail)
+        simpa [change, ne] using captured j tail
+    · intro j
+      by_cases eq : i = j
+      · subst j; simp [effect, change]
+      · simp [effect, change, eq, Ne.symm eq]
+
+theorem drain_iff {c xs} (h : Reach c xs) (batch : List Nat) :
+    (∃ d ys, Drain c xs batch d ys) ↔ batch.Nodup ∧ ∀ i ∈ batch, c i = .captured := by
+  constructor
+  · rintro ⟨d, ys, steps⟩
+    obtain ⟨_, nd, cap, _⟩ := drain_effect h steps
+    exact ⟨nd, cap⟩
+  · induction batch generalizing c xs with
+    | nil => exact fun _ => ⟨c, xs, .done⟩
+    | cons i batch ih =>
+      rintro ⟨nd, cap⟩
+      obtain ⟨fresh, rest⟩ := List.nodup_cons.mp nd
+      have head := cap i (by simp)
+      obtain ⟨_, pre, post, rfl, reach⟩ := restorable (i := i) h (by simp [head])
+      have tail : ∀ j ∈ batch, change c i .free j = .captured := by
+        intro j mem
+        have ne : i ≠ j := fun eq => fresh (eq ▸ mem)
+        simpa [change, ne] using cap j (List.mem_cons_of_mem i mem)
+      obtain ⟨d, ys, steps⟩ := ih reach ⟨rest, tail⟩
+      exact ⟨d, ys, .next head steps⟩
+
+end LeaseRemove
