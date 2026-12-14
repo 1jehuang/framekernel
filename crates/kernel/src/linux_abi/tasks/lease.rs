@@ -1419,3 +1419,34 @@ fn owner_turns_survive_more_than_sixteen_returns() {
     assert_eq!(waiting_rewound(&p), None);
     assert_eq!(p.runnable.len(), 34);
 }
+
+#[cfg(test)]
+#[test]
+fn reclaim_all_four_record_permutations() {
+    // Enumerate reply orders by selecting a rank from the remaining keys.
+    for mut rank in 0..24 {
+        let mut p = ProcessContext::new(7, crate::vfs::CowVfs::new(4096));
+        let pid = p.pid;
+        let mut keys = Vec::new();
+        for cpu in 1..=4 {
+            let tid = 20 + cpu as u64;
+            keys.push((cpu, tid));
+            super::root_drain::append_record(&mut p.leased.0, cpu, SavedThread {
+                tid, owner_turn: false, wait_deadline: None, sig_blocked: tid,
+                sig_pending: 0x800, regs: UserRegs { rax: tid, ..Default::default() },
+                child_tidptr: 0, flags: 0,
+            });
+        }
+        while !keys.is_empty() {
+            let n = keys.len();
+            let (cpu, tid) = keys.remove(rank % n);
+            rank /= n;
+            assert_eq!(p.leased.post_pending(tid, 0x100), Some(cpu));
+            p.leased.clear_pending(0x800);
+            put_back(&mut p, pid, cpu, tid, None, 0x200, false);
+            let t = p.runnable.back().unwrap();
+            assert_eq!((t.tid, t.regs.rax, t.sig_blocked, t.sig_pending), (tid, tid, tid, 0x300));
+            assert_eq!((p.leased.len(), p.runnable.len()), (n - 1, 5 - n));
+        }
+    }
+}

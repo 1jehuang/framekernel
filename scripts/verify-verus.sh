@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|let returned = take_record(&mut xs, pid, pid, cpu, tid);|let returned = take_record(&mut xs, pid, pid, cpu, 0);|batch consumes wrong thread"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|out.push((cpu, image));|out.push((0, image));|batch mislabels recovered CPU"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|out.push((cpu, image));|if cpu != 1 { out.push((cpu, image)); }|batch silently loses reply"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|match marks.get(cpu) {|match marks.get(0) {|preemption consults BSP kill slot"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|Some(mark) => *mark != Some(pid),|Some(mark) => true,|preemption loses late kill"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|Some(mark) => *mark != Some(pid),|Some(mark) => mark.is_none(),|preemption honors stale kill"

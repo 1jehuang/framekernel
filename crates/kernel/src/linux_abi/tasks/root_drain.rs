@@ -537,6 +537,72 @@ fn restore_after_peers<T: Record>(mut xs: Vec<(usize,T)>, pid: i64, cpu: usize, 
 }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+// A serialized reclaim batch, after signal edits. Assume each accepted
+// reply names a saved key and each CPU occurs at most once in the batch.
+// No ordering or adjacency assumption on the saved vector or replies.
+spec fn present<T: Record>(xs: Seq<(usize,T)>, key: (usize,u64)) -> bool {
+    exists|i:int| 0 <= i < xs.len() && (#[trigger] xs[i]).0 == key.0 && xs[i].1.id() == key.1
+}
+
+fn restore_batch<T: Record>(mut xs: Vec<(usize,T)>, pid: i64, mut replies: Vec<(usize,u64)>) -> (out: Vec<(usize,T)>)
+    requires
+        forall|j:int| 0 <= j < replies@.len() ==> present(xs@, #[trigger] replies@[j]),
+        forall|i:int,j:int| 0 <= i < j < replies@.len() ==>
+            (#[trigger] replies@[i]).0 != (#[trigger] replies@[j]).0,
+    ensures out@.len() == replies@.len(),
+        forall|j:int| 0 <= j < out@.len() ==>
+            ((#[trigger] out@[j]).0, out@[j].1.id()) == replies@[replies@.len() - 1 - j],
+{
+    let ghost batch = replies@;
+    let mut out: Vec<(usize,T)> = Vec::new();
+    while replies.len() > 0
+        invariant
+            out@.len() + replies@.len() == batch.len(),
+            forall|j:int| 0 <= j < replies@.len() ==> #[trigger] replies@[j] == batch[j],
+            forall|j:int| 0 <= j < out@.len() ==>
+                ((#[trigger] out@[j]).0, out@[j].1.id()) == batch[batch.len() - 1 - j],
+            forall|j:int| 0 <= j < replies@.len() ==> present(xs@, #[trigger] replies@[j]),
+            forall|i:int,j:int| 0 <= i < j < replies@.len() ==>
+                (#[trigger] replies@[i]).0 != (#[trigger] replies@[j]).0,
+        decreases replies@.len(),
+    {
+        let ghost pending = replies@;
+        let (cpu, tid) = replies.pop().unwrap();
+        let ghost before = xs@;
+        proof {
+            assert(pending[replies@.len() as int] == (cpu, tid));
+            assert(present(before, (cpu, tid)));
+            let i = choose|i:int| 0 <= i < before.len() && (#[trigger] before[i]).0 == cpu && before[i].1.id() == tid;
+            assert(before[i].0 == cpu && before[i].1.id() == tid);
+        }
+        let returned = take_record(&mut xs, pid, pid, cpu, tid);
+        assert(returned.is_some());
+        let image = returned.unwrap();
+        proof {
+            assert(batch[replies@.len() as int] == (cpu, tid));
+            let k = choose|k:int| 0 <= k < before.len() && #[trigger] before[k] == (cpu,image) &&
+                (forall|j:int| 0 <= j < xs@.len() ==> #[trigger] xs@[j] ==
+                    if j == k { before.last() } else { before[j] });
+            assert forall|j:int| 0 <= j < replies@.len() implies present(xs@, #[trigger] replies@[j]) by {
+                let key = replies@[j];
+                assert(pending[j] == key);
+                assert(key.0 != cpu);
+                assert(present(before, key));
+                let i = choose|i:int| 0 <= i < before.len() && (#[trigger] before[i]).0 == key.0 && before[i].1.id() == key.1;
+                let dst = if i == xs@.len() { k } else { i };
+                assert(0 <= dst < xs@.len());
+                assert(xs@[dst] == before[i]);
+                assert(xs@[dst].0 == key.0 && xs@[dst].1.id() == key.1);
+            }
+        }
+        out.push((cpu, image));
+    }
+    out
+}
+}
+
 /// A tick consumes only a mark for the currently running process. Absence
 /// of both a mark and a running entry never authorizes a kill.
 #[inline]
