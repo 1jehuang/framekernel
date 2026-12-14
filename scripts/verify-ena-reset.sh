@@ -102,3 +102,17 @@ if out=$(sed 's/i.val < 4/i.val < 3/' "$model" | lean --stdin 2>&1); then
 fi
 grep -Fq 'error: omega could not prove the goal' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'ENA doorbells: rejected missing RX head separation'
+
+model=RkProofs/EnaStage.lean
+audit=$({ cat "$model"; printf '\n#print axioms EnaStage.%s\n' rollback success; } | lean -DwarningAsError=true --stdin)
+grep -Fx "'EnaStage.rollback' depends on axioms: [propext]" <<<"$audit"
+grep -Fx "'EnaStage.success' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+for edit in 's/take done.length/take (done.length + 1)/' \
+            's/take done.length/take (done.length - 1)/' \
+            's/ok done, \[\]/ok done, done/'; do
+    if out=$(sed "$edit" "$model" | lean --stdin 2>&1); then
+        echo "ENA staging mutation survived: $edit" >&2; exit 1
+    fi
+    grep -Fq 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "ENA staging rejected $edit"
+done
