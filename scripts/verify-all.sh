@@ -90,6 +90,7 @@ GATES=(
   "peer-pressure-qemu|std|scripts/run-qemu-memcg-peer.sh|tenancy"
   "session-chain|mem64|scripts/verify-session-chain.sh|tenancy"
   "root-drain|mem64|scripts/verify-root-drain.sh|tenancy isolation"
+  "root-exhaustion|local|scripts/verify-root-exhaustion.sh REV|tenancy isolation"
   "scope-review|light|python3 scripts/test-scope-review.py|acceptance-worker"
   "scope-review-lean|mem64|scripts/verify-scope-review.sh|acceptance-worker"
   "recovery-plan-lean|mem64|scripts/verify-recovery-plan.sh|acceptance-worker"
