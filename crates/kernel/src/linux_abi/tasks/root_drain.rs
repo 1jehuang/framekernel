@@ -607,6 +607,77 @@ fn restore_batch<T: Record>(mut xs: Vec<(usize,T)>, pid: i64, mut replies: Vec<(
 // not membership or uniqueness of the incoming replies.
 type Sample = (Option<(i64,u64)>, u64, Option<(usize,i64,u64,u64,u64)>);
 
+spec fn indexed_claims<T: Record>(xs: Seq<(usize,T)>, claims: Map<usize,u64>) -> bool {
+    (forall|i:int| 0 <= i < xs.len() ==> claims.contains_key((#[trigger] xs[i]).0) && claims[xs[i].0] == xs[i].1.id()) &&
+    (forall|i:int,j:int| 0 <= i < xs.len() && 0 <= j < xs.len() && i != j ==> (#[trigger] xs[i]).0 != (#[trigger] xs[j]).0)
+}
+
+// Serialized, single-owner projection. Claims start empty; pop order is
+// execution order. The caller must serialize each paired edit under SCHED.
+fn claim_history<T: Record>(mut ops: Vec<(usize,u64,Option<T>)>, pid: i64)
+    -> (out: (Vec<(usize,T)>,Ghost<Map<usize,u64>>))
+    ensures indexed_claims(out.0@,out.1@), forall|c:usize| out.1@.contains_key(c) ==> present(out.0@,(c,out.1@[c])),
+{
+    let mut xs: Vec<(usize,T)> = Vec::new();
+    let ghost mut claims = Map::<usize,u64>::empty();
+    while ops.len() > 0
+        invariant indexed_claims(xs@,claims), forall|c:usize| claims.contains_key(c) ==> present(xs@,(c,claims[c])),
+        decreases ops@.len(),
+    {
+        let (cpu, thread, offer) = ops.pop().unwrap();
+        let ghost before = xs@;
+        if let Some(image) = offer {
+            let tid = image.saved_tid();
+            if !can_lend(xs.as_slice(),cpu,tid) { continue; }
+            append_record(&mut xs,cpu,image);
+            assert(xs@[before.len() as int] == (cpu,image));
+            assert(present(xs@,(cpu,tid)));
+            assert forall|c:usize| claims.contains_key(c) implies present(xs@,(c,claims[c])) by {
+                assert(present(before,(c,claims[c])));
+                let j = choose|j:int| 0 <= j < before.len() && (#[trigger] before[j]).0 == c && before[j].1.id() == claims[c];
+                assert(xs@[j] == before[j]);
+            }
+            proof { claims = claims.insert(cpu,tid); }
+        } else if let Some(image) = take_record(&mut xs,pid,pid,cpu,thread) {
+            proof {
+                let k = choose|k:int| 0 <= k < before.len() && #[trigger] before[k] == (cpu,image) &&
+                    (forall|j:int| 0 <= j < xs@.len() ==> #[trigger] xs@[j] ==
+                        if j == k { before.last() } else { before[j] });
+                assert forall|c:usize| claims.contains_key(c) && c != cpu implies present(xs@,(c,claims[c])) by {
+                    assert(present(before,(c,claims[c])));
+                    let j = choose|j:int| 0 <= j < before.len() && (#[trigger] before[j]).0 == c && before[j].1.id() == claims[c];
+                    let dst = if j == xs@.len() { k } else { j };
+                    assert(0 <= dst < xs@.len());
+                    assert(xs@[dst] == before[j]);
+                }
+                assert forall|i:int| 0 <= i < xs@.len() implies (#[trigger] xs@[i]).0 != cpu by {
+                    let src = if i == k { before.len()-1 } else { i };
+                    assert(xs@[i] == before[src]);
+                }
+                claims = claims.remove(cpu);
+            }
+        }
+    }
+    (xs,Ghost(claims))
+}
+
+// Sampling must reflect the serialized claims only on CPUs reporting a
+// reply for this owner. Neither a valid epoch nor a valid reply is assumed.
+proof fn claim_scan_premise<T: Record>(xs: Seq<(usize,T)>, claims: Map<usize,u64>,
+    slots: Seq<Sample>, pid: i64)
+    requires
+        forall|c:usize| claims.contains_key(c) ==> present(xs,(c,claims[c])),
+        forall|i:int| 0 <= i < slots.len() ==> match (#[trigger] slots[i]).0 {
+            Some((p,t)) => p == pid && slots[i].2.is_some() ==>
+                claims.contains_key(i as usize) && claims[i as usize] == t,
+            None => true,
+        },
+    ensures forall|i:int| 0 <= i < slots.len() ==> match (#[trigger] slots[i]).0 {
+        Some((p,t)) => p == pid && slots[i].2.is_some() ==> present(xs,(i as usize,t)),
+        None => true,
+    },
+{}
+
 spec fn accepted(s: Sample, cpu: int, pid: i64, epoch: u64, tid: u64) -> bool {
     epoch != 0 && s.1 != 0 && s.0 == Some((pid,tid)) &&
         s.2 == Some((cpu as usize,pid,tid,epoch,s.1))
