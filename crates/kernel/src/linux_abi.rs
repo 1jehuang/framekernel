@@ -920,6 +920,9 @@ impl vma_list::Span for Vma {
 /// Full saved Ring 3 thread state for true multi-thread `SyscallAction::SwitchThread`.
 #[derive(Clone, Copy)]
 struct SavedThread {
+    /// Local scheduling hint, not guest state. Consumed when the owner
+    /// dispatches this record; a fresh snapshot import starts unmarked.
+    owner_turn: bool,
     tid: u64,
     /// The thread's own timed-wait deadline while it is not running.
     wait_deadline: Option<u64>,
@@ -8644,6 +8647,7 @@ fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
                     cur_regs.rax = args.nr;
                 }
                 proc.runnable.push_back(SavedThread {
+                    owner_turn: false,
                     tid: proc.active_tid,
                     sig_blocked: proc.sig_blocked,
                     sig_pending: core::mem::take(&mut proc.thread_pending),
@@ -9733,6 +9737,7 @@ fn queue_clone_thread(
         };
         let tid = proc.threads.spawn_thread_as(tid, child_stack, tls);
         proc.runnable.push_back(SavedThread {
+            owner_turn: false,
             tid,
             wait_deadline: None,
             sig_blocked: proc.sig_blocked,
@@ -10441,6 +10446,7 @@ mod tests {
 
     fn sib(tid: u64, blocked: u64) -> SavedThread {
         SavedThread {
+            owner_turn: false,
             tid,
             wait_deadline: None,
             sig_blocked: blocked,

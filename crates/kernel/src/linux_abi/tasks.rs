@@ -1400,6 +1400,7 @@ fn rotate_to_rewound(regs: &UserRegs) -> Option<(UserRegs, u64)> {
 fn swap_thread(proc: &mut ProcessContext, i: usize, regs: UserRegs) -> Option<UserRegs> {
     let next = proc.runnable.remove(i)?;
     proc.runnable.push_back(SavedThread {
+        owner_turn: false,
         tid: proc.active_tid,
         sig_blocked: proc.sig_blocked,
         sig_pending: core::mem::take(&mut proc.thread_pending),
@@ -1614,6 +1615,7 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
         let mut regs = hal::syscall::current_user_regs();
         regs.rax = 0;
         let saved = SavedThread {
+            owner_turn: false,
             tid: proc.active_tid,
             sig_blocked: proc.sig_blocked,
             sig_pending: core::mem::take(&mut proc.thread_pending),
@@ -2745,6 +2747,7 @@ mod reseed_tests {
     fn counted_remote_futex_wake_survives_timeout() {
         static HINT: AtomicU64 = AtomicU64::new(0);
         let th = |tid| SavedThread {
+            owner_turn: false,
             tid,
             wait_deadline: None,
             sig_blocked: 0,

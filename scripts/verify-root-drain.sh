@@ -67,6 +67,15 @@ def confined(text):
         'crate::signal::UNBLOCKABLE, ) else { at(&MISS, 4).fetch_add(1 << 32, Ordering::Relaxed); '
         'return None; }; if oset != 0 { hal::uaccess::copy_to_user(oset, &old.to_le_bytes()).ok()?; } '
         't.sig_blocked = new; IN_PLACE.fetch_add(1, Ordering::Relaxed);',
+        'let i = p .runnable .iter() .position(|t| !t.owner_turn);',
+        'p.runnable.iter().position(|t| t.owner_turn)',
+        'merge_with(cpu, Some(regs), 0, owner_turn)',
+        'regs.rax = nr; merge(cpu, regs, true);',
+        'merge(cpu, *regs, false);',
+        'if !merge(cpu, *regs, true) {',
+        'merge_with(cpu, None, crate::signal::sigbit(11), true)',
+        'put_back(p, h.pid, h.cpu, h.tid, h.regs, h.sig, h.owner_turn);',
+        'let image = Handback { cpu, serial, epoch, pid, tid, regs, sig, owner_turn, };',
         'move-only handback consumed by restore or discard. struct Handback {',
         'fn discard(s: &mut Sched, pml4: u64, pid: i64) { drop(reclaim(&s.life, &mut s.rq, pml4, pid)); }',
         "fn recall_into(s: &mut SpinLockGuard<'static, Sched>, p: &mut ProcessContext) { "
@@ -83,9 +92,9 @@ def confined(text):
         'at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed); super::root_drain::append_record(&mut p.leased, cpu, t); '
         '// Publish before dropping SCHED so a drain cannot miss the claim. '
         'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);',
-        'fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) { '
+        'fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64, owner_turn: bool) { '
         'let mut t = take_saved(&mut p.leased, p.pid, pid, cpu, tid) .expect("missing lease record"); '
-        'if let Some(r) = regs { t.regs = r; } edit_pending(&mut t.sig_pending, sig, true); p.runnable.push_back(t); }',
+        'if let Some(r) = regs { t.regs = r; } t.owner_turn = owner_turn; edit_pending(&mut t.sig_pending, sig, true); p.runnable.push_back(t); }',
         'fn take_saved( leased: &mut Vec<(usize, SavedThread)>, owner: i64, pid: i64, cpu: usize, tid: u64, '
         ') -> Option<SavedThread> { super::root_drain::take_record(leased, owner, pid, cpu, tid) }',
         'impl super::root_drain::Record for SavedThread { #[inline] fn saved_tid(&self) -> u64 { self.tid } }',
@@ -113,6 +122,14 @@ for old, new in (
     ('edit_pending(&mut t.sig_pending, sig, true);', 't.sig_pending = sig;'),
     ('p.runnable.push_back(t);', 'p.runnable.push_front(t);'),
     ('if h.pid != pid ||', 'if false ||'),
+    ('position(|t| !t.owner_turn)', 'position(|_| true)'),
+    ('position(|t| t.owner_turn)', 'position(|_| true)'),
+    ('t.owner_turn = owner_turn;', 't.owner_turn = false;'),
+    ('merge(cpu, regs, true);', 'merge(cpu, regs, false);'),
+    ('merge(cpu, *regs, false);', 'merge(cpu, *regs, true);'),
+    ('if !merge(cpu, *regs, true)', 'if !merge(cpu, *regs, false)'),
+    ('h.regs, h.sig, h.owner_turn);', 'h.regs, h.sig, false);'),
+    ('tid, regs, sig, owner_turn, };', 'tid, regs, sig, owner_turn: false, };'),
     ('struct Handback {', '#[derive(Clone)] struct Handback {'),
     ('fn reclaim(', 'pub(super) fn reclaim('),
     ('restore_owner(life, rq, p);', 's.unlocked(|| restore_owner(life, rq, p));'),
@@ -120,12 +137,12 @@ for old, new in (
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 20 adapter mutations')
+print('Handback confinement: rejected 28 adapter mutations')
 for clause, count in (
-    ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig); }', 1),
+    ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig, owner_turn); }', 1),
     ('super::root_drain::take_record(leased, owner, pid, cpu, tid)', 1),
-    ('fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext) { for h in reclaim(life, rq, p.task.pml4, p.pid) { put_back(p, h.pid, h.cpu, h.tid, h.regs, h.sig); } }', 1),
-    ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, pid, cpu, tid, regs, sig); if dest == Destination::Dock { s.rq.note_handback(pid); } finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());', 1),
+    ('fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext) { for h in reclaim(life, rq, p.task.pml4, p.pid) { put_back(p, h.pid, h.cpu, h.tid, h.regs, h.sig, h.owner_turn); } }', 1),
+    ('Destination::Retry => return false, }; let Some(target) = target else { return false }; put_back(target, pid, cpu, tid, regs, sig, owner_turn); if dest == Destination::Dock { s.rq.note_handback(pid); } finish_return(&mut s.rq, cpu, pid, tid, dest == Destination::Parked, now_ns());', 1),
     ('finish_return(&mut s.rq, cpu, pid, tid, parked, now_ns());', 1),
     ('rq.release_on(cpu, now); rq.remove((pid, tid)); if parked && rq.is_blocked((pid, 0)) { rq.enqueue((pid, 0)); }', 1),
     ('match scan_owner(&s, c) { Some(pid) => (pid, s.life.lease_epoch),', 1),
@@ -133,7 +150,7 @@ for clause, count in (
     ('let mut s = SCHED.lock(); let gate = s.life.ap_gate()?; let domain = revalidate(&s, c, epoch, pid)?; // SCHED excludes concurrent publication and reclaim. A busy SLOT // is a retry, never a reason to wait or consume a runnable thread. let lease = LEASE.get(cpu)?; let occupied = SLOT.get(cpu)?.try_lock()?.is_some(); if !super::root_drain::available( cpu, NCPU, lease.leased(), lease.held.load(Ordering::Acquire), lease.want.load(Ordering::Acquire), occupied, ) { return None; } // The dock and SCHED stay locked through insertion. Check both // projections before consuming a serial or removing the runnable. let candidate = p.runnable.get(i)?.tid; if !super::root_drain::can_lend(&p.leased, cpu, candidate) { return None; } static NEXT: AtomicU64 = AtomicU64::new(1); let serial = reserve(&NEXT)?; let t = p.runnable.remove(i)?; at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);', 1),
     ('let active = life.lease_epoch; let current = rq.current_on(cpu); let assigned = at(&ASSIGN, cpu).load(Ordering::Relaxed); let fresh = verdict(assigned, serial, current, pid, tid); let allowed = verdict(active, epoch, current, pid, tid); if let Some((owner, thread)) = current { let (root, assignment) = paired_words(active, epoch, assigned, serial, owner, pid, thread, tid); hal::form_handback::check_pair(root, allowed, assignment, fresh); } allowed && fresh', 1),
     ('let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed);', 1),
-    ('let image = Handback { cpu, serial, epoch, pid, tid, regs, sig, };', 1),
+    ('let image = Handback { cpu, serial, epoch, pid, tid, regs, sig, owner_turn, };', 1),
     ('let accepted = super::root_drain::deposit_once(&mut *at(&SLOT, cpu).lock(), image); assert!(accepted, "occupied lease handback slot");', 1),
     ('at(&SLOT,', 3),
     ('next.fetch_update( Ordering::Relaxed, Ordering::Relaxed, super::root_drain::next_serial, ) .ok()', 1),
@@ -168,7 +185,7 @@ for text, clause in (
     (handshake, 'is_settled(self.held.load(Ordering::Acquire), pml4)'),
     (lease, 'LEASE.get(cpu).is_some_and(|lease| lease.leased() != 0)'),
     (lease, 'if let Some(flag) = RECALL.get(cpu) { flag.store(true, Ordering::Release); }'),
-    (lease, 'let Some(lease) = LEASE.get(cpu) else { return false }; let pid = lease.leased() as i64;'),
+    (lease, 'pub(crate) fn fault(regs: &UserRegs) -> bool { let cpu = hal::percpu::cpu_id(); // Only the owner can resolve this fault; do not lend the image again. if !merge(cpu, *regs, true) { return false; } MERGED_FAULT.fetch_add(1, Ordering::Relaxed); at(&MERGED_IN_TRAP, cpu).store(true, Ordering::Release); true }'),
     (lease, 'flags.get(cpu).is_some_and(|flag| flag.swap(false, Ordering::AcqRel))'),
     (lease, 'if consume_trap_merge(&MERGED_IN_TRAP, cpu) { return true; }'),
     (lease, 'let Some(lease) = LEASE.get(cpu) else { return }; let held = lease.held.load(Ordering::Acquire); let kernel = hal::tlb::kernel_root(); let current = hal::paging::active_pml4(); assert!( super::root_drain::departed(lease.leased(), held, kernel, current), "unsafe lease departure" ); lease.left();'),
@@ -207,6 +224,17 @@ for change in 's/!latest (blockedWrite i) threadHistory (t.blocked.getLsbD i)/!t
     grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Lease signals: rejected $change"
 done
+turn=RkProofs/LeaseOwnerTurn.lean
+audit=$({ cat "$turn"; printf '\n#print axioms LeaseOwnerTurn.%s\n' ap_step owner_step append_fifo owner_after_append; } | lean -DwarningAsError=true --stdin)
+for theorem in ap_step owner_step owner_after_append; do
+    grep -Fx "'LeaseOwnerTurn.$theorem' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+done
+grep -Fx "'LeaseOwnerTurn.append_fifo' depends on axioms: [propext]" <<<"$audit"
+if out=$(sed 's/q.eraseP eligible/q.tail.eraseP eligible/' "$turn" | lean --stdin 2>&1); then
+    echo 'owner turn eviction survived' >&2; exit 1
+fi
+grep -q 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Owner turn: rejected queue eviction'
 remove=RkProofs/LeaseRemove.lean
 { cat "$remove"; printf '\n#print axioms LeaseRemove.%s\n' preserves_other removes_unique restorable; } | lean -DwarningAsError=true --stdin
 for change in 's/pre ++ last :: rest.reverse/pre ++ last :: last :: rest.reverse/' \

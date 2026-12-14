@@ -116,7 +116,6 @@ STATICS = {
     "LOCKS": ("reap", "release_pid"),
     "SHARED_RO_PAGES": ("swept", "sweep_shared_ro()"),
     "PENDING": ("drained", "take"),
-    "REWOUND": ("bounded", None),
     "LEASE": ("bounded", None),
     "MERGING": ("bounded", None),
     "BILLING": ("bounded", None),

@@ -72,6 +72,7 @@ struct Handback {
     tid: u64,
     regs: Option<UserRegs>,
     sig: u64,
+    owner_turn: bool,
 }
 static SLOT: [SpinLock<Option<Handback>>; NCPU] = [const { SpinLock::new(None) }; NCPU];
 /// Test hook: spin this long (ns) in Ring 0 before handing a lease back,
@@ -200,7 +201,7 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         let i = p
             .runnable
             .iter()
-            .position(|t| !rewound(pid, t.tid, t.regs.rcx));
+            .position(|t| !t.owner_turn);
         let Some(i) = i else {
             at(&MISS, 3).fetch_add(1, Ordering::Relaxed);
             continue;
@@ -251,15 +252,15 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
 }
 
 /// Hand this CPU's lease back with live image `regs`. False if none.
-fn merge(cpu: usize, regs: UserRegs) -> bool {
-    merge_with(cpu, Some(regs), 0)
+fn merge(cpu: usize, regs: UserRegs, owner_turn: bool) -> bool {
+    merge_with(cpu, Some(regs), 0, owner_turn)
 }
 
 /// [`merge`]; `regs: None` keeps the lease-time image, `sig` is made
 /// pending for the thread. `PID` stays set until the image is handed back,
 /// so a `reclaim` (which holds `SCHED` and maybe the owner's dock) is
 /// always answered through `SLOT` instead of waiting on those locks.
-fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
+fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64, owner_turn: bool) -> bool {
     // Fatal hooks also run on CPUs without leases. Never map an out-of-range
     // CPU onto another CPU's merge flag. Re-read PID after acquiring.
     let Some((lease, merging)) = LEASE.get(cpu).zip(MERGING.get(cpu)) else {
@@ -305,7 +306,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
                 // Parked: hand back here. Gone (exited): the thread died
                 // with its process.
                 if let Some(p) = s.parked.get_mut(&pid) {
-                    put_back(&mut p.proc, pid, cpu, tid, regs, sig);
+                    put_back(&mut p.proc, pid, cpu, tid, regs, sig, owner_turn);
                 }
                 finish_return(&mut s.rq, cpu, pid, tid, parked, now_ns());
                 return true;
@@ -334,7 +335,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
             Destination::Retry => return false,
         };
         let Some(target) = target else { return false };
-        put_back(target, pid, cpu, tid, regs, sig);
+        put_back(target, pid, cpu, tid, regs, sig, owner_turn);
         if dest == Destination::Dock {
             s.rq.note_handback(pid);
         }
@@ -352,6 +353,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
                 tid,
                 regs,
                 sig,
+                owner_turn,
             };
             // Never acknowledge a collision: preserve the first image and
             // stop before merge_step can clear PID or signal departure.
@@ -502,6 +504,7 @@ fn handback_preserves_all_other_leases() {
             p.leased.push((
                 cpu,
                 SavedThread {
+                    owner_turn: false,
                     tid,
                     regs,
                     sig_blocked: 0,
@@ -520,7 +523,7 @@ fn handback_preserves_all_other_leases() {
         edit_pending(&mut saved.sig_pending, 0x480, true);
         edit_pending(&mut saved.sig_pending, 0x80, false);
         let pid = p.pid;
-        put_back(&mut p, pid, chosen, tid, Some(regs), 0x100);
+        put_back(&mut p, pid, chosen, tid, Some(regs), 0x100, true);
         assert_eq!(p.runnable.len(), 1);
         let t = p.runnable.front().unwrap();
         assert_eq!((t.tid, t.regs.rax, t.sig_pending), (tid, 99, tid | 0x500));
@@ -538,7 +541,7 @@ fn handback_preserves_all_other_leases() {
                 (pid, peer, tid),
             ] {
                 let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    put_back(&mut p, owner, cpu, thread, None, u64::MAX);
+                    put_back(&mut p, owner, cpu, thread, None, u64::MAX, true);
                 })).unwrap_err();
                 let message = failure.downcast_ref::<String>().map(String::as_str)
                     .or_else(|| failure.downcast_ref::<&str>().copied());
@@ -556,7 +559,7 @@ fn handback_preserves_all_other_leases() {
         // Return the former tail after it has moved into the selected slot.
         let next = if chosen == 4 { 3 } else { 4 };
         let id = 10 + next as u64;
-        put_back(&mut p, pid, next, id, None, 0x200);
+        put_back(&mut p, pid, next, id, None, 0x200, false);
         assert_eq!((p.leased.len(), p.runnable.len()), (2, 2));
         let first = p.runnable.front().unwrap();
         assert_eq!((first.tid, first.regs.rax, first.sig_pending), (tid, 99, tid | 0x500));
@@ -586,6 +589,7 @@ fn stale_handback_cannot_retire_reused_root_thread() {
         tid,
         regs: None,
         sig: 0,
+        owner_turn: false,
     };
     s.rq.run_on(cpu, (pid, tid), 1);
     assert!(!retire_handback(&s.life, &mut s.rq, 0, &old));
@@ -673,16 +677,17 @@ pub(super) fn recall_parked(s: &mut SpinLockGuard<'static, Sched>, pid: i64) -> 
 /// filters by this borrow's PID before retiring each runqueue claim.
 fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext) {
     for h in reclaim(life, rq, p.task.pml4, p.pid) {
-        put_back(p, h.pid, h.cpu, h.tid, h.regs, h.sig);
+        put_back(p, h.pid, h.cpu, h.tid, h.regs, h.sig, h.owner_turn);
     }
 }
 
-fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64) {
+fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64, owner_turn: bool) {
     let mut t = take_saved(&mut p.leased, p.pid, pid, cpu, tid)
         .expect("missing lease record");
     if let Some(r) = regs {
         t.regs = r;
     }
+    t.owner_turn = owner_turn;
     edit_pending(&mut t.sig_pending, sig, true);
     p.runnable.push_back(t);
 }
@@ -723,6 +728,7 @@ fn prove_take_saved_projection() {
         regs.rax = i as u64;
         assert!(super::root_drain::can_lend(&leased, c, t));
         super::root_drain::append_record(&mut leased, c, SavedThread {
+            owner_turn: false,
             tid: t, regs, sig_blocked: 0, sig_pending: 0, wait_deadline: None,
             child_tidptr: 0, flags: 0,
         });
@@ -770,12 +776,7 @@ pub(crate) fn syscall_entry(nr: u64) -> Option<SyscallAction> {
     let mut regs = hal::syscall::current_user_regs();
     regs.rcx -= 2;
     regs.rax = nr;
-    note_rewound(
-        at(&LEASE, cpu).leased() as i64,
-        at(&TID, cpu).load(Ordering::Relaxed),
-        regs.rcx,
-    );
-    merge(cpu, regs);
+    merge(cpu, regs, true);
     Some(SyscallAction::Exit(AP_IDLE_EXIT))
 }
 
@@ -803,7 +804,7 @@ pub(super) fn tick(regs: &UserRegs) -> Option<Option<(UserRegs, u64)>> {
         },
     )
     .fetch_add(1, Ordering::Relaxed);
-    merge(cpu, *regs);
+    merge(cpu, *regs, false);
     at(&MERGED_IN_TRAP, cpu).store(true, Ordering::Release);
     Some(Some((*regs, hal::syscall::PREEMPT_KILL_CURRENT)))
 }
@@ -813,14 +814,8 @@ pub(super) fn tick(regs: &UserRegs) -> Option<Option<(UserRegs, u64)>> {
 /// with the process context). True if this CPU was leasing.
 pub(crate) fn fault(regs: &UserRegs) -> bool {
     let cpu = hal::percpu::cpu_id();
-    let Some(lease) = LEASE.get(cpu) else { return false };
-    let pid = lease.leased() as i64;
-    if pid != 0 {
-        // Like a rewound syscall: only the owner can resolve it, so do not
-        // lease the thread again (it would fault again) until it has.
-        note_rewound(pid, at(&TID, cpu).load(Ordering::Relaxed), regs.rcx);
-    }
-    if !merge(cpu, *regs) {
+    // Only the owner can resolve this fault; do not lend the image again.
+    if !merge(cpu, *regs, true) {
         return false;
     }
     MERGED_FAULT.fetch_add(1, Ordering::Relaxed);
@@ -871,7 +866,7 @@ pub(crate) fn fatal_hook_merged() -> bool {
     // A fatal trap that brought no live image (no signal hook ran): the
     // thread cannot resume. Hand it back at its lease-time image with a
     // thread-directed SIGSEGV, which the owner delivers (fatal by default).
-    merge_with(cpu, None, crate::signal::sigbit(11))
+    merge_with(cpu, None, crate::signal::sigbit(11), true)
 }
 
 /// Active CPU of process `pid` so far (`CLOCK_PROCESS_CPUTIME_ID`): every
@@ -936,40 +931,10 @@ fn in_place(cpu: usize, nr: u64) -> Option<SyscallAction> {
     Some(SyscallAction::Return(0))
 }
 
-/// Threads handed back at an unexecuted syscall: `(pid, tid, rip)`. The
-/// owner executing it moves the thread's saved rip on, which retires the
-/// entry implicitly; a full table only forgoes lease chances.
-static REWOUND: SpinLock<[(i64, u64, u64); 16]> = SpinLock::new([(0, 0, 0); 16]);
-
-fn note_rewound(pid: i64, tid: u64, rip: u64) {
-    let mut r = REWOUND.lock();
-    let i = r
-        .iter()
-        .position(|e| e.0 == pid && e.1 == tid)
-        .or_else(|| r.iter().position(|e| e.0 == 0))
-        .unwrap_or((tid as usize) % 16);
-    if let Some(e) = r.get_mut(i) {
-        *e = (pid, tid, rip);
-    }
-}
-
-/// Index in `runnable` of a thread handed back at an unexecuted syscall.
+/// The mark follows the saved image through queue moves. Unlike a global
+/// PID/TID/RIP cache, unrelated returns cannot evict it or inherit it.
 pub(super) fn waiting_rewound(p: &ProcessContext) -> Option<usize> {
-    if p.runnable.is_empty() {
-        return None;
-    }
-    let r = REWOUND.try_lock()?;
-    p.runnable.iter().position(|t| {
-        r.iter()
-            .any(|e| e.0 == p.pid && e.1 == t.tid && e.2 == t.regs.rcx)
-    })
-}
-
-fn rewound(pid: i64, tid: u64, rip: u64) -> bool {
-    REWOUND
-        .lock()
-        .iter()
-        .any(|e| e.0 == pid && e.1 == tid && e.2 == rip)
+    p.runnable.iter().position(|t| t.owner_turn)
 }
 
 /// Use the handback lookup under the same dock guard as the mask commit.
@@ -1085,6 +1050,7 @@ fn private_wait_without_recovered_sibling_cannot_claim_wake() {
     p.leased.push((
         1,
         SavedThread {
+            owner_turn: false,
             tid: 11,
             sig_blocked: 0,
             sig_pending: 0,
@@ -1265,6 +1231,7 @@ fn mask_target_requires_exact_owner_cpu_and_tid() {
         p.leased.push((
             cpu,
             SavedThread {
+                owner_turn: false,
                 tid,
                 regs: UserRegs::default(),
                 sig_blocked: 1 << cpu,
@@ -1290,4 +1257,36 @@ fn mask_target_requires_exact_owner_cpu_and_tid() {
         assert_eq!(thread.sig_blocked, mask);
         assert_eq!(thread.sig_pending, 0x10 << cpu);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn owner_turns_survive_more_than_sixteen_returns() {
+    let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+    let pid = p.pid;
+    // Reuse a single AP, with identical instruction pointers. A timer return
+    // stays eligible for the AP even when surrounded by owner-only images.
+    for tid in 11..=44 {
+        let mut regs = UserRegs::default();
+        regs.rax = tid;
+        p.leased.push((1, SavedThread {
+            owner_turn: false,
+            tid,
+            regs,
+            sig_blocked: 0,
+            sig_pending: 0,
+            wait_deadline: None,
+            child_tidptr: 0,
+            flags: 0,
+        }));
+        put_back(&mut p, pid, 1, tid, Some(regs), 0, tid != 30);
+    }
+    assert!(p.runnable.iter().filter(|t| !t.owner_turn).map(|t| t.tid).eq([30]));
+    for tid in (11..=44).filter(|tid| *tid != 30) {
+        let i = waiting_rewound(&p).unwrap();
+        let image = super::swap_thread(&mut p, i, UserRegs::default()).unwrap();
+        assert_eq!((p.active_tid, image.rax), (tid, tid));
+    }
+    assert_eq!(waiting_rewound(&p), None);
+    assert_eq!(p.runnable.len(), 34);
 }

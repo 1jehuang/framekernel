@@ -489,6 +489,7 @@ fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Op
         }
         let regs = regs_from_blob(rec.get(THREAD_WORDS * 8..)?, v2)?;
         let t = SavedThread {
+            owner_turn: false,
             tid,
             wait_deadline: decode_wait(r.wait_wire, mono_ns),
             sig_blocked: r.sig_blocked,
@@ -2581,6 +2582,7 @@ mod tests {
         p.vpid = 7;
         p.active_tid = 9;
         let sib = |tid| SavedThread {
+            owner_turn: false,
             tid,
             wait_deadline: Some(1_500),
             sig_blocked: u64::MAX,
