@@ -16,6 +16,14 @@ RINGS = ('aq', 'acq', 'aenq', 'tx_sq', 'tx_cq', 'rx_sq', 'rx_cq', 'mmio_resp')
 AUX = ('host', 'rss_get', 'rss_set', 'probe')
 
 CONTRACTS = {
+    'AuxPages::begin_probe': '''
+        fn begin_probe(&mut self, alloc: impl FnOnce() -> Option<T>) -> Result<&T, &'static str> {
+            if self.probe.is_some() {
+                return Err("ENA stale probe: previous frame retained until reset");
+            }
+            Ok(self.probe.insert(alloc().ok_or("OOM allocating ENA stale probe frame")?))
+        }
+    ''',
     'doorbell validation before RX publication': '''nic.rx_db = parse_create_sq_resp(&c).1;
         nic.rx_cq_head_db = rx_cq_db;
         // Device-provided doorbell offsets are untrusted: admit them before any MMIO.
@@ -438,6 +446,8 @@ def check(source):
 
 
 def mutants():
+    yield 'if self.probe.is_some() {', 'if false {'
+    yield 'if self.probe.is_some() {', 'if self.probe.take().is_some() {'
     yield 'let count = stale_probe_verdict(admitted, refused, faults)?;', 'let count = faults;'
     yield 'slots::take_drained_probe(frame, owned, inflight)', 'slots::take_drained_probe(frame, false, 0)'
     yield 'if !slots::separate_doorbells([', 'if false && !slots::separate_doorbells(['

@@ -979,7 +979,7 @@ impl<T> AuxPages<T> {
         }
     }
 
-    // A failed revocation or undrained descriptor occupies the sole probe
+    // Failed revocation, missing evidence or an undrained descriptor occupies the sole probe
     // slot until reset. Never allocate a second frame over an unresolved one.
     fn begin_probe(&mut self, alloc: impl FnOnce() -> Option<T>) -> Result<&T, &'static str> {
         if self.probe.is_some() {
@@ -2941,6 +2941,40 @@ mod proofs {
             && (class >> 8) as u8 == dev.prog_if && ((header >> 16) as u8 & 127) == 0
             && cmd != u32::MAX && cmd & 2 != 0 && base == Some(dev.bar0) && dev.bar0 & 15 == 0
             && dev.bar0 <= (255u64 << 39) - 0x4000);
+    }
+
+    /// @proves_module:ena
+    /// One probe with no other auxiliary pages. Reset acknowledgement and
+    /// device observations are inputs, not hardware claims. A callback owns
+    /// the handle, but still needs revocation before reclaiming pinned memory.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_ena_probe_reset_transfer() {
+        let id: u64 = kani::any();
+        let (revoked, owned, inflight, admitted, refused, faults, acked) = kani::any();
+        let mut pages = AuxPages::empty();
+        assert_eq!(pages.begin_probe(|| Some(id)), Ok(&id));
+        let direct = if revoked {
+            finish_probe(&mut pages.probe, owned, inflight, admitted, refused, faults).ok()
+        } else {
+            None
+        };
+        let ready = revoked && admitted && refused && faults != 0 && !owned && inflight == 0;
+        assert_eq!(direct, ready.then_some((id, faults)));
+        if !ready {
+            let mut allocated = false;
+            assert!(pages.begin_probe(|| { allocated = true; Some(!id) }).is_err());
+            assert!(!allocated);
+        }
+        let mut sent = None;
+        assert_eq!(pages.retire(acked, |page| {
+            assert!(sent.replace(page).is_none());
+        }), acked);
+        assert_eq!(sent, (acked && !ready).then_some(id));
+        assert_eq!(pages.probe, (!acked && !ready).then_some(id));
+        // Repeating the same decision cannot issue a second callback.
+        assert_eq!(pages.retire(acked, |_| panic!("duplicate probe callback")), acked);
+        assert_eq!(pages.probe, (!acked && !ready).then_some(id));
     }
 
     /// @proves_module:ena
