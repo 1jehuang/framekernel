@@ -39,6 +39,7 @@ HAL=(
   proofs::kani_proofs::prove_ena_probe_rejects_non_ena_devices
   rng::proofs::prove_seed_wipe_preserves_guards
   idle_timer::cost_proofs::cost_bsp_idle_zero_ticks_deadline_met
+  paging::stale_proofs::stale_leaf_never_reclaimed_early
   paging::mapping_proofs::prove_cow_break_never_exposes_shared_frame
   cow_fork_race::prove_cow_break_vs_fork_race
   cow_fork_race::mutant_cow_install_skips_unshare

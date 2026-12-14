@@ -738,8 +738,7 @@ mod x86_64 {
     }
 
     pub fn retire_stale(leaf: super::StaleLeaf, ack: &super::FlushAck) -> Option<Unmapped> {
-        let ok = super::may_retire(leaf.seq, leaf.root, ack.seq, ack.root, ack.ok);
-        match super::reclaim_leaf(leaf.entry, ok) {
+        match crate::tlb_retire::reclaim_stale(leaf.entry, leaf.seq, leaf.root, ack.seq, ack.root, ack.ok) {
             super::Reclaim::Leak => None,
             super::Reclaim::Shared(a) => {
                 let f = mm::SharedFrame::from_shared_leaf(a);
@@ -2229,6 +2228,7 @@ fn stale_tickets_cannot_retire_post_exhaustion_leaves() {
 }
 
 /// The retire rule (Kani `stale_leaf_never_reclaimed_early`, Verus `tlb_retire`).
+#[cfg(test)]
 pub(crate) use crate::tlb_retire::may_retire;
 
 /// Clear a 4 KiB leaf of the active root with no shootdown.
@@ -2347,9 +2347,14 @@ mod stale_proofs {
             kani::any(),
         );
         let entry: u64 = kani::any();
-        let r = super::reclaim_leaf(entry, super::may_retire(ls, lr, as_, ar, ok));
-        if !ok || lr != ar || ls >= as_ {
+        use crate::tlb_retire::{FLAG_PRESENT, FLAG_PROT_NONE, FLAG_SHARED, LEAF_ADDR_MASK};
+        let r = crate::tlb_retire::reclaim_stale(entry, ls, lr, as_, ar, ok);
+        if !ok || lr != ar || ls >= as_ || entry & (FLAG_PRESENT | FLAG_PROT_NONE) == 0 {
             assert!(r == super::Reclaim::Leak);
+        } else if entry & FLAG_SHARED != 0 {
+            assert!(r == super::Reclaim::Shared(entry & LEAF_ADDR_MASK));
+        } else {
+            assert!(r == super::Reclaim::Owned(entry & LEAF_ADDR_MASK));
         }
     }
 }

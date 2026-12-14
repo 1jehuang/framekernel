@@ -106,6 +106,19 @@ def test_region(src, pos):
     return False
 
 
+STALE_CALL = "crate::tlb_retire::reclaim_stale(leaf.entry, leaf.seq, leaf.root, ack.seq, ack.root, ack.ok)"
+# Pin the complete adapter so an ignored gate cannot authorize a later sink.
+STALE_BODY = "match " + STALE_CALL + """ {
+    super::Reclaim::Leak => None,
+    super::Reclaim::Shared(a) => {
+        let f = mm::SharedFrame::from_shared_leaf(a);
+        mm::shared_dec(f);
+        super::hands_out_shared(leaf.entry).then_some(Unmapped::Shared(f))
+    }
+    super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_cleared_leaf(a))),
+}"""
+
+
 def check(src):
     errs = []
     spans = fn_spans(src)
@@ -120,12 +133,16 @@ def check(src):
             if f is None:
                 errs.append(f"{PAGING}:{line}: release sink outside any fn")
                 continue
-            name, s, _ = f
+            name, s, end = f
             seen.add(name)
             if name in EXEMPT:
                 continue
             if name not in GATED:
                 errs.append(f"{PAGING}:{line}: release in `{name}` not routed through a tlb_retire gate (add to GATED or EXEMPT with a reason)")
+                continue
+            if name == "retire_stale":
+                if src[src.index("{", s)+1:end].split() != STALE_BODY.split():
+                    errs.append(f"{PAGING}:{line}: retire_stale must match reclaim_stale with the original leaf and ack")
                 continue
             body = src[s:pos]
             if name != "map_4k" and not any(g in body for g in GATES):
@@ -353,6 +370,10 @@ def check_fork(src, by):
 
 
 MUTANTS = [
+    ("retire_stale bypasses the stale gate", STALE_CALL, "super::reclaim_leaf(leaf.entry, true)"),
+    ("retire_stale fabricates success", STALE_CALL, STALE_CALL.replace("ack.ok", "true")),
+    ("retire_stale substitutes leaf root", STALE_CALL, STALE_CALL.replace("ack.root", "leaf.root")),
+    ("retire_stale substitutes ack ticket", STALE_CALL, STALE_CALL.replace("leaf.seq", "ack.seq")),
     ("map_4k_shm releases on a raw ack after its gate",
      "        if release {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return",
      "        if release || flush_tlb(vaddr) {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return"),

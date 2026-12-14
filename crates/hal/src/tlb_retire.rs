@@ -106,6 +106,31 @@ pub(crate) fn may_retire(
     ok && leaf_root == ack_root && leaf_seq < ack_seq
 }
 
+/// Keep the ticket check and the disposition of the original PTE together.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures ({
+        let covered = ok && leaf_root == ack_root && leaf_seq < ack_seq
+            && entry & (FLAG_PRESENT | FLAG_PROT_NONE) != 0;
+        match r {
+            Reclaim::Leak => !covered,
+            Reclaim::Owned(a) => covered && entry & FLAG_SHARED == 0 && a == entry & LEAF_ADDR_MASK,
+            Reclaim::Shared(a) => covered && entry & FLAG_SHARED != 0 && a == entry & LEAF_ADDR_MASK,
+        }
+    }),
+))]
+#[inline]
+pub(crate) fn reclaim_stale(
+    entry: u64,
+    leaf_seq: u64,
+    leaf_root: u64,
+    ack_seq: u64,
+    ack_root: u64,
+    ok: bool,
+) -> Reclaim {
+    let covered = may_retire(leaf_seq, leaf_root, ack_seq, ack_root, ok);
+    reclaim_leaf(entry, covered)
+}
+
 /// One single-leaf retirement in production order (`paging.rs`
 /// `map_4k_borrowed`, `map_4k_shared`, `map_4k_shm`, `unmap_4k_entry`):
 /// `clear` writes the page table (clear or replace the leaf), `shootdown`

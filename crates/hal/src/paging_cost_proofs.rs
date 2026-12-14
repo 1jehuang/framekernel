@@ -441,13 +441,13 @@ fn cost_map_4k_soft_exact() {
 }
 
 /// @proves_module:paging
-/// COST retire_stale (production `tlb_retire::{may_retire, reclaim_leaf}`,
-/// the whole body of `retire_stale`): O(1), no table access, and at most one
+/// COST retire_stale (production `tlb_retire::reclaim_stale`,
+/// the decision before frame accounting): O(1), no table access, and at most one
 /// frame released, only when the covering flush was acknowledged, covered
 /// the leaf's root and began after the leaf was cleared.
 #[kani::proof]
 fn cost_retire_stale_releases_at_most_one() {
-    use crate::tlb_retire::{Reclaim, may_retire, reclaim_leaf};
+    use crate::tlb_retire::{Reclaim, reclaim_stale};
     let (entry, seq, root, aseq, aroot, ok): (u64, u64, u64, u64, u64, bool) = (
         kani::any(),
         kani::any(),
@@ -456,8 +456,8 @@ fn cost_retire_stale_releases_at_most_one() {
         kani::any(),
         kani::any(),
     );
-    let acked = may_retire(seq, root, aseq, aroot, ok);
-    match reclaim_leaf(entry, acked) {
+    let acked = ok && root == aroot && seq < aseq;
+    match reclaim_stale(entry, seq, root, aseq, aroot, ok) {
         Reclaim::Leak => assert!(!acked || entry & (FLAG_PRESENT | (1 << 10)) == 0),
         Reclaim::Owned(a) | Reclaim::Shared(a) => {
             assert!(ok && root == aroot && seq < aseq);
