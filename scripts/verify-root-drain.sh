@@ -23,7 +23,7 @@ for clause in (
 # Pin the successful rotation path. A missed lock is not a dispatch.
 turn_path = (
     'if let Some((regs, pml4)) = lease::take(cpu) { hal::trap::set_ap_preempt_tick(AP_TICK, true); '
-    'let _ = hal::syscall::resume_user(&regs, pml4, super::handle_syscall); '
+    'if hal::syscall::try_resume_user(&regs, pml4, super::handle_syscall).is_err() { lease::refused_entry(cpu); } '
     'let k = hal::tlb::kernel_root(); if k != 0 && paging::active_pml4() != k { paging::switch_pml4(k); } '
     '// Off the leased root: a `reclaim` may free it now. lease::left(cpu); continue; }',
     'let mut dead = g.take().expect("current"); exit_cpu(&mut s, hal::percpu::cpu_id(), &mut dead);',
@@ -72,6 +72,7 @@ def rotates(text):
 if not rotates(s):
     raise SystemExit('review owner turn scheduling path')
 for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
+                 ('try_resume_user(&regs, pml4, super::handle_syscall).is_err()', 'false'),
                  ('lease::left(cpu);', 'lease::left(0);'),
                  ('paging::switch_pml4(k);', 'paging::switch_pml4(pml4);'),
                  ('let k = hal::tlb::kernel_root();', 'lease::left(cpu); let k = hal::tlb::kernel_root();'),
@@ -89,7 +90,20 @@ for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
                  ('owner_turn: false, tid: proc.active_tid,', 'owner_turn: true, tid: proc.active_tid,')]:
     if rotates(s.replace(old, new)):
         raise SystemExit('missed owner rotation mutation: ' + new)
-print('Owner turn: rejected 16 scheduler mutations')
+print('Owner turn: rejected 17 scheduler mutations')
+entry = Path('crates/hal/src/syscall.rs').read_text().split('    fn run_user(', 1)[1].split('\n    }', 1)[0]
+def classified(body):
+    before, call, after = body.partition('let status = go(e, gate);')
+    return (bool(call) and body.count('go(') == 1 and before.count('return ') == 3
+            and all(before.count(f'return Err(-{errno});') == 1 for errno in (1, 11, 12))
+            and 'return ' not in after and 'Err(' not in after and after.split()[-2:] == ['Ok(status)', '}'])
+if not classified(entry):
+    raise SystemExit('review pre-entry refusal vs entered exit classification')
+for old, new in [('Err(-1)', 'Ok(-1)'), ('Err(-11)', 'Ok(-11)'), ('Err(-12)', 'Ok(-12)'),
+                 ('Ok(status)', 'Err(status)'), ('Ok(status)', 'if status < 0 { return Err(status); } Ok(status)')]:
+    if classified(entry.replace(old, new)):
+        raise SystemExit('missed entry classification mutation: ' + new)
+print('Entry classification: rejected 5 mutations')
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
 admission = ('let session = match tasks::begin_session(&mut parent) { Ok(session) => session, '
@@ -158,6 +172,7 @@ def confined(text):
         'let i = p .runnable .iter() .position(|t| !t.owner_turn);',
         'hal::privilege::checked_return_state(r.rcx, r.r11, r.rsp, r.fs_base)?;',
         'p.runnable.iter().position(|t| t.owner_turn)',
+        'pub(super) fn refused_entry(cpu: usize) { merge_with(cpu, None, 0, true); }',
         'merge_with(cpu, Some(regs), 0, owner_turn)',
         'regs.rax = nr; merge(cpu, regs, true);',
         'merge(cpu, *regs, false);',
@@ -204,6 +219,7 @@ if freeze.count('if !lease::recall_parked(&mut s, pid) { return SyscallAction::R
 if not confined(lease):
     raise SystemExit('review scheduler handback confinement')
 handback_mutants = (
+    ('merge_with(cpu, None, 0, true);', 'merge_with(cpu, None, 0, false);'),
     ('record_index(&p.leased, p.pid, pid, cpu, tid)', 'record_index(&p.leased, pid, pid, cpu, tid)'),
     ('discard(s, owner.task.pml4, owner.pid);', ''),
     ('edit_pending(&mut e.1.sig_pending, bit, false);', 'e.1.tid = 0;'),

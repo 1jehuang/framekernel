@@ -1043,7 +1043,9 @@ pub fn ap_dispatch() {
                 // running elsewhere (THREAD-SMP leases).
                 if let Some((regs, pml4)) = lease::take(cpu) {
                     hal::trap::set_ap_preempt_tick(AP_TICK, true);
-                    let _ = hal::syscall::resume_user(&regs, pml4, super::handle_syscall);
+                    if hal::syscall::try_resume_user(&regs, pml4, super::handle_syscall).is_err() {
+                        lease::refused_entry(cpu);
+                    }
                     let k = hal::tlb::kernel_root();
                     if k != 0 && paging::active_pml4() != k {
                         paging::switch_pml4(k);

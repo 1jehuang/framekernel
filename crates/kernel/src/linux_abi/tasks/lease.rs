@@ -256,6 +256,12 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
     None
 }
 
+/// No instruction ran. Preserve the saved image and require an owner
+/// turn so a closed AP gate cannot immediately retry the same thread.
+pub(super) fn refused_entry(cpu: usize) {
+    merge_with(cpu, None, 0, true);
+}
+
 /// Hand this CPU's lease back with live image `regs`. False if none.
 fn merge(cpu: usize, regs: UserRegs, owner_turn: bool) -> bool {
     merge_with(cpu, Some(regs), 0, owner_turn)

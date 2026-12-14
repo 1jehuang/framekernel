@@ -1859,15 +1859,15 @@ pub(crate) mod x86_64 {
             // SAFETY: entry RIP/RSP checked above; `e` is this CPU's slot
             // with its syscall stack bound and the GS pair set for Ring 3.
             unsafe { enter_user_trampoline(entry_rip, user_rsp, &initial_fx, e) }
-        })
+        }).unwrap_or_else(|errno| errno)
     }
 
     /// Enter Ring 3 at a full saved task image in `pml4` (see the public
     /// wrapper). Validation is `plan_resume`, i.e. `plan_sysret`'s.
-    pub fn resume_user(regs: &UserRegs, pml4: u64, handler: SyscallHandler) -> i32 {
+    pub fn resume_user(regs: &UserRegs, pml4: u64, handler: SyscallHandler) -> Result<i32, i32> {
         let mut fx = FxState::new();
         let Some(img) = plan_resume(regs, pml4, &mut fx) else {
-            return -22; // EINVAL: rejected return image
+            return Err(-22); // EINVAL: rejected return image
         };
         run_user(handler, |e, gate| {
             let frame = PreemptFrame {
@@ -1898,11 +1898,11 @@ pub(crate) mod x86_64 {
     fn run_user(
         handler: SyscallHandler,
         go: impl FnOnce(*mut EntryCpu, crate::percpu::Gated) -> i32,
-    ) -> i32 {
+    ) -> Result<i32, i32> {
         if !entry_cpu_ok() {
             // AP gate closed or this AP has no armed per-CPU entry.
             NON_BSP_ENTRY_REFUSED.fetch_add(1, Ordering::AcqRel);
-            return -1; // EPERM
+            return Err(-1); // EPERM
         }
         if on_bsp() {
             init();
@@ -1913,7 +1913,7 @@ pub(crate) mod x86_64 {
                 (n < MAX_ENTRY_DEPTH).then_some(n + 1)
             })
         else {
-            return -11;
+            return Err(-11);
         };
         let u = cu();
         // SAFETY: atomic in this CPU's own slot.
@@ -1934,7 +1934,7 @@ pub(crate) mod x86_64 {
                 wr_gs_pair(saved_gs.0, saved_gs.1);
                 (*u).handler.store(saved_handler, Ordering::Release);
                 super::entry_depth().fetch_sub(1, Ordering::Release);
-                return -12; // ENOMEM: this CPU has no syscall stack
+                return Err(-12); // ENOMEM: this CPU has no syscall stack
             }
             (*e).kernel_rsp = base + ((MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES) as u64;
             // Ring 3 runs with GS.base = 0 (user) and the slot parked in
@@ -1954,7 +1954,7 @@ pub(crate) mod x86_64 {
             (*u).rip.store(saved_rip, Ordering::Release);
             (*u).handler.store(saved_handler, Ordering::Release);
             super::entry_depth().fetch_sub(1, Ordering::Release);
-            status
+            Ok(status)
         }
     }
 
@@ -2178,6 +2178,14 @@ pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -
 /// `SyscallAction::Exit` like `enter_user_mode` (same CPU gate, nesting
 /// and per-CPU save/restore). CR3 is left at the last task's root.
 pub fn resume_user(regs: &UserRegs, pml4: u64, handler: SyscallHandler) -> i32 {
+    try_resume_user(regs, pml4, handler).unwrap_or_else(|errno| {
+        if cfg!(any(target_os = "uefi", target_os = "none")) { errno } else { 0 }
+    })
+}
+
+/// Err means no trampoline ran. An exit after entry is Ok even if its
+/// numeric value equals an admission error. Never replay an entered image.
+pub fn try_resume_user(regs: &UserRegs, pml4: u64, handler: SyscallHandler) -> Result<i32, i32> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::resume_user(regs, pml4, handler)
@@ -2185,7 +2193,7 @@ pub fn resume_user(regs: &UserRegs, pml4: u64, handler: SyscallHandler) -> i32 {
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = (regs, pml4, handler);
-        0
+        Err(-1)
     }
 }
 
