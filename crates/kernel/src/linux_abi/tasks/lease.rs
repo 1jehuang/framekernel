@@ -1273,21 +1273,38 @@ fn prove_two_round_lease_slot() {
     use super::root_drain::deposit_once;
 
     fn round(lease: &Lease, slot: &mut Option<u8>, tag: u8) {
-        let (root, pid, requested): (u64, u64, bool) = kani::any();
+        let (root, pid, early, late): (u64, u64, bool, bool) = kani::any();
         kani::assume(root != 0 && pid != 0);
         lease.publish(pid, root);
-        let retry = lease.merge_step(|| unreachable!(), || false);
+        let check_live = || {
+            assert!(lease.leased() == pid && lease.held.load(Ordering::Acquire) == root);
+            assert!(lease.held_pid.load(Ordering::Relaxed) == pid);
+        };
+        let retry = lease.merge_step(|| unreachable!(), || {
+            check_live();
+            // The reclaimer can publish WANT after the lessee chose TryLocked.
+            if early {
+                assert!(lease.request(root, pid));
+            }
+            false
+        });
         assert!(retry == Merge::Retry);
         assert!(lease.leased() == pid && !lease.settled(root));
         assert!(lease.held_pid.load(Ordering::Relaxed) == pid && slot.is_none());
-        if requested {
-            assert!(lease.request(root, pid));
-        }
         let mut ordinary = None;
         let result = lease.merge_step(
-            || assert!(deposit_once(slot, tag)),
             || {
+                check_live();
+                assert!(deposit_once(slot, tag));
+            },
+            || {
+                check_live();
                 ordinary = Some(tag);
+                // Model the interval after releasing the owner's locks but
+                // before merge_step acknowledges the ordinary handback.
+                if late {
+                    assert!(lease.request(root, pid));
+                }
                 true
             },
         );
@@ -1296,9 +1313,12 @@ fn prove_two_round_lease_slot() {
         lease.left();
         assert!(lease.settled(root));
         assert!(!lease.request(root, pid));
-        if requested {
-            assert!(result == Merge::Slot && ordinary.is_none());
+        assert!(lease.want.load(Ordering::Acquire) == (early || late));
+        if early || late {
             lease.finish();
+        }
+        if early {
+            assert!(result == Merge::Slot && ordinary.is_none());
             assert!(slot.take() == Some(tag));
         } else {
             assert!(result == Merge::Locked && ordinary == Some(tag));
