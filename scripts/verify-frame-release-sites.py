@@ -108,7 +108,7 @@ def test_region(src, pos):
 
 STALE_CALL = "crate::tlb_retire::reclaim_stale(leaf.entry, leaf.seq, leaf.root, ack.seq, ack.root, ack.ok)"
 # Pin the complete adapter so an ignored gate cannot authorize a later sink.
-STALE_BODY = "match " + STALE_CALL + """ {
+RECLAIM_ARMS = """ {
     super::Reclaim::Leak => None,
     super::Reclaim::Shared(a) => {
         let f = mm::SharedFrame::from_shared_leaf(a);
@@ -117,6 +117,26 @@ STALE_BODY = "match " + STALE_CALL + """ {
     }
     super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_cleared_leaf(a))),
 }"""
+STALE_BODY = "match " + STALE_CALL + RECLAIM_ARMS
+# Pin the clear result through the match, including the binding of e, so a
+# shadowed entry or an unconditional early return cannot bypass the guard.
+UNMAP_BODY = """if fork_mapping_locked(read_cr3()) {
+    return None;
+}
+let (e, rc) = crate::tlb_retire::retire_cleared(&mut LeafAt {
+    vaddr,
+    clear: Some(|| {
+        let e = {
+            let _g = pt_share_hw::private_path(read_cr3(), vaddr)?;
+            walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr)
+                .ok_or("no leaf")?
+        };
+        pt_share_hw::drain_retired();
+        Ok(e)
+    }),
+})
+.ok()?;
+match rc""" + RECLAIM_ARMS.replace("hands_out_shared(leaf.entry)", "hands_out_shared(e)")
 
 
 def check(src):
@@ -140,6 +160,10 @@ def check(src):
             if name not in GATED:
                 errs.append(f"{PAGING}:{line}: release in `{name}` not routed through a tlb_retire gate (add to GATED or EXEMPT with a reason)")
                 continue
+            if name == "unmap_4k_entry":
+                adapter = re.sub(r"//[^\n]*", "", src[src.index("{", s)+1:end])
+                if adapter.split() != UNMAP_BODY.split():
+                    errs.append(f"{PAGING}:{line}: unmap_4k_entry must guard the shared handle with hands_out_shared(e) on the original cleared entry")
             if name == "retire_stale":
                 if src[src.index("{", s)+1:end].split() != STALE_BODY.split():
                     errs.append(f"{PAGING}:{line}: retire_stale must match reclaim_stale with the original leaf and ack")
@@ -370,6 +394,14 @@ def check_fork(src, by):
 
 
 MUTANTS = [
+    ("unmap_4k_entry bypasses the shared handle guard",
+     "super::hands_out_shared(e).then_some(Unmapped::Shared(f))", "Some(Unmapped::Shared(f))"),
+    ("unmap_4k_entry checks the frame address instead of the entry",
+     "super::hands_out_shared(e)", "super::hands_out_shared(a)"),
+    ("retire_stale bypasses the shared handle guard",
+     "super::hands_out_shared(leaf.entry).then_some(Unmapped::Shared(f))", "Some(Unmapped::Shared(f))"),
+    ("retire_stale checks the frame address instead of the entry",
+     "super::hands_out_shared(leaf.entry)", "super::hands_out_shared(a)"),
     ("retire_stale bypasses the stale gate", STALE_CALL, "super::reclaim_leaf(leaf.entry, true)"),
     ("retire_stale fabricates success", STALE_CALL, STALE_CALL.replace("ack.ok", "true")),
     ("retire_stale substitutes leaf root", STALE_CALL, STALE_CALL.replace("ack.root", "leaf.root")),

@@ -607,7 +607,16 @@ pub const fn leaf_live(e: u64) -> bool {
 /// read-only invariant).
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r ==> soft & !(FLAG_SHARED | COW_SOFT) == 0))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r ==> soft & !(FLAG_SHARED | COW_SOFT) == 0,
+    r == (soft & !(FLAG_SHARED | COW_SOFT) == 0 &&
+        (if soft & FLAG_SHARED != 0 {
+            soft & (FLAG_COW | COW_GEN_MASK) == 0
+                && (flags & FLAG_WRITABLE == 0 || soft & FLAG_SHM != 0)
+        } else {
+            soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0
+        })),
+))]
 pub const fn soft_bits_admitted(soft: u64, flags: u64) -> bool {
     let shared = soft & FLAG_SHARED != 0;
     if soft & !(FLAG_SHARED | COW_SOFT) != 0 {
@@ -620,6 +629,25 @@ pub const fn soft_bits_admitted(soft: u64, flags: u64) -> bool {
     } else {
         soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0
     }
+}
+
+/// Only read-only cache leaves may return a non-owning handle after the
+/// reference drop. Bit 52 denotes anonymous SHM even if currently read-only.
+/// Reject inconsistent writable or CoW encodings independently of admission.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == (e & FLAG_SHARED != 0 && e & FLAG_SHM == 0 && e & FLAG_WRITABLE == 0
+        && e & FLAG_COW == 0 && e & COW_GEN_MASK == 0),
+))]
+pub const fn hands_out_shared(e: u64) -> bool {
+    let eligible = e & FLAG_SHARED != 0 && e & (COW_SOFT | FLAG_WRITABLE) == 0;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        assert((e & (COW_SOFT | FLAG_WRITABLE) == 0) == (e & FLAG_SHM == 0
+            && e & FLAG_WRITABLE == 0 && e & FLAG_COW == 0 && e & COW_GEN_MASK == 0)) by(bit_vector);
+    }
+    eligible
 }
 
 /// Page mapping flags with explicit W^X check.

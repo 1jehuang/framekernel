@@ -26,13 +26,18 @@ p.write_text(s.replace(a, '''        crate::tlb::probe_pinned_failure(test_vaddr
         map_4k_shm(neighbor_va, &neighbor, PageFlags::KERNEL_RW).unwrap();
         let alias_va = neighbor_va + PAGE_SIZE;
         assert!(translate(alias_va).is_none());
-        map_4k_shm(alias_va, &neighbor, PageFlags::KERNEL_RW).unwrap();
+        map_4k_shm(alias_va, &neighbor, PageFlags::KERNEL_RO).unwrap();
+        assert_eq!(translate(alias_va), Some(neighbor_addr));
+        assert!(unmap_4k_entry(alias_va).is_none(), "ordinary SHM handle escaped");
+        assert!(translate(alias_va).is_none());
+        map_4k_shm(alias_va, &neighbor, PageFlags::KERNEL_RO).unwrap();
         neighbor.release();
         let alias_before = (mm::shared_frame_stats(), mm::domain_stats(mm::current_domain()));
         let alias = unmap_4k_stale(alias_va).unwrap();
         let alias_ack = flush_stale(alias.root());
         assert!(alias_ack.acked());
-        let _ = retire_stale(alias, &alias_ack);
+        assert!(retire_stale(alias, &alias_ack).is_none(), "deferred SHM handle escaped");
+        crate::kprintln!("shared PTE: ordinary and deferred read-only SHM returned no cache handle");
         assert!(translate(alias_va).is_none());
         assert_eq!(translate(neighbor_va), Some(neighbor_addr));
         assert_eq!((mm::shared_frame_stats(), mm::domain_stats(mm::current_domain())), alias_before);
@@ -125,7 +130,7 @@ p.write_text(s.replace(a, '''        crate::tlb::probe_pinned_failure(test_vaddr
         let fresh = unmap_4k_stale(test_vaddr).unwrap();
         let fresh_ack = flush_stale(fresh.root());
         assert!(fresh_ack.acked());
-        let _ = retire_stale(fresh, &fresh_ack);
+        assert!(retire_stale(fresh, &fresh_ack).is_none(), "last SHM handle escaped");
         assert_eq!(mm::shared_frame_stats(), (before_timeout.0.0, before_timeout.0.1 + 1));
         assert_eq!(mm::domain_stats(mm::current_domain()), before_timeout.1);
         crate::kprintln!("shared PTE replacement: AP1 checked both 4096-byte mappings at the same VA");
@@ -195,6 +200,7 @@ log="$evidence/serial.log"
 timeout 300 scripts/run-qemu.sh >"$log" 2>&1 || { tail -45 "$log"; exit 1; }
 grep -aF 'pinned shootdown: only unrestricted recovery cleared stale state' "$log"
 grep -aF '4/4 CPUs online' "$log"
+grep -aF 'shared PTE: ordinary and deferred read-only SHM returned no cache handle' "$log"
 grep -aF 'shared PTE replacement: AP1 checked both 4096-byte mappings at the same VA' "$log"
 grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse' "$log"
 grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' "$log"

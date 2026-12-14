@@ -2106,10 +2106,7 @@ pub fn map_4k_shared(
 /// Whether unmapping the shared leaf `e` may return an [`Unmapped::Shared`]
 /// handle: only for read-only CAS/vDSO leaves, never for a writable
 /// `FLAG_SHM` frame (its reference is just dropped).
-#[inline]
-pub const fn hands_out_shared(e: u64) -> bool {
-    e & FLAG_SHARED != 0 && e & FLAG_SHM == 0
-}
+pub use pt_core::hands_out_shared;
 
 /// Map a `MAP_SHARED` anonymous page (see `x86_64::map_4k_shm`).
 pub fn map_4k_shm(
@@ -4688,6 +4685,8 @@ mod mapping_proofs {
     #[kani::proof]
     fn prove_shm_leaves_never_cow_marked() {
         let e: u64 = kani::any();
+        assert!(hands_out_shared(e) == (e & FLAG_SHARED != 0
+            && e & (FLAG_SHM | FLAG_WRITABLE | FLAG_COW | COW_GEN_MASK) == 0));
         if is_alias_leaf(e) {
             assert!(!cow_candidate(e));
         }
