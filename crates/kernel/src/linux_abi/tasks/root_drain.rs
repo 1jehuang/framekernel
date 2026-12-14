@@ -552,3 +552,16 @@ pub(super) fn take_tick_kill(mark: &mut Option<i64>, current: Option<i64>) -> bo
         false
     }
 }
+
+/// Preemption may not move the victim away from its CPU-local kill mark.
+/// The non-preempting park path instead retires the victim under SCHED.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (cpu < marks.len() && marks@[cpu as int] != Some(pid)),
+))]
+pub(super) fn preemptible(marks: &[Option<i64>], cpu: usize, pid: i64) -> bool {
+    match marks.get(cpu) {
+        Some(mark) => *mark != Some(pid),
+        None => false,
+    }
+}

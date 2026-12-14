@@ -20,6 +20,8 @@ pub mod kernel_lease;
 #[cfg(test)]
 mod kernel_lease_signals;
 #[cfg(test)]
+mod kernel_tick_kill;
+#[cfg(test)]
 #[allow(dead_code, unexpected_cfgs)]
 #[path = "../../kernel/src/linux_abi/tasks/root_drain.rs"]
 mod root_drain;

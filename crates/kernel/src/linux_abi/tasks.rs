@@ -1225,6 +1225,13 @@ fn switch_out_body(
     ensure_session(cur, &mut s);
     let key = (cur.pid, 0);
     let cpu = hal::percpu::cpu_id();
+    // A remote kill can arrive after the slice check dropped SCHED. Do
+    // not park or migrate its target away from the CPU-local mark. Both
+    // timer and syscall slice checks use this path, so keep the task and
+    // let its next tick consume the mark instead of returning a HAL sentinel.
+    if preempt && !root_drain::preemptible(&s.doom, cpu, cur.pid) {
+        return Switch::Keep;
+    }
     // Before this CPU's own IO wake below, which must not count as missed.
     let raced = block.is_some_and(|(on, _)| s.rq.retry_before_block(cur.pid, on, syscall_wake_seq(cpu)));
     s.rq.wake(IO);
@@ -2715,6 +2722,21 @@ mod cross_cpu_kill_tests {
         assert_eq!(take_tick_kill(&mut s, 1), Some(true));
         assert_eq!(take_tick_kill(&mut s, 1), Some(false));
         assert_eq!(s.doom[2], Some(10));
+    }
+
+    #[test]
+    fn kill_after_slice_check_stays_for_next_tick() {
+        let mut s = super::reseed_tests::empty_sched();
+        s.running[1] = entry(9);
+        assert_eq!(take_tick_kill(&mut s, 1), Some(false));
+        // The sender takes SCHED between tick admission and switch_out.
+        s.doom[1] = Some(9);
+        assert!(!root_drain::preemptible(&s.doom, 1, 9));
+        assert!(root_drain::preemptible(&s.doom, 1, 10));
+        assert!(root_drain::preemptible(&s.doom, 2, 9));
+        assert!(!root_drain::preemptible(&s.doom, usize::MAX, 9));
+        assert_eq!(take_tick_kill(&mut s, 1), Some(true));
+        assert!(root_drain::preemptible(&s.doom, 1, 9));
     }
 
     #[test]

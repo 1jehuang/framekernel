@@ -22,6 +22,15 @@ for clause in (
         raise SystemExit('review scheduler drain adapter: ' + clause)
 # Pin the successful rotation path. A missed lock is not a dispatch.
 turn_path = (
+    'let mut g = cur_proc().lock(); let mut s = SCHED.lock(); let Some(cur) = g.as_mut() else { return '
+    'Switch::Keep; }; ensure_session(cur, &mut s); let key = (cur.pid, 0); let cpu = '
+    'hal::percpu::cpu_id(); // A remote kill can arrive after the slice check dropped SCHED. Do // not '
+    'park or migrate its target away from the CPU-local mark. Both // timer and syscall slice checks use '
+    'this path, so keep the task and // let its next tick consume the mark instead of returning a HAL '
+    'sentinel. if preempt && !root_drain::preemptible(&s.doom, cpu, cur.pid) { return Switch::Keep; } // '
+    "Before this CPU's own IO wake below, which must not count as missed. let raced = "
+    'block.is_some_and(|(on, _)| s.rq.retry_before_block(cur.pid, on, syscall_wake_seq(cpu))); '
+    's.rq.wake(IO);',
     'if let Some(r) = lease::tick(regs) { return r; } if let Some(r) = rotate_to_rewound(regs) { return Some(r); }',
     'fn rotate_to_rewound(regs: &UserRegs) -> Option<(UserRegs, u64)> { '
     'if !lease::ENABLED.load(Ordering::Relaxed) { return None; } let mut g = cur_proc().try_lock()?; '
@@ -46,6 +55,8 @@ def rotates(text):
 if not rotates(s):
     raise SystemExit('review owner turn scheduling path')
 for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
+                 ('preempt && !root_drain::preemptible(&s.doom, cpu, cur.pid)', 'false'),
+                 ('preemptible(&s.doom, cpu, cur.pid)', 'preemptible(&s.doom, 0, cur.pid)'),
                  ('if take_tick_kill(s, cpu)? {', 'if false {'),
                  ('s.doom.get_mut(cpu)?', 's.doom.get_mut(0)?'),
                  ('s.running.get(cpu)?.map(|entry| entry.0)', 's.running.get(0)?.map(|entry| entry.0)'),
@@ -53,7 +64,7 @@ for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
                  ('owner_turn: false, tid: proc.active_tid,', 'owner_turn: true, tid: proc.active_tid,')]:
     if rotates(s.replace(old, new)):
         raise SystemExit('missed owner rotation mutation: ' + new)
-print('Owner turn: rejected 6 scheduler mutations')
+print('Owner turn: rejected 8 scheduler mutations')
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
 restore = 'proc.active_tid = next.tid; proc.sig_blocked = next.sig_blocked; proc.thread_pending = next.sig_pending;'
