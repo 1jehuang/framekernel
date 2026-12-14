@@ -31,6 +31,20 @@ grep -q 'case inl' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form TSO rejected ENA admission that leaves the boot claim clear'
 
 lake build RkProofs.EnaReset RkProofs.EnaAdmission >/dev/null
+model=RkProofs/EnaResetTrace.lean
+audit=$({ cat "$model"; printf '#print axioms EnaResetTrace.%s\n' agrees misses exhausted unavailable_stops start_failure complete; } | lake env lean -DwarningAsError=true --stdin)
+for theorem in agrees misses exhausted unavailable_stops start_failure; do
+    grep -Fx "'EnaResetTrace.$theorem' depends on axioms: [propext]" <<<"$audit"
+done
+grep -Fx "'EnaResetTrace.complete' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+for change in 's/phase false n tail/phase false n xs/' 's/else (v, tail)/else (v, tail.tail)/' \
+              's/⟨\[true, false\], r, rest⟩/⟨[true], r, rest⟩/'; do
+    if out=$(sed "$change" "$model" | lake env lean --stdin 2>&1); then
+        echo "ENA reset trace mutant survived: $change" >&2; exit 1
+    fi
+    grep -q 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "ENA reset trace rejected $change"
+done
 model=RkProofs/EnaAuxHistory.lean
 audit=$({ cat "$model"; printf '\n#print axioms EnaAuxHistory.%s\n' history queue_transfer; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'EnaAuxHistory.history' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
