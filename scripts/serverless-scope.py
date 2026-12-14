@@ -1,5 +1,6 @@
 """Prepare or replay a pre-measurement scope pin. Never authorizes admission."""
 import argparse
+from contextlib import ExitStack
 from datetime import date
 import hashlib
 import json
@@ -56,25 +57,45 @@ def clean_revision():
     return rev
 
 
-def digest(path):
-    with path.open('rb') as stream:
-        if not stream.read(1):
-            raise ValueError(f'empty input: {path}')
-        stream.seek(0)
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+def fingerprint(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def digest(stream):
+    if not os.fstat(stream.fileno()).st_size:
+        raise ValueError(f'empty input: {stream.name}')
+    return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def record(efi, rootfs, hardware, stage):
     inputs = (efi, rootfs, hardware)
-    if not all(path.is_file() for path in inputs):
+    initial = [path.stat() for path in inputs]
+    if not all(stat.S_ISREG(info.st_mode) for info in initial):
         raise ValueError('expected regular candidate files')
-    if any(a.samefile(b) for i, a in enumerate(inputs) for b in inputs[:i]):
+    stamps = [fingerprint(info) for info in initial]
+    if len({stamp[:2] for stamp in stamps}) != len(inputs):
         raise ValueError('candidate files must be distinct')
-    rev = clean_revision()
-    check_contract(git('show', f'{rev}:{CONTRACT}'))
-    efi_digest, rootfs_digest, hardware_digest = map(digest, inputs)
-    if clean_revision() != rev:
-        raise ValueError('candidate changed during scope measurement')
+    # Hold all three inodes across measurement. This catches ordinary staging
+    # races, not a hostile filesystem or changes after the final observation.
+    with ExitStack() as stack:
+        def nonblocking(name, flags):
+            return os.open(name, flags | os.O_NONBLOCK)
+
+        streams = [stack.enter_context(open(path, 'rb', opener=nonblocking)) for path in inputs]
+
+        def check_inputs():
+            for path, stream, stamp in zip(inputs, streams, stamps):
+                if (fingerprint(os.fstat(stream.fileno())) != stamp
+                        or fingerprint(path.stat()) != stamp):
+                    raise ValueError('candidate input changed during scope measurement')
+
+        check_inputs()
+        rev = clean_revision()
+        check_contract(git('show', f'{rev}:{CONTRACT}'))
+        efi_digest, rootfs_digest, hardware_digest = map(digest, streams)
+        if clean_revision() != rev:
+            raise ValueError('candidate changed during scope measurement')
+        check_inputs()
     return dict(candidate=rev, contract_revision=REV, contract_sha256=DIGEST,
                 efi_sha256=efi_digest, rootfs_sha256=rootfs_digest,
                 hardware_firmware_sha256=hardware_digest,

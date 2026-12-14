@@ -106,10 +106,34 @@ class Scope(unittest.TestCase):
             scope = runpy.run_path(str(repo / 'scripts/serverless-scope.py'))
             digest = scope["digest"]
 
-            def advance(path):
-                if path == rootfs:
+            # A previously hashed input may change while reading a later one.
+            for change in ('overwrite', 'replace', 'alias'):
+                original = efi.read_bytes()
+
+                def drift(stream):
+                    if Path(stream.name) == rootfs:
+                        if change == 'overwrite':
+                            efi.write_bytes(b'X' * len(original))
+                        elif change == 'replace':
+                            replacement = base / 'replacement'
+                            replacement.write_bytes(original)
+                            replacement.replace(efi)
+                        else:
+                            efi.unlink()
+                            efi.hardlink_to(hw)
+                    return digest(stream)
+
+                scope['record'].__globals__['digest'] = drift
+                with self.assertRaisesRegex(ValueError, 'changed during scope measurement'):
+                    scope['record'](efi, rootfs, hw, 'operator')
+                efi.unlink()
+                efi.write_bytes(original)
+            run('check')
+
+            def advance(stream):
+                if Path(stream.name) == rootfs:
                     subprocess.run(['git', 'commit', '--allow-empty', '-qm', 'next candidate'], cwd=repo, check=True)
-                return digest(path)
+                return digest(stream)
             scope['record'].__globals__['digest'] = advance
             with self.assertRaisesRegex(ValueError, 'changed during scope measurement'):
                 scope['record'](efi, rootfs, hw, 'operator')
