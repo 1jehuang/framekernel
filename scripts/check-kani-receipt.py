@@ -18,6 +18,12 @@ def check(text, expected):
     if not remaining or len(remaining) != len(expected):
         raise ValueError('empty or duplicate harness request')
     blocks = re.split(r'^Checking harness (\S+)\.\.\.$', text, flags=re.M)
+    # re.split leaves unmatched headers in the preamble or a prior result.
+    # Compiler output is allowed before the first harness, not a verdict.
+    if re.search(r'^\s*(?:VERIFICATION:|Failed Checks:|\*\* \d+ of |- Stub:)', blocks[0], re.M):
+        raise ValueError('orphan Kani result before first harness')
+    if any(re.search(r'^\s*Checking harness\b', part, re.M) for part in blocks[::2]):
+        raise ValueError('malformed Kani harness header')
     if RESEED in blocks[1::2] and EQUIV not in blocks[1::2]:
         raise ValueError('missing independent seed wipe proof')
     for name, block in zip(blocks[1::2], blocks[2::2]):
@@ -82,7 +88,10 @@ def selftest():
         except ValueError:
             continue
         raise ValueError('accepted unverified seed wipe substitution')
-    for bad in (positive, negative, text + positive, text.replace(assertion, 'unrelated'),
+    for bad in ('VERIFICATION:- FAILED\n' + text, 'Failed Checks: unexpected\n' + text,
+                ' ** 1 of 7 failed\n' + text, '  - Stub: unexpected\n' + text,
+                'Checking harness lost..\n' + text, text + 'Checking harness extra...  \n',
+                positive, negative, text + positive, text.replace(assertion, 'unrelated'),
                 text.replace('1 of', '2 of'), text.replace('0 of 7', '0 of 0'),
                 text.replace('7 failed\n', '7 failed (7 unreachable)\n'), text.replace('SUCCESSFUL', 'FAILED'),
                 text.replace('demo::good', 'demo::good_extra'),
