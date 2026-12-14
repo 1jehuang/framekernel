@@ -6,6 +6,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
 KERNEL=(
+  linux_abi::tasks::lease::prove_record_signal_keys
   linux_abi::tasks::lease::prove_returned_thread_image
   linux_abi::tasks::lease::prove_departure_preserves_refusal
   linux_abi::tasks::lease::prove_trap_merge_consumes_only_own_slot

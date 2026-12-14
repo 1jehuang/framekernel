@@ -19,7 +19,7 @@
 //! the images (put back by freeze, dropped by exit/exec/kill).
 
 use super::*;
-pub(in crate::linux_abi) use super::root_drain::edit_pending;
+use super::root_drain::edit_pending;
 use crate::lease_handshake::{Lease, Merge};
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -241,7 +241,7 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         s.rq.pin_ap((pid, tid));
         s.rq.run_on(cpu, (pid, tid), now_ns());
         at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed);
-        super::root_drain::append_record(&mut p.leased, cpu, t);
+        super::root_drain::append_record(&mut p.leased.0, cpu, t);
         // Publish before dropping SCHED so a drain cannot miss the claim.
         at(&TID, cpu).store(tid, Ordering::Relaxed);
         at(&LEASE, cpu).publish(pid as u64, pml4);
@@ -523,7 +523,7 @@ fn handback_preserves_all_other_leases() {
             let tid = 10 + cpu as u64;
             let mut regs = UserRegs::default();
             regs.rax = tid;
-            p.leased.push((
+            p.leased.0.push((
                 cpu,
                 SavedThread {
                     owner_turn: false,
@@ -540,7 +540,7 @@ fn handback_preserves_all_other_leases() {
         let mut regs = UserRegs::default();
         regs.rax = 99;
         let tid = 10 + chosen as u64;
-        let saved = &mut p.leased[chosen - 1].1;
+        let saved = &mut p.leased.0[chosen - 1].1;
         saved.sig_blocked = 0x400;
         edit_pending(&mut saved.sig_pending, 0x480, true);
         edit_pending(&mut saved.sig_pending, 0x80, false);
@@ -667,6 +667,72 @@ fn stale_handback_cannot_retire_reused_root_thread() {
     assert_eq!(s.rq.current_on(cpu), None);
 }
 
+/// Outside this module the owner can inspect entries and edit pending
+/// signals, but cannot borrow a mutable record or its CPU/TID key.
+pub(in crate::linux_abi) struct Records(Vec<(usize, SavedThread)>);
+
+impl core::ops::Deref for Records {
+    type Target = [(usize, SavedThread)];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Records {
+    pub(in crate::linux_abi) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(in crate::linux_abi) fn clear_pending(&mut self, bit: u64) {
+        for e in self.0.iter_mut() {
+            edit_pending(&mut e.1.sig_pending, bit, false);
+        }
+    }
+
+    pub(in crate::linux_abi) fn post_pending(&mut self, tid: u64, bit: u64) -> Option<usize> {
+        let e = self.0.iter_mut().find(|e| e.1.tid == tid)?;
+        edit_pending(&mut e.1.sig_pending, bit, true);
+        Some(e.0)
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn prove_record_signal_keys() {
+    let keys: [(usize, u64); 2] = kani::any();
+    kani::assume(keys[0].0 != keys[1].0 && keys[0].1 != keys[1].1);
+    let pending: [u64; 2] = kani::any();
+    let (target, post, clear): (u64, u64, u64) = kani::any();
+    let mut records = Records(Vec::with_capacity(2));
+    for i in 0..2 {
+        let (cpu, tid) = keys[i];
+        super::root_drain::append_record(&mut records.0, cpu, SavedThread {
+            tid, owner_turn: false, wait_deadline: None, sig_blocked: !pending[i],
+            sig_pending: pending[i], regs: UserRegs::default(), child_tidptr: 0, flags: 0,
+        });
+    }
+    let wake = records.post_pending(target, post);
+    assert!(wake.is_none() == (target != keys[0].1 && target != keys[1].1));
+    records.clear_pending(clear);
+    assert!(records.len() == 2);
+    for i in 0..2 {
+        let (cpu, t) = &records[i];
+        assert!((*cpu, t.tid) == keys[i]);
+        assert!(t.sig_blocked == !pending[i]);
+        let extra = if target == t.tid {
+            assert!(wake == Some(*cpu));
+            post
+        } else { 0 };
+        assert!(t.sig_pending == ((pending[i] | extra) & !clear));
+    }
+}
+
+pub(super) fn discard_owner(s: &mut Sched, owner: &mut ProcessContext) {
+    discard(s, owner.task.pml4, owner.pid);
+    owner.leased.0.clear();
+}
+
 /// Destructive teardown never returns a restorable image to the caller.
 pub(super) fn discard(s: &mut Sched, pml4: u64, pid: i64) {
     drop(reclaim(&s.life, &mut s.rq, pml4, pid));
@@ -704,7 +770,7 @@ fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext)
 }
 
 fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64, owner_turn: bool) {
-    let mut t = take_saved(&mut p.leased, p.pid, pid, cpu, tid)
+    let mut t = take_saved(&mut p.leased.0, p.pid, pid, cpu, tid)
         .expect("missing lease record");
     apply_return(&mut t, regs, sig, owner_turn);
     p.runnable.push_back(t);
@@ -1004,7 +1070,7 @@ pub(super) fn waiting_rewound(p: &ProcessContext) -> Option<usize> {
 /// A CPU slot alone is not a thread identity.
 fn mask_target(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64) -> Option<&mut SavedThread> {
     let i = super::root_drain::record_index(&p.leased, p.pid, pid, cpu, tid)?;
-    Some(&mut p.leased.get_mut(i)?.1)
+    Some(&mut p.leased.0.get_mut(i)?.1)
 }
 
 /// `rt_sigprocmask` for a leased thread: its mask lives in its `leased`
@@ -1110,7 +1176,7 @@ fn private_wait_without_recovered_sibling_cannot_claim_wake() {
     // No active hardware lease: reclaim cannot provide an image. A stale
     // process-side record is not evidence that FUTEX_WAKE occurred.
     p.task.pml4 = 0;
-    p.leased.push((
+    p.leased.0.push((
         1,
         SavedThread {
             owner_turn: false,
@@ -1291,7 +1357,7 @@ fn leased_mask_checks_both_pending_sources_after_sanitizing() {
 fn mask_target_requires_exact_owner_cpu_and_tid() {
     let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
     for (cpu, tid) in [(1, 11), (2, 12), (3, 13)] {
-        p.leased.push((
+        p.leased.0.push((
             cpu,
             SavedThread {
                 owner_turn: false,
@@ -1332,7 +1398,7 @@ fn owner_turns_survive_more_than_sixteen_returns() {
     for tid in 11..=44 {
         let mut regs = UserRegs::default();
         regs.rax = tid;
-        p.leased.push((1, SavedThread {
+        p.leased.0.push((1, SavedThread {
             owner_turn: false,
             tid,
             regs,

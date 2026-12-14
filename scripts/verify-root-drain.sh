@@ -107,19 +107,28 @@ for text, clause in (
     (abi, 'let Some((sig, bit)) = signal::next_delivery( proc.thread_pending, proc.sig_pending, proc.sig_blocked, '
           ') else { return; }; // Thread-directed instances are taken before the shared one. '
           'if proc.thread_pending & bit != 0 { proc.thread_pending &= !bit; } else { proc.sig_pending &= !bit; }'),
-    (abi, 'for e in self.leased.iter_mut() { tasks::lease::edit_pending(&mut e.1.sig_pending, bit, false); }'),
-    (abi, 'if let Some(e) = self.leased.iter_mut().find(|e| e.1.tid == t) { '
-          '// Merged back at its next tick, then delivered. '
-          'tasks::lease::edit_pending(&mut e.1.sig_pending, bit, true); tasks::lease::recall(e.0); }'),
-    (lease, 'pub(in crate::linux_abi) use super::root_drain::edit_pending;'),
+    (abi, 'leased: tasks::lease::Records,'),
+    (abi, 'self.leased.clear_pending(bit);'),
+    (abi, 'if let Some(cpu) = self.leased.post_pending(t, bit) { '
+          '// Merged back at its next tick, then delivered. tasks::lease::recall(cpu); }'),
+    (lease, 'use super::root_drain::edit_pending;'),
+    (lease, 'pub(in crate::linux_abi) struct Records(Vec<(usize, SavedThread)>);'),
     (lease, 't.sig_blocked = new; IN_PLACE.fetch_add(1, Ordering::Relaxed);'),
 ):
     if text.count(clause) != 1:
         raise SystemExit('review saved signal edit: ' + clause)
-for owner in ('old', 'cur'):
-    discard = f'lease::discard(&mut s, {owner}.task.pml4, {owner}.pid);'
-    clear = f'{owner}.leased.clear();'
-    if s.count(discard + ' ' + clear) != 1 or s.count(clear) != 1:
+# A private Vec prevents borrowing a mutable entry, but not replacing the
+# entire Records field. Review every new reference outside the lease module.
+import re
+def record_refs(source):
+    return re.findall(r'\.\s*leased\b(?!\s*:(?!:))(?:\s*\.\s*(\w+))?', source)
+if record_refs(abi) != ['clear_pending', 'iter', 'iter', 'post_pending'] or record_refs(s) != ['len', 'is_empty']:
+    raise SystemExit('review external lease record references')
+for path in Path('crates/kernel/src/linux_abi').rglob('*.rs'):
+    if path.as_posix() not in ('crates/kernel/src/linux_abi/tasks.rs', 'crates/kernel/src/linux_abi/tasks/lease.rs') and record_refs(path.read_text()):
+        raise SystemExit('review external lease record reference: ' + str(path))
+for owner in ('&mut old', 'cur'):
+    if s.count(f'lease::discard_owner(&mut s, {owner});') != 1:
         raise SystemExit('review lease record teardown for ' + owner)
 runq = ' '.join(Path('crates/kernel/src/runq.rs').read_text().split())
 for fragment in (
@@ -131,8 +140,12 @@ for fragment in (
 def confined(text):
     # Source drift guard, not a proof about Rust aliases or guard lowering.
     return all(text.count(fragment) == 1 for fragment in (
+        'fn discard_owner(s: &mut Sched, owner: &mut ProcessContext) { discard(s, owner.task.pml4, owner.pid); owner.leased.0.clear(); }',
+        'fn clear_pending(&mut self, bit: u64) { for e in self.0.iter_mut() { edit_pending(&mut e.1.sig_pending, bit, false); } }',
+        'fn post_pending(&mut self, tid: u64, bit: u64) -> Option<usize> { let e = self.0.iter_mut().find(|e| e.1.tid == tid)?; '
+        'edit_pending(&mut e.1.sig_pending, bit, true); Some(e.0) }',
         'fn mask_target(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64) -> Option<&mut SavedThread> { '
-        'let i = super::root_drain::record_index(&p.leased, p.pid, pid, cpu, tid)?; Some(&mut p.leased.get_mut(i)?.1) }',
+        'let i = super::root_drain::record_index(&p.leased, p.pid, pid, cpu, tid)?; Some(&mut p.leased.0.get_mut(i)?.1) }',
         'let pid = at(&LEASE, cpu).leased() as i64; let tid = at(&TID, cpu).load(Ordering::Relaxed); '
         'let Some(mut g) = crate::linux_abi::dock::current(at(&OWNER, cpu).load(Ordering::Relaxed)).try_lock() '
         'else { at(&MISS, 4).fetch_add(1 << 16, Ordering::Relaxed); return None; }; '
@@ -164,11 +177,11 @@ def confined(text):
         'fn reclaim(life: &RootLifetime, rq: &mut RunQueue, pml4: u64, pid: i64)',
         'if h.pid != pid || !retire_handback(life, rq, c, &h)',
         'matches_claim(&s.life, &s.rq, serial, epoch, cpu, pid, tid)',
-        'at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed); super::root_drain::append_record(&mut p.leased, cpu, t); '
+        'at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed); super::root_drain::append_record(&mut p.leased.0, cpu, t); '
         '// Publish before dropping SCHED so a drain cannot miss the claim. '
         'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);',
         'fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64, owner_turn: bool) { '
-        'let mut t = take_saved(&mut p.leased, p.pid, pid, cpu, tid) .expect("missing lease record"); '
+        'let mut t = take_saved(&mut p.leased.0, p.pid, pid, cpu, tid) .expect("missing lease record"); '
         'apply_return(&mut t, regs, sig, owner_turn); p.runnable.push_back(t); }',
         'fn apply_return(t: &mut SavedThread, regs: Option<UserRegs>, sig: u64, owner_turn: bool) { '
         'if let Some(r) = regs { t.regs = r; } t.owner_turn = owner_turn; edit_pending(&mut t.sig_pending, sig, true); }',
@@ -184,16 +197,19 @@ if not confined(lease):
     raise SystemExit('review scheduler handback confinement')
 for old, new in (
     ('record_index(&p.leased, p.pid, pid, cpu, tid)', 'record_index(&p.leased, pid, pid, cpu, tid)'),
-    ('Some(&mut p.leased.get_mut(i)?.1)', 'Some(&mut p.leased.get_mut(0)?.1)'),
+    ('discard(s, owner.task.pml4, owner.pid);', ''),
+    ('edit_pending(&mut e.1.sig_pending, bit, false);', 'e.1.tid = 0;'),
+    ('edit_pending(&mut e.1.sig_pending, bit, true);', 'e.0 = 0;'),
+    ('Some(&mut p.leased.0.get_mut(i)?.1)', 'Some(&mut p.leased.0.get_mut(0)?.1)'),
     ('let t = mask_target(p, pid, cpu, tid)?;', 'let t = mask_target(p, pid, cpu, 0)?;'),
     ('old, how, s, pending, t.sig_pending,', 'old, how, s, pending, pending,'),
     ('copy_to_user(oset, &old.to_le_bytes()).ok()?;', 'copy_to_user(oset, &new.to_le_bytes()).ok()?;'),
     ('t.sig_blocked = new;', 't.sig_pending = new;'),
     ('if p.proc.pid != pid', 'if false'),
-    ('super::root_drain::append_record(&mut p.leased, cpu, t);', ''),
-    ('super::root_drain::append_record(&mut p.leased, cpu, t);', 'super::root_drain::append_record(&mut p.leased, 0, t);'),
+    ('super::root_drain::append_record(&mut p.leased.0, cpu, t);', ''),
+    ('super::root_drain::append_record(&mut p.leased.0, cpu, t);', 'super::root_drain::append_record(&mut p.leased.0, 0, t);'),
     ('.expect("missing lease record")', '.unwrap()'),
-    ('take_saved(&mut p.leased, p.pid, pid', 'take_saved(&mut p.leased, pid, pid'),
+    ('take_saved(&mut p.leased.0, p.pid, pid', 'take_saved(&mut p.leased.0, pid, pid'),
     ('take_record(leased, owner, pid, cpu, tid)', 'take_record(leased, owner, pid, 0, tid)'),
     ('fn saved_tid(&self) -> u64 { self.tid }', 'fn saved_tid(&self) -> u64 { self.flags }'),
     ('edit_pending(&mut t.sig_pending, sig, true);', 't.sig_pending = sig;'),
@@ -216,7 +232,7 @@ for old, new in (
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 30 adapter mutations')
+print('Handback confinement: rejected 33 adapter mutations')
 for clause, count in (
     ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig, owner_turn); }', 1),
     ('super::root_drain::take_record(leased, owner, pid, cpu, tid)', 1),

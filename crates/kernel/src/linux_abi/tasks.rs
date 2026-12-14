@@ -2010,8 +2010,7 @@ pub(super) fn exec_replace(
     mm_put(&mut s.mm_share, &mut old.task);
     // execve kills the other threads (de_thread): leased ones leave the
     // old root before it is freed (THREAD-SMP step 4).
-    lease::discard(&mut s, old.task.pml4, old.pid);
-    old.leased.clear();
+    lease::discard_owner(&mut s, &mut old);
     if old.task.owns_pml4 {
         paging::switch_pml4(old.task.pml4);
         if let Some(l) = old.task.loaded.take() {
@@ -2138,8 +2137,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     };
     // Its leased threads stop before anything is torn down (THREAD-SMP
     // step 4); they die with the process.
-    lease::discard(&mut s, cur.task.pml4, cur.pid);
-    cur.leased.clear();
+    lease::discard_owner(&mut s, cur);
     // Stores through shared file mappings reach the file at exit (Linux
     // writes back the page cache; here the frames die with the last VMA).
     // A dirty page visits every mapper under SCHED. Keep the current

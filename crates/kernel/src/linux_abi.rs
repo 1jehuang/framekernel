@@ -991,7 +991,7 @@ pub struct ProcessContext {
     runnable: VecDeque<SavedThread>,
     /// Sibling threads leased to another CPU (`tasks::lease`): running in
     /// Ring 3 there; `regs` is the lease-time image until merged back.
-    leased: Vec<(usize, SavedThread)>,
+    leased: tasks::lease::Records,
     /// Sibling threads parked in an untimed `FUTEX_WAIT`, keyed by uaddr.
     futex_parked: Vec<(u64, Option<u64>, SavedThread)>,
     /// Scheduler task metadata (parent, PML4, timed wait).
@@ -1716,7 +1716,7 @@ impl ProcessContext {
             snapshot_principal: None,
             active_clear_tid: 0,
             runnable: VecDeque::new(),
-            leased: Vec::new(),
+            leased: tasks::lease::Records::new(),
             futex_parked: Vec::new(),
             task: tasks::TaskMeta {
                 pgid: pid,
@@ -5962,9 +5962,7 @@ impl ProcessContext {
                 for e in self.futex_parked.iter_mut() {
                     e.2.sig_pending &= !bit;
                 }
-                for e in self.leased.iter_mut() {
-                    tasks::lease::edit_pending(&mut e.1.sig_pending, bit, false);
-                }
+                self.leased.clear_pending(bit);
             }
         }
         if oact_ptr != 0 {
@@ -9354,10 +9352,9 @@ impl ProcessContext {
             Some(t) if t != self.active_tid => {
                 if let Some(th) = self.runnable.iter_mut().find(|th| th.tid == t) {
                     th.sig_pending |= bit;
-                } else if let Some(e) = self.leased.iter_mut().find(|e| e.1.tid == t) {
+                } else if let Some(cpu) = self.leased.post_pending(t, bit) {
                     // Merged back at its next tick, then delivered.
-                    tasks::lease::edit_pending(&mut e.1.sig_pending, bit, true);
-                    tasks::lease::recall(e.0);
+                    tasks::lease::recall(cpu);
                 } else if let Some(i) = self.futex_parked.iter().position(|e| e.2.tid == t) {
                     self.futex_parked[i].2.sig_pending |= bit;
                     self.unpark_for_signal(i);
