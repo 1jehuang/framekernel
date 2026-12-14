@@ -31,6 +31,18 @@ grep -q 'case inl' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Form TSO rejected ENA admission that leaves the boot claim clear'
 
 lake build RkProofs.EnaReset RkProofs.EnaAdmission >/dev/null
+model=RkProofs/EnaAuxHistory.lean
+audit=$({ cat "$model"; echo '#print axioms EnaAuxHistory.history'; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'EnaAuxHistory.history' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+for edit in 's/^    ⟨\[\], s.sent ++ s.held⟩/    ⟨s.held, s.sent ++ s.held⟩/' \
+            's/^  else s$/  else ⟨[], s.sent⟩/' \
+            's/^    ⟨\[\], s.sent ++ s.held⟩/    ⟨[], s.held ++ s.sent⟩/'; do
+    if out=$(sed "$edit" "$model" | lake env lean --stdin 2>&1); then
+        echo "ENA auxiliary mutation survived: $edit" >&2; exit 1
+    fi
+    grep -Eq 'error: (Application type mismatch|Type mismatch: After simplification)' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "ENA auxiliary history rejected $edit"
+done
 model=RkProofs/EnaRetirement.lean
 audit=$({ cat "$model"; echo '#print axioms EnaRetirement.batch'; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'EnaRetirement.batch' depends on axioms: [propext, Quot.sound]" <<<"$audit"
