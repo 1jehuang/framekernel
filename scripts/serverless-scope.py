@@ -136,8 +136,15 @@ def unique_keys(pairs):
 def check_review(data, template):
     # Shape and consistency only. Names and references are not authenticated.
     today = date.today()
+    def comparison_text(value):
+        # Variation selectors change presentation, not the review principal.
+        # Preserve ordinary combining marks, including those used in names.
+        text = ''.join(c for c in value if not (
+            '\ufe00' <= c <= '\ufe0f' or '\U000e0100' <= c <= '\U000e01ef'))
+        return unicodedata.normalize('NFKC', text).casefold()
+
     def identity(name):
-        name = unicodedata.normalize('NFKC', name).casefold()
+        name = comparison_text(name)
         if any(unicodedata.category(c).startswith('C') for c in name):
             raise ValueError('control or format character in review identity')
         return ' '.join(name.split())
@@ -152,9 +159,9 @@ def check_review(data, template):
             raise ValueError('incomplete review')
         else:
             # Check the visible text, without rewriting identifiers or URLs.
-            text = unicodedata.normalize('NFKC', value).casefold()
+            text = comparison_text(value)
             visible = ''.join(c for c in text if not unicodedata.category(c).startswith('C'))
-            if visible.strip() in ('', 'pending', 'tbd'):
+            if visible.strip() in ('pending', 'tbd') or not any(c.isalnum() for c in visible):
                 raise ValueError('incomplete review')
     check_fields(data, template)
     if data['pin_sha256'] != template['pin_sha256'] or data['admission'] != 'closed':

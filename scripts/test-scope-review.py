@@ -87,7 +87,8 @@ class Review(unittest.TestCase):
                                  (self.data['charge_domain'], 'test_reference'),
                                  (self.data['charge_domain'], 'enforcement')]:
             old = container[field]
-            for value in ('\u200b', 'ＰＥＮＤＩＮＧ', 'T\u200bBD'):
+            for value in ('\u200b', 'ＰＥＮＤＩＮＧ', 'T\u200bBD', '\u0301', '\ufe0f',
+                          '\U000e0100', 'PEND\ufe0fING', 'T\U000e0100BD'):
                 container[field] = value
                 with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                     self.check(self.data)
@@ -103,6 +104,7 @@ class Review(unittest.TestCase):
     def test_consistent_but_invalid_reviewers(self):
         # Mutate all rows so cross-row inconsistency cannot mask a failure.
         for change in (dict(name='Ｓynthetic owner'), dict(name='synthetic\u200b owner'),
+                       dict(name='synthetic owner\ufe0f'), dict(name='synthetic owner\U000e0100'),
                        dict(name='ＰＥＮＤＩＮＧ'), dict(name='\u202eowner'),
                        dict(date='9999-12-31')):
             data = deepcopy(self.data)
@@ -114,7 +116,7 @@ class Review(unittest.TestCase):
     def test_canonical_names(self):
         for row in self.data['exclusions'].values():
             row['owner']['name'] = 'Renée Example'
-            row['reviewer']['name'] = 'Rene\u0301e Example'
+            row['reviewer']['name'] = 'Rene\ufe0f\u0301e Example'
         with self.assertRaisesRegex(ValueError, 'independent reviewer'):
             self.check(self.data)
         for row in self.data['exclusions'].values():
