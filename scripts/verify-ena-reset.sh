@@ -32,12 +32,14 @@ echo 'Form TSO rejected ENA admission that leaves the boot claim clear'
 
 lake build RkProofs.EnaReset RkProofs.EnaAdmission >/dev/null
 model=RkProofs/EnaResetTrace.lean
-audit=$({ cat "$model"; printf '#print axioms EnaResetTrace.%s\n' agrees misses exhausted unavailable_stops start_failure complete; } | lake env lean -DwarningAsError=true --stdin)
+audit=$({ cat "$model"; printf '#print axioms EnaResetTrace.%s\n' agrees misses exhausted unavailable_stops start_failure complete matched_prefix exact_trace; } | lake env lean -DwarningAsError=true --stdin)
 for theorem in agrees misses exhausted unavailable_stops start_failure; do
     grep -Fx "'EnaResetTrace.$theorem' depends on axioms: [propext]" <<<"$audit"
 done
-grep -Fx "'EnaResetTrace.complete' depends on axioms: [propext, Quot.sound]" <<<"$audit"
-for change in 's/phase false n tail/phase false n xs/' 's/else (v, tail)/else (v, tail.tail)/' \
+for theorem in complete matched_prefix exact_trace; do
+    grep -Fx "'EnaResetTrace.$theorem' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+done
+for change in 's/(unavailable, xs)/(matched, xs)/' 's/phase false n tail/phase false n xs/' 's/else (v, tail)/else (v, tail.tail)/' \
               's/⟨\[true, false\], r, rest⟩/⟨[true], r, rest⟩/'; do
     if out=$(sed "$change" "$model" | lake env lean --stdin 2>&1); then
         echo "ENA reset trace mutant survived: $change" >&2; exit 1

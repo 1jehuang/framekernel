@@ -67,4 +67,44 @@ theorem complete (a b n : Nat) (ha : a < n) (hb : b < n) (xs : Reads) :
   have second := hit false b hb
   simp only [Bool.not_true, Bool.not_false] at first second
   simp [reset, first, second]
+
+theorem matched_prefix (w : Bool) (n : Nat) (xs tail : Reads)
+    (h : phase w n xs = (matched, tail)) :
+    ∃ k < n, xs = List.replicate k (some (!w)) ++ some w :: tail := by
+  induction n generalizing xs with
+  | zero => simp [phase] at h
+  | succ n ih =>
+    cases xs with
+    | nil => simp [phase] at h
+    | cons x xs =>
+      cases x with
+      | none => simp [phase] at h
+      | some b =>
+        by_cases same : b = w
+        · simp [phase, same] at h
+          exact ⟨0, Nat.zero_lt_succ _, by simp [same, h]⟩
+        · simp [phase, same] at h
+          obtain ⟨k, hk, rfl⟩ := ih xs h
+          have miss : b = !w := by cases b <;> cases w <;> simp_all
+          exact ⟨k + 1, Nat.succ_lt_succ hk, by simp [List.replicate_succ, miss]⟩
+
+theorem exact_trace (n : Nat) (xs rest : Reads) :
+    reset n xs = ⟨[true, false], matched, rest⟩ ↔
+      ∃ a < n, ∃ b < n, xs = List.replicate a (some false) ++ [some true] ++
+        List.replicate b (some true) ++ [some false] ++ rest := by
+  constructor
+  · intro h
+    generalize first : phase true n xs = p
+    obtain ⟨v, mid⟩ := p
+    by_cases ok : v = matched
+    · subst v
+      obtain ⟨a, ha, pre⟩ := matched_prefix true n xs mid first
+      have second : phase false n mid = (matched, rest) := by
+        cases e : phase false n mid with
+        | mk r ys => simp [reset, first, e] at h; simp [h]
+      obtain ⟨b, hb, post⟩ := matched_prefix false n mid rest second
+      exact ⟨a, ha, b, hb, by simp [pre, post]⟩
+    · simp [reset, first, ok] at h
+  · rintro ⟨a, ha, b, hb, rfl⟩
+    exact complete a b n ha hb rest
 end EnaResetTrace
