@@ -69,3 +69,66 @@ theorem pendingPid (v : α) : ∃ s : Cpu α, History s [.admit, .request true, 
   have c := History.more b (.request true (by decide))
   exact ⟨_, .more c (.deposit v), rfl, rfl, rfl, rfl⟩
 end RkProofs.LeaseSplit
+
+namespace RkProofs.LeaseSplit
+
+/-- Count phase changes, not time or CPU instructions. A request may be
+    observed late, including after ordinary handback. No fairness assumed. -/
+def remaining : Phase → Nat
+  | .idle => 0
+  | .leaving => 1
+  | .clearing => 2
+  | .running => 3
+  | .publishing => 4
+
+variable {α : Type}
+
+/-- Until finish, WANT stays set. Repeated requests and stuttering do not
+    count as AP progress. The request excludes the publication window. -/
+inductive Window : Cpu α → Nat → Cpu α → Prop where
+  | start {s} : s.want = true → s.phase ≠ .publishing → Window s 0 s
+  | more {s t u ops n} : Window s n t → Edge t ops u → u.want = true →
+      Window s (n + if t.phase = u.phase then 0 else 1) u
+
+theorem window_balance {s t : Cpu α} {n} (w : Window s n t) :
+    s.phase ≠ .publishing ∧ t.want = true ∧ t.phase ≠ .publishing ∧
+    remaining t.phase + n = remaining s.phase ∧
+    (s.phase ≠ .running → t.slot = s.slot) := by
+  induction w with
+  | start want phase => exact ⟨phase, want, phase, by simp, fun _ => rfl⟩
+  | @more t u ops n _ edge want ih =>
+    obtain ⟨start, pending, ready, balance, keep⟩ := ih
+    refine ⟨start, ?_⟩
+    cases edge with
+    | request => exact ⟨want, ready, by simpa using balance, keep⟩
+    | deposit v =>
+      refine ⟨want, by simp, ?_, ?_⟩
+      · simp [remaining] at balance ⊢; omega
+      · intro late
+        cases hs : s.phase <;> simp_all [remaining] <;> omega
+    | clear | leave =>
+      refine ⟨want, by simp, ?_, keep⟩
+      simp [remaining] at balance ⊢; omega
+    | reserve | publish | locked | consume => simp at pending
+
+theorem window_settled {s t : Cpu α} {n} (w : Window s n t) :
+    n ≤ 3 ∧ (held t.phase = false ↔ n = remaining s.phase) := by
+  obtain ⟨start, _, _, balance, _⟩ := window_balance w
+  cases hs : s.phase <;> cases ht : t.phase <;>
+    simp [hs, ht, remaining, held] at start balance ⊢ <;> omega
+
+end RkProofs.LeaseSplit
+
+namespace RkProofs.LeaseSplit
+
+/-- The bound is attained. A second request does not advance the AP. -/
+theorem three_changes {α : Type} (v : α) :
+    Window ⟨.running,true,none⟩ 3 ⟨.idle,true,some v⟩ := by
+  have a : Window (α := α) ⟨.running,true,none⟩ 0 ⟨.running,true,none⟩ :=
+    .start rfl (by simp)
+  have b := Window.more a (.request true (by simp)) rfl
+  have c := Window.more b (.deposit v) rfl
+  have d := Window.more c .clear rfl
+  exact Window.more d .leave rfl
+
+end RkProofs.LeaseSplit

@@ -721,6 +721,9 @@ import RkProofs.FormRecall
 #print axioms RkProofs.LeaseCycle.guardedDeposit
 #print axioms RkProofs.LeaseSplit.beforeDeposit
 #print axioms RkProofs.LeaseSplit.pendingPid
+#print axioms RkProofs.LeaseSplit.window_balance
+#print axioms RkProofs.LeaseSplit.window_settled
+#print axioms RkProofs.LeaseSplit.three_changes
 #print axioms LeaseReentry.refused
 #print axioms LeaseRecordSpin.visible_unique
 #print axioms LeaseSpin.agreement
@@ -754,6 +757,21 @@ if out=$(sed 's/decide (c.phase = .publishing ∨ c.phase = .running)/pidLive c.
 fi
 grep -q 'case deposit' <<<"$out" || { echo "$out"; exit 1; }
 echo 'Lease split rejected PID-only linearization'
+for name in window_balance window_settled; do
+    grep -Fx "'RkProofs.LeaseSplit.$name' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+done
+grep -Fx "'RkProofs.LeaseSplit.three_changes' depends on axioms: [propext]" <<<"$audit"
+while IFS='|' read -r edit signature; do
+    if out=$(sed "$edit" RkProofs/LeaseSplit.lean | lake env lean --stdin 2>&1); then
+        echo "lease window mutant survived: $edit" >&2; exit 1
+    fi
+    grep -Fq "$signature" <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "Lease window rejected $edit"
+done <<'WINDOW'
+s/then 0 else 1/then 1 else 1/|Type mismatch: After simplification
+s/\.clearing => 2/.clearing => 1/|omega could not prove the goal
+s/n ≤ 3/n ≤ 2/|omega could not prove the goal
+WINDOW
 if out=$(sed 's/expectFree : r e = 0/expectFree : r e = 1/g' RkProofs/LeaseReentry.lean | lake env lean --stdin 2>&1); then
     echo 'nested acquisition of busy lock survived' >&2
     exit 1
