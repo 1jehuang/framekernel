@@ -175,7 +175,14 @@ def confined(text):
         'let Some(p) = parked.get_mut(&pid) else { return false; }; '
         'if p.proc.pid != pid { return false; } restore_owner(life, rq, &mut p.proc); true }',
         'fn reclaim(life: &RootLifetime, rq: &mut RunQueue, pml4: u64, pid: i64)',
-        'if h.pid != pid || !retire_handback(life, rq, c, &h)',
+        'for c in (0..NCPU).filter(|&c| *at(&mine, c)) { let t0 = now_ns(); let mut warned = false; '
+        'while !at(&LEASE, c).settled(pml4) {',
+        'at(&LEASE, c).finish(); if let Some(h) = at(&SLOT, c).lock().take() { '
+        'if h.pid != pid || !retire_handback(life, rq, c, &h) { continue; } '
+        'RECLAIMED.fetch_add(1, Ordering::Relaxed); out.push(h); } } out }',
+        'fn retire_handback(life: &RootLifetime, rq: &mut RunQueue, cpu: usize, h: &Handback) -> bool { '
+        'if h.cpu != cpu || !matches_claim(life, rq, h.serial, h.epoch, cpu, h.pid, h.tid) { return false; } '
+        'rq.release_on(cpu, now_ns()); rq.remove((h.pid, h.tid)); true }',
         'matches_claim(&s.life, &s.rq, serial, epoch, cpu, pid, tid)',
         'at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed); super::root_drain::append_record(&mut p.leased.0, cpu, t); '
         '// Publish before dropping SCHED so a drain cannot miss the claim. '
@@ -217,6 +224,10 @@ for old, new in (
     ('t.regs = r;', 't.regs.rax = r.rax;'),
     ('p.runnable.push_back(t);', 'p.runnable.push_front(t);'),
     ('if h.pid != pid ||', 'if false ||'),
+    ('(0..NCPU).filter(|&c| *at(&mine, c))', '(0..NCPU).rev().filter(|&c| *at(&mine, c))'),
+    ('out.push(h);', 'if c != 1 { out.push(h); }'),
+    ('if h.cpu != cpu ||', 'if false ||'),
+    ('matches_claim(life, rq, h.serial, h.epoch, cpu, h.pid, h.tid)', 'true'),
     ('position(|t| !t.owner_turn)', 'position(|_| true)'),
     ('position(|t| t.owner_turn)', 'position(|_| true)'),
     ('t.owner_turn = owner_turn;', 't.owner_turn = false;'),
@@ -232,7 +243,7 @@ for old, new in (
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 33 adapter mutations')
+print('Handback confinement: rejected 37 adapter mutations')
 for clause, count in (
     ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig, owner_turn); }', 1),
     ('super::root_drain::take_record(leased, owner, pid, cpu, tid)', 1),

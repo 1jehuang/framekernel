@@ -57,6 +57,10 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|cpu == n && owner == pid && fresh && allowed|owner == pid && fresh && allowed|scan credits wrong CPU"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|cpu == n && owner == pid && fresh && allowed|cpu == n && owner == pid && allowed|scan accepts stale assignment"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|cpu == n && owner == pid && fresh && allowed|cpu == n && owner == pid && fresh|scan accepts stale epoch"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if hit {|if hit && cpu != 1 {|scan drops valid reply"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|let returned = take_record(&mut xs, pid, pid, cpu, tid);|let returned = take_record(&mut xs, pid, pid, cpu, 0);|batch consumes wrong thread"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|out.push((cpu, image));|out.push((0, image));|batch mislabels recovered CPU"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|out.push((cpu, image));|if cpu != 1 { out.push((cpu, image)); }|batch silently loses reply"

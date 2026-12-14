@@ -601,6 +601,92 @@ fn restore_batch<T: Record>(mut xs: Vec<(usize,T)>, pid: i64, mut replies: Vec<(
     }
     out
 }
+// One sample per CPU under SCHED: current runqueue key, assignment,
+// optional requested reply (CPU, PID, TID, epoch, serial). Absent includes
+// skipped CPUs. Assume the runqueue-to-record relation for this owner,
+// not membership or uniqueness of the incoming replies.
+type Sample = (Option<(i64,u64)>, u64, Option<(usize,i64,u64,u64,u64)>);
+
+spec fn accepted(s: Sample, cpu: int, pid: i64, epoch: u64, tid: u64) -> bool {
+    epoch != 0 && s.1 != 0 && s.0 == Some((pid,tid)) &&
+        s.2 == Some((cpu as usize,pid,tid,epoch,s.1))
+}
+
+fn scan_batch<T: Record>(xs: Vec<(usize,T)>, pid: i64, epoch: u64, slots: Vec<Sample>)
+    -> (out: Vec<(usize,T)>)
+    requires forall|i:int| 0 <= i < slots@.len() ==> match
+        (#[trigger] slots@[i]).0 { Some((p,t)) => p == pid && slots@[i].2.is_some() ==> present(xs@, (i as usize,t)), None => true },
+    ensures
+        forall|i:int,t:u64| 0 <= i < slots@.len() && #[trigger] accepted(slots@[i],i,pid,epoch,t) ==>
+            exists|j:int| 0 <= j < out@.len() && (#[trigger] out@[j]).0 == i && out@[j].1.id() == t,
+        forall|i:int,j:int| 0 <= i < j < out@.len() ==> (#[trigger] out@[i]).0 < (#[trigger] out@[j]).0,
+        forall|j:int| 0 <= j < out@.len() ==> {
+        let cpu = (#[trigger] out@[j]).0 as int;
+        cpu < slots@.len() && accepted(slots@[cpu],cpu,pid,epoch,out@[j].1.id())
+    },
+{
+    // Push in reverse so restore_batch pops in the production scan order.
+    let mut n = slots.len();
+    let mut keys: Vec<(usize,u64)> = Vec::new();
+    while n > 0
+        invariant n <= slots@.len(),
+            forall|i:int| 0 <= i < slots@.len() ==> match
+                (#[trigger] slots@[i]).0 { Some((p,t)) => p == pid && slots@[i].2.is_some() ==> present(xs@, (i as usize,t)), None => true },
+            forall|i:int,t:u64| n <= i < slots@.len() && #[trigger] accepted(slots@[i],i,pid,epoch,t) ==>
+                exists|j:int| 0 <= j < keys@.len() && #[trigger] keys@[j] == (i as usize,t),
+            forall|j:int| 0 <= j < keys@.len() ==> present(xs@, #[trigger] keys@[j]),
+            forall|j:int| 0 <= j < keys@.len() ==> {
+                let cpu = (#[trigger] keys@[j]).0 as int;
+                n <= cpu < slots@.len() && accepted(slots@[cpu],cpu,pid,epoch,keys@[j].1)
+            },
+            forall|i:int,j:int| 0 <= i < j < keys@.len() ==>
+                (#[trigger] keys@[i]).0 > (#[trigger] keys@[j]).0,
+        decreases n,
+    {
+        let ghost prev = keys@;
+        n -= 1;
+        let (current, assigned, reply) = slots[n];
+        if let Some((cpu, owner, tid, root, serial)) = reply {
+            let fresh = owns_completion(assigned, serial, current, owner, tid);
+            let allowed = owns_completion(epoch, root, current, owner, tid);
+            let hit = cpu == n && owner == pid && fresh && allowed;
+            assert(hit == accepted(slots@[n as int], n as int, pid, epoch, tid));
+            if hit {
+                assert(present(xs@, (cpu,tid)));
+                keys.push((cpu,tid));
+            }
+        }
+        proof {
+            assert forall|i:int,t:u64| n <= i < slots@.len() && #[trigger] accepted(slots@[i],i,pid,epoch,t)
+                implies exists|j:int| 0 <= j < keys@.len() && #[trigger] keys@[j] == (i as usize,t) by {
+                if i == n {
+                    assert(keys@[prev.len() as int] == (i as usize,t));
+                } else {
+                    let j = choose|j:int| 0 <= j < prev.len() && #[trigger] prev[j] == (i as usize,t);
+                    assert(keys@[j] == prev[j]);
+                }
+            }
+        }
+    }
+    let ghost batch = keys@;
+    let out = restore_batch(xs, pid, keys);
+    assert forall|j:int| 0 <= j < out@.len() implies {
+        let cpu = (#[trigger] out@[j]).0 as int;
+        cpu < slots@.len() && accepted(slots@[cpu],cpu,pid,epoch,out@[j].1.id())
+    } by {
+        let k = batch.len() - 1 - j;
+        assert(0 <= k < batch.len());
+        assert(batch[k] == (out@[j].0,out@[j].1.id()));
+    }
+    assert forall|i:int,t:u64| 0 <= i < slots@.len() && #[trigger] accepted(slots@[i],i,pid,epoch,t)
+        implies exists|j:int| 0 <= j < out@.len() && (#[trigger] out@[j]).0 == i && out@[j].1.id() == t by {
+        let k = choose|k:int| 0 <= k < batch.len() && #[trigger] batch[k] == (i as usize,t);
+        let j = batch.len() - 1 - k;
+        assert(0 <= j < out@.len());
+        assert((out@[j].0,out@[j].1.id()) == batch[k]);
+    }
+    out
+}
 }
 
 /// A tick consumes only a mark for the currently running process. Absence
