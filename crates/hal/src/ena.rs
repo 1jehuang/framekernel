@@ -2030,10 +2030,12 @@ mod tests {
         let count = 2 * BUF_FRAMES + 8;
         for fail in 0..=count {
             let mut next = 0;
+            let mut attempts = 0;
             let mut released = Vec::new();
             let result = stage_queues::<_, _, BUF_FRAMES>(
                 || usize::MAX,
                 || {
+                    attempts += 1;
                     if next == fail {
                         return Err(next);
                     }
@@ -2042,6 +2044,7 @@ mod tests {
                 },
                 |frame| released.push(frame),
             );
+            assert_eq!(attempts, (fail + 1).min(count));
             if fail == count {
                 let (tx, rx, rings) = result.unwrap();
                 assert!(released.is_empty());

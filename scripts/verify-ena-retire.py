@@ -16,6 +16,46 @@ RINGS = ('aq', 'acq', 'aenq', 'tx_sq', 'tx_cq', 'rx_sq', 'rx_cq', 'mmio_resp')
 AUX = ('host', 'rss_get', 'rss_set', 'probe')
 
 CONTRACTS = {
+    'stage_queues': '''
+fn stage_queues<T, E, const N: usize>(
+    empty: impl Fn() -> T,
+    mut alloc: impl FnMut() -> Result<T, E>,
+    mut revoke: impl FnMut(T),
+) -> Result<([T; N], [T; N], [T; 8]), E> {
+    let mut tx = core::array::from_fn(|_| empty());
+    let mut rx = core::array::from_fn(|_| empty());
+    let mut rings = core::array::from_fn(|_| empty());
+    let mut filled = 0;
+    let mut failure = None;
+    for slot in tx.iter_mut().chain(&mut rx).chain(&mut rings) {
+        match alloc() {
+            Ok(frame) => {
+                *slot = frame;
+                filled += 1;
+            }
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = failure {
+        for frame in tx.into_iter().chain(rx).chain(rings).take(filled) {
+            revoke(frame);
+        }
+        return Err(err);
+    }
+    Ok((tx, rx, rings))
+}
+    ''',
+    'queue allocation callbacks': '''
+        let (tx_bufs, rx_bufs, [mmio_resp, aq, acq, aenq, tx_sq, tx_cq, rx_sq, rx_cq]) =
+            stage_queues(
+                PhysFrame::placeholder,
+                || Self::alloc(&info.pci),
+                |frame| Self::release_frame(&info.pci, frame),
+            )?;
+    ''',
     'AuxPages::begin_probe': '''
         fn begin_probe(&mut self, alloc: impl FnOnce() -> Option<T>) -> Result<&T, &'static str> {
             if self.probe.is_some() {
@@ -446,6 +486,14 @@ def check(source):
 
 
 def mutants():
+    yield 'filled += 1;', 'filled += 2;'
+    yield 'failure = Some(err);', 'drop(err);'
+    yield '.take(filled)', '.take(filled.saturating_sub(1))'
+    yield '.take(filled)', '.take(filled + 1)'
+    yield 'chain(rx).chain(rings).take(filled)', 'chain(rings).chain(rx).take(filled)'
+    yield 'revoke(frame);', 'drop(frame);'
+    yield 'Ok((tx, rx, rings))', 'Ok((rx, tx, rings))'
+    yield '|frame| Self::release_frame(&info.pci, frame)', 'drop'
     yield 'if self.probe.is_some() {', 'if false {'
     yield 'if self.probe.is_some() {', 'if self.probe.take().is_some() {'
     yield 'let count = stale_probe_verdict(admitted, refused, faults)?;', 'let count = faults;'
