@@ -2944,37 +2944,53 @@ mod proofs {
     }
 
     /// @proves_module:ena
-    /// One probe with no other auxiliary pages. Reset acknowledgement and
-    /// device observations are inputs, not hardware claims. A callback owns
-    /// the handle, but still needs revocation before reclaiming pinned memory.
+    /// Arbitrary host/RSS occupancy and two independent reset observations.
+    /// Role tags distinguish callback tokens even for equal payloads. This
+    /// checks transfer, not physical address uniqueness or DMA quiescence.
     #[kani::proof]
     #[kani::unwind(6)]
     fn prove_ena_probe_reset_transfer() {
         let id: u64 = kani::any();
-        let (revoked, owned, inflight, admitted, refused, faults, acked) = kani::any();
-        let mut pages = AuxPages::empty();
-        assert_eq!(pages.begin_probe(|| Some(id)), Ok(&id));
+        let peers: [Option<u64>; 3] = kani::any();
+        let (revoked, owned, inflight, admitted, refused, faults) = kani::any();
+        let mut pages = AuxPages {
+            host: peers[0].map(|v| (0usize, v)),
+            rss_get: peers[1].map(|v| (1, v)),
+            rss_set: peers[2].map(|v| (2, v)),
+            probe: None,
+        };
+        let mut expected = [pages.host, pages.rss_get, pages.rss_set, None];
+        let probe = (3, id);
+        assert_eq!(pages.begin_probe(|| Some(probe)), Ok(&probe));
         let direct = if revoked {
             finish_probe(&mut pages.probe, owned, inflight, admitted, refused, faults).ok()
         } else {
             None
         };
         let ready = revoked && admitted && refused && faults != 0 && !owned && inflight == 0;
-        assert_eq!(direct, ready.then_some((id, faults)));
+        assert_eq!(direct, ready.then_some((probe, faults)));
         if !ready {
             let mut allocated = false;
-            assert!(pages.begin_probe(|| { allocated = true; Some(!id) }).is_err());
+            assert!(pages.begin_probe(|| {
+                allocated = true;
+                Some((3, !id))
+            }).is_err());
             assert!(!allocated);
         }
-        let mut sent = None;
-        assert_eq!(pages.retire(acked, |page| {
-            assert!(sent.replace(page).is_none());
-        }), acked);
-        assert_eq!(sent, (acked && !ready).then_some(id));
-        assert_eq!(pages.probe, (!acked && !ready).then_some(id));
-        // Repeating the same decision cannot issue a second callback.
-        assert_eq!(pages.retire(acked, |_| panic!("duplicate probe callback")), acked);
-        assert_eq!(pages.probe, (!acked && !ready).then_some(id));
+        expected[3] = (!ready).then_some(probe);
+        assert_eq!([pages.host, pages.rss_get, pages.rss_set, pages.probe], expected);
+        let mut sent = [None; 4];
+        let mut reset = false;
+        for acked in kani::any::<[bool; 2]>() {
+            let result = pages.retire(acked, |page| {
+                assert!(sent[page.0].replace(page).is_none());
+            });
+            assert_eq!(result, acked);
+            reset |= acked;
+            assert_eq!(sent, if reset { expected } else { [None; 4] });
+            let held = [pages.host, pages.rss_get, pages.rss_set, pages.probe];
+            assert_eq!(held, if reset { [None; 4] } else { expected });
+        }
     }
 
     /// @proves_module:ena
