@@ -228,3 +228,40 @@ theorem starved : ∃ s : Nat → Cpu Unit, RecallTrace s ∧ ∀ k, held (s k).
   exact ⟨fun _ => ⟨.running,true,none⟩, ⟨fun _ => rfl, by simp, fun _ => .inl rfl⟩, fun _ => rfl⟩
 
 end RkProofs.LeaseSplit
+
+namespace RkProofs.LeaseSplit
+
+/-- Each local clock starts when its own recall becomes effective. The waiter
+    can poll CPUs at different times. Bounded read lag is an assumption, not
+    a consequence of Acquire, and this window excludes reuse of the slot. -/
+theorem observed_clear {N last B lag : Nat} (runs : Fin N → Nat → Cpu α)
+    (issue bound poll : Fin N → Nat) (observed : Fin N → Bool)
+    (valid : ∀ i, RecallTrace (runs i)) (fair : ∀ i, Responsive (runs i) (bound i))
+    (issued : ∀ i, issue i ≤ last) (bounded : ∀ i, bound i ≤ B)
+    (late : ∀ i, last + 3 * B + lag ≤ poll i)
+    (visible : ∀ i, ∃ r, poll i ≤ r + lag ∧ r ≤ poll i ∧
+      observed i = held (runs i (r - issue i)).phase) :
+    ∀ i, observed i = false := by
+  intro i
+  obtain ⟨r, fresh, _, sample⟩ := visible i
+  rw [sample]
+  have a := issued i
+  have b := bounded i
+  have c := late i
+  apply deadline (valid i) (fair i) 3 0 _ _ (by omega)
+  have ready := (valid i).ready
+  cases eq : (runs i 0).phase <;> simp [eq, remaining] at ready ⊢
+
+/-- At issue + 3 the actual slot can be clear but a one-step-old read
+    still sees HELD. Likewise counting from a peer issued one step earlier
+    leaves this CPU active even with a fresh read. -/
+theorem delayed_sample (issue : Nat) :
+    ∃ s : Nat → Cpu Unit, RecallTrace s ∧ Responsive s 1 ∧
+      held (s (issue + 3 - issue)).phase = false ∧
+      held (s (issue + 3 - 1 - issue)).phase = true := by
+  obtain ⟨s, v, f, early, done⟩ := tight
+  refine ⟨s, v, f, ?_, ?_⟩
+  · rwa [show issue + 3 - issue = 3 by omega]
+  · rwa [show issue + 3 - 1 - issue = 2 by omega]
+
+end RkProofs.LeaseSplit

@@ -727,6 +727,8 @@ import RkProofs.FormRecall
 #print axioms RkProofs.LeaseSplit.all_settled
 #print axioms RkProofs.LeaseSplit.tight
 #print axioms RkProofs.LeaseSplit.starved
+#print axioms RkProofs.LeaseSplit.observed_clear
+#print axioms RkProofs.LeaseSplit.delayed_sample
 #print axioms LeaseReentry.refused
 #print axioms LeaseRecordSpin.visible_unique
 #print axioms LeaseSpin.agreement
@@ -760,7 +762,8 @@ if out=$(sed 's/decide (c.phase = .publishing ∨ c.phase = .running)/pidLive c.
 fi
 grep -q 'case deposit' <<<"$out" || { echo "$out"; exit 1; }
 echo 'Lease split rejected PID-only linearization'
-for name in window_balance window_settled all_settled; do
+grep -Fx "'RkProofs.LeaseSplit.delayed_sample' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+for name in window_balance window_settled all_settled observed_clear; do
     grep -Fx "'RkProofs.LeaseSplit.$name' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
 done
 for name in three_changes tight starved; do
@@ -773,6 +776,9 @@ while IFS='|' read -r edit signature; do
     grep -Fq "$signature" <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Lease window rejected $edit"
 done <<'WINDOW'
+s/last + 3 \* B + lag/last + 3 * B/|omega could not prove the goal
+s/last + 3 \* B + lag/3 * B + lag/|omega could not prove the goal
+s/poll i ≤ r + lag/poll i ≤ r + lag + 1/|omega could not prove the goal
 s/then 0 else 1/then 1 else 1/|Type mismatch: After simplification
 s/\.clearing => 2/.clearing => 1/|omega could not prove the goal
 s/n ≤ 3/n ≤ 2/|omega could not prove the goal
