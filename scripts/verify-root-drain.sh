@@ -22,6 +22,10 @@ for clause in (
         raise SystemExit('review scheduler drain adapter: ' + clause)
 # Pin the successful rotation path. A missed lock is not a dispatch.
 turn_path = (
+    'if let Some((regs, pml4)) = lease::take(cpu) { hal::trap::set_ap_preempt_tick(AP_TICK, true); '
+    'let _ = hal::syscall::resume_user(&regs, pml4, super::handle_syscall); '
+    'let k = hal::tlb::kernel_root(); if k != 0 && paging::active_pml4() != k { paging::switch_pml4(k); } '
+    '// Off the leased root: a `reclaim` may free it now. lease::left(cpu); continue; }',
     'let mut dead = g.take().expect("current"); exit_cpu(&mut s, hal::percpu::cpu_id(), &mut dead);',
     'fn exit_cpu(s: &mut Sched, cpu: usize, dead: &mut ProcessContext) { '
     'if let Some(mark) = s.doom.get_mut(cpu) { root_drain::take_tick_kill(mark, Some(dead.pid)); } '
@@ -68,6 +72,9 @@ def rotates(text):
 if not rotates(s):
     raise SystemExit('review owner turn scheduling path')
 for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
+                 ('lease::left(cpu);', 'lease::left(0);'),
+                 ('paging::switch_pml4(k);', 'paging::switch_pml4(pml4);'),
+                 ('let k = hal::tlb::kernel_root();', 'lease::left(cpu); let k = hal::tlb::kernel_root();'),
                  ('exit_cpu(&mut s, hal::percpu::cpu_id(), &mut dead)', 'off_cpu(&mut s, &mut dead)'),
                  ('take_tick_kill(mark, Some(dead.pid))', 'take_tick_kill(mark, None)'),
                  ('!preempt && s.doom[cpu] == Some(pid)', 'false'),
@@ -82,7 +89,7 @@ for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
                  ('owner_turn: false, tid: proc.active_tid,', 'owner_turn: true, tid: proc.active_tid,')]:
     if rotates(s.replace(old, new)):
         raise SystemExit('missed owner rotation mutation: ' + new)
-print('Owner turn: rejected 13 scheduler mutations')
+print('Owner turn: rejected 16 scheduler mutations')
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
 admission = ('let session = match tasks::begin_session(&mut parent) { Ok(session) => session, '
@@ -256,7 +263,11 @@ for text, clause in (
     (lease, 'pub(crate) fn fault(regs: &UserRegs) -> bool { let cpu = hal::percpu::cpu_id(); // Only the owner can resolve this fault; do not lend the image again. if !merge(cpu, *regs, true) { return false; } MERGED_FAULT.fetch_add(1, Ordering::Relaxed); at(&MERGED_IN_TRAP, cpu).store(true, Ordering::Release); true }'),
     (lease, 'flags.get(cpu).is_some_and(|flag| flag.swap(false, Ordering::AcqRel))'),
     (lease, 'if consume_trap_merge(&MERGED_IN_TRAP, cpu) { return true; }'),
-    (lease, 'let Some(lease) = LEASE.get(cpu) else { return }; let held = lease.held.load(Ordering::Acquire); let kernel = hal::tlb::kernel_root(); let current = hal::paging::active_pml4(); assert!( super::root_drain::departed(lease.leased(), held, kernel, current), "unsafe lease departure" ); lease.left();'),
+    (lease, 'pub(super) fn left(cpu: usize) { let Some(lease) = LEASE.get(cpu) else { return }; '
+            'assert!(try_depart(lease, hal::tlb::kernel_root, hal::paging::active_pml4), "unsafe lease departure"); }'),
+    (lease, 'fn try_depart(lease: &Lease, kernel: impl FnOnce() -> u64, current: impl FnOnce() -> u64) -> bool { '
+            'let held = lease.held.load(Ordering::Acquire); let kernel = kernel(); let current = current(); '
+            'if !super::root_drain::departed(lease.leased(), held, kernel, current) { return false; } lease.left(); true }'),
     (lease, 'at(&LEASE, c).finish(); if let Some(h) = at(&SLOT, c).lock().take() {'),
     (handshake, 'self.held.store(pml4, Ordering::Release); self.pid.store(pid, Ordering::Release);'),
     (handshake, 'pub fn leased(&self) -> u64 { self.pid.load(Ordering::Acquire) }'),

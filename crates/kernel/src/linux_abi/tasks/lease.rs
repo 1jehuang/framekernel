@@ -384,14 +384,36 @@ fn finish_return(rq: &mut RunQueue, cpu: usize, pid: i64, tid: u64, parked: bool
 /// This CPU is back on the kernel root after a lease (`ap_dispatch`).
 pub(super) fn left(cpu: usize) {
     let Some(lease) = LEASE.get(cpu) else { return };
+    assert!(try_depart(lease, hal::tlb::kernel_root, hal::paging::active_pml4), "unsafe lease departure");
+}
+
+fn try_depart(lease: &Lease, kernel: impl FnOnce() -> u64, current: impl FnOnce() -> u64) -> bool {
     let held = lease.held.load(Ordering::Acquire);
-    let kernel = hal::tlb::kernel_root();
-    let current = hal::paging::active_pml4();
-    assert!(
-        super::root_drain::departed(lease.leased(), held, kernel, current),
-        "unsafe lease departure"
-    );
+    let kernel = kernel();
+    let current = current();
+    if !super::root_drain::departed(lease.leased(), held, kernel, current) {
+        return false;
+    }
     lease.left();
+    true
+}
+
+// One serialized dispatch return. The HAL samples are symbolic, not a CR3 proof.
+#[cfg(kani)]
+#[kani::proof]
+fn prove_departure_preserves_refusal() {
+    let (pid, held, owner, want, kernel, current): (u64, u64, u64, bool, u64, u64) = kani::any();
+    let lease = Lease::new();
+    lease.publish(owner, held);
+    lease.pid.store(pid, Ordering::Release);
+    lease.want.store(want, Ordering::Release);
+    let accepted = try_depart(&lease, || kernel, || current);
+    let safe = pid == 0 && held != 0 && current != held && kernel != 0 && current == kernel;
+    assert_eq!(accepted, safe);
+    assert_eq!(lease.held.load(Ordering::Acquire), if safe { 0 } else { held });
+    assert_eq!(lease.leased(), pid);
+    assert_eq!(lease.held_pid.load(Ordering::Acquire), owner);
+    assert_eq!(lease.want.load(Ordering::Acquire), want);
 }
 
 /// Take every lease of `pid` in address space `pml4` back from the CPUs
