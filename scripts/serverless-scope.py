@@ -67,6 +67,29 @@ def fingerprint(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def nonblocking(name, flags):
+    return os.open(name, flags | os.O_NONBLOCK)
+
+
+def read_evidence(path, limit):
+    # Pins and worksheets are persisted records, never live streams. Bound
+    # the read even if the file grows between stat and open.
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('expected regular scope evidence')
+    stamp = fingerprint(info)
+    with open(path, 'rb', opener=nonblocking) as stream:
+        if fingerprint(os.fstat(stream.fileno())) != stamp:
+            raise ValueError('scope evidence changed before reading')
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError('scope evidence exceeds size limit or differs from scope pin')
+        if (len(data) != info.st_size or fingerprint(os.fstat(stream.fileno())) != stamp
+                or fingerprint(path.stat()) != stamp):
+            raise ValueError('scope evidence changed during read')
+    return data
+
+
 def digest(stream):
     if not os.fstat(stream.fileno()).st_size:
         raise ValueError(f'empty input: {stream.name}')
@@ -84,9 +107,6 @@ def record(efi, rootfs, hardware, stage):
     # Hold all three inodes across measurement. This catches ordinary staging
     # races, not a hostile filesystem or changes after the final observation.
     with ExitStack() as stack:
-        def nonblocking(name, flags):
-            return os.open(name, flags | os.O_NONBLOCK)
-
         streams = [stack.enter_context(open(path, 'rb', opener=nonblocking)) for path in inputs]
 
         def check_inputs():
@@ -216,7 +236,7 @@ def main():
     if args.action == 'prepare':
         with args.record.open('xb') as out:
             out.write(encoded)
-    elif args.record.read_bytes() != encoded:
+    elif read_evidence(args.record, len(encoded)) != encoded:
         raise ValueError('candidate or inputs differ from scope pin')
     if args.action in ('template', 'review'):
         if not args.review or args.review.resolve().is_relative_to(ROOT):
@@ -227,7 +247,9 @@ def main():
                 json.dump(template, out, indent=2)
                 out.write('\n')
         else:
-            check_review(json.loads(args.review.read_text(), object_pairs_hook=unique_keys), template)
+            # The worksheet references external evidence, not embedded logs.
+            review = read_evidence(args.review, 1024 * 1024).decode('utf-8')
+            check_review(json.loads(review, object_pairs_hook=unique_keys), template)
             print('Unsigned review fields consistent. Verify evidence and identities independently.')
     print('Scope identity only. Admission CLOSED. Separate approvals and evidence required.')
 

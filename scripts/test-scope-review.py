@@ -2,14 +2,37 @@
 from copy import deepcopy
 from itertools import product
 import json
+import os
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
+from unittest.mock import patch
 
 scope = runpy.run_path(str(Path(__file__).with_name('serverless-scope.py')))
 
 
 class Review(unittest.TestCase):
+    def test_evidence_snapshot(self):
+        read = scope['read_evidence']
+        with tempfile.TemporaryDirectory(dir=os.getenv('JCODE_SCRATCH_DIR')) as tmp:
+            path = Path(tmp) / 'review'
+            path.write_bytes(b'abc')
+            self.assertEqual(read(path, 3), b'abc')
+            with self.assertRaisesRegex(ValueError, 'size limit'):
+                read(path, 2)
+            replacement = path.with_name('replacement')
+            replacement.write_bytes(b'abc')
+            real_stat = Path.stat
+
+            def swap(p):
+                original = real_stat(p)
+                replacement.replace(p)
+                return original
+
+            with patch.object(Path, 'stat', swap), self.assertRaisesRegex(ValueError, 'changed before'):
+                read(path, 3)
+
     def setUp(self):
         self.template = scope['worksheet'](b'synthetic pin')
         self.data = deepcopy(self.template)

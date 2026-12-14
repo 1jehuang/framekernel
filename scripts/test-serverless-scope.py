@@ -29,10 +29,10 @@ class Scope(unittest.TestCase):
             efi.write_bytes(b'fixture')
             hw.write_bytes(b'configuration')
 
-            def run(action, error='', stage='operator', *, record=pin, image=rootfs, hardware=hw):
+            def run(action, error='', stage='operator', *, record=pin, image=rootfs, hardware=hw, review=base / 'review.json'):
                 result = subprocess.run([sys.executable, 'scripts/serverless-scope.py', action,
-                    '--stage', stage, '--efi', efi, '--rootfs', image, '--hardware', hardware, '--record', record, '--review', base / 'review.json'],
-                    cwd=repo, text=True, capture_output=True)
+                    '--stage', stage, '--efi', efi, '--rootfs', image, '--hardware', hardware, '--record', record, '--review', review],
+                    cwd=repo, text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, int(bool(error)), result.stderr)
                 self.assertIn(error, result.stderr)
                 if not error:
@@ -94,6 +94,10 @@ class Scope(unittest.TestCase):
             run('check', 'raw candidate mismatch')
             tracked.chmod(0o644)
             run('check')
+            fifo = base / 'evidence.fifo'
+            os.mkfifo(fifo)
+            run('check', 'regular', record=fifo)
+            run('review', 'regular', review=fifo)
             run('template')
             run('template', 'File exists')
             run('review', 'incomplete review')
