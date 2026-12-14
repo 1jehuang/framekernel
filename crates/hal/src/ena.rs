@@ -885,11 +885,12 @@ fn reset_sequence<T>(
     mut drive: impl FnMut(&mut T, u32),
     mut read: impl FnMut(&mut T) -> u32,
     limit: u32,
-) -> bool {
+) -> Result<(), &'static str> {
     drive(dev, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
     let started = poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, true, limit);
     drive(dev, 0);
-    started.is_ok() && poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, false, limit).is_ok()
+    started?;
+    poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, false, limit)
 }
 
 // One external ENA is supported per boot. Even a failed IOMMU attach or
@@ -1105,6 +1106,7 @@ impl Ena {
             |nic| nic.rd(REG_DEV_STS),
             200_000,
         )
+        .is_ok()
     }
 }
 
@@ -1390,12 +1392,18 @@ impl Ena {
         if slots::status_match(nic.rd(REG_DEV_STS), DEV_STS_READY, true) != Some(true) {
             return Err("ENA device not ready before reset");
         }
-        nic.wr(REG_DEV_CTL, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
-        nic.wr(REG_MMIO_RESP_LO, nic.mmio_resp.addr() as u32);
-        nic.wr(REG_MMIO_RESP_HI, (nic.mmio_resp.addr() >> 32) as u32);
-        nic.wait_sts(DEV_STS_RESET_IN_PROGRESS, true)?;
-        nic.wr(REG_DEV_CTL, 0);
-        nic.wait_sts(DEV_STS_RESET_IN_PROGRESS, false)?;
+        reset_sequence(
+            &mut nic,
+            |dev, value| {
+                dev.wr(REG_DEV_CTL, value);
+                if value != 0 {
+                    dev.wr(REG_MMIO_RESP_LO, dev.mmio_resp.addr() as u32);
+                    dev.wr(REG_MMIO_RESP_HI, (dev.mmio_resp.addr() >> 32) as u32);
+                }
+            },
+            |dev| dev.rd(REG_DEV_STS),
+            200_000,
+        )?;
         nic.wait_sts(DEV_STS_READY, true)?;
 
         // Admin queues (ena_com_admin_init) and AENQ.
@@ -2021,7 +2029,7 @@ mod tests {
                 },
                 2,
             );
-            assert_eq!((ok, state), (expected, (consumed, 2)));
+            assert_eq!((ok.is_ok(), state), (expected, (consumed, 2)));
         }
     }
 
@@ -2951,6 +2959,52 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    // Independent two-sample oracle for each phase, including zero budget.
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn prove_ena_reset_sequence() {
+        let samples: [[u32; 2]; 2] = kani::any();
+        let limit: u32 = kani::any();
+        kani::assume(limit <= 2);
+        let mut trace = (0usize, [0usize; 2]);
+        let result = reset_sequence(
+            &mut trace,
+            |t, value| {
+                assert!(t.0 < 2 && value == if t.0 == 0 { 1 } else { 0 });
+                t.0 += 1;
+            },
+            |t| {
+                let phase = t.0 - 1;
+                let index = t.1[phase];
+                t.1[phase] += 1;
+                samples[phase][index]
+            },
+            limit,
+        );
+        assert!(trace.0 == 2);
+        let mut counts = [0usize; 2];
+        let mut expected = Ok(());
+        for phase in 0..2 {
+            if expected.is_err() {
+                break;
+            }
+            expected = Err("ENA device status timeout");
+            for i in 0..limit as usize {
+                counts[phase] += 1;
+                let status = samples[phase][i];
+                if status == u32::MAX {
+                    expected = Err("ENA device status unavailable");
+                    break;
+                }
+                if (status & 8 != 0) == (phase == 0) {
+                    expected = Ok(());
+                    break;
+                }
+            }
+        }
+        assert!(trace.1 == counts && result == expected);
+    }
 
     /// Two buffers per direction plus all eight ring slots. Tags identify
     /// individual transfers independently of the symbolic allocator error.

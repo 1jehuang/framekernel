@@ -359,12 +359,26 @@ fn poll_status(
     mut drive: impl FnMut(&mut T, u32),
     mut read: impl FnMut(&mut T) -> u32,
     limit: u32,
-) -> bool {
+) -> Result<(), &'static str> {
     drive(dev, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
     let started = poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, true, limit);
     drive(dev, 0);
-    started.is_ok() && poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, false, limit).is_ok()
+    started?;
+    poll_status(|| read(dev), DEV_STS_RESET_IN_PROGRESS, false, limit)
 }''',
+    'init reset': '''        reset_sequence(
+            &mut nic,
+            |dev, value| {
+                dev.wr(REG_DEV_CTL, value);
+                if value != 0 {
+                    dev.wr(REG_MMIO_RESP_LO, dev.mmio_resp.addr() as u32);
+                    dev.wr(REG_MMIO_RESP_HI, (dev.mmio_resp.addr() >> 32) as u32);
+                }
+            },
+            |dev| dev.rd(REG_DEV_STS),
+            200_000,
+        )?;
+        nic.wait_sts(DEV_STS_READY, true)?;''',
     'reset_device': '''fn reset_device(&mut self) -> bool {
         reset_sequence(
             self,
@@ -372,6 +386,7 @@ fn poll_status(
             |nic| nic.rd(REG_DEV_STS),
             200_000,
         )
+        .is_ok()
     }''',
     'Ena::drop': BARE + '''
         impl Drop for Ena {
@@ -544,7 +559,10 @@ def mutants():
     yield 'poll_faults_for(&self.dev, addr, false)', 'poll_faults_for(&self.dev, addr, true)'
     yield 'own_test(&self.tx_owned, slot),', 'false,'
     yield '            self.tx_inflight,', '            0,'
-    yield 'started.is_ok() && poll_status', 'started.is_ok() || poll_status'
+    yield 'started?;', ''
+    yield 'dev.wr(REG_DEV_CTL, value);', 'dev.wr(REG_DEV_CTL, 0);'
+    yield '|dev| dev.rd(REG_DEV_STS)', '|dev| dev.rd(REG_DEV_CTL)'
+    yield 'nic.wait_sts(DEV_STS_READY, true)?;', ''
     yield 'None => Err("ENA device status unavailable")', 'None => Ok(())'
     yield 'Some(false) => Err("ENA device status timeout")', 'Some(false) => Ok(())'
     yield 'slots::poll(&mut read, mask, set, limit)', 'slots::poll(&mut read, mask, !set, limit)'

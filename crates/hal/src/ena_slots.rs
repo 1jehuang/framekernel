@@ -78,6 +78,7 @@ pub(crate) fn poll<S: StatusSource>(s: &mut S, mask: u32, set: bool, limit: u32)
         }
         n += 1;
         #[cfg(not(verus_keep_ghost))]
+        #[cfg(not(kani))] // Kani does not model the x86 PAUSE hint.
         core::hint::spin_loop();
     }
     Some(false)

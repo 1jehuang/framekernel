@@ -33,6 +33,7 @@ HAL=(
   pci::proofs::prove_msix_unmask_preserves_enable
   ena::proofs::prove_ena_endpoint_snapshot
   ena::proofs::prove_ena_stage_prefix
+  ena::proofs::prove_ena_reset_sequence
   ena::proofs::prove_ena_probe_release
   ena::proofs::prove_ena_probe_reset_transfer
   proofs::kani_proofs::prove_ena_probe_rejects_non_ena_devices
