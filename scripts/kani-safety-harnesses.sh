@@ -27,6 +27,7 @@ HAL=(
   prove_msix_enable_only_sets_enable_and_mask
   prove_msix_unmask_preserves_enable
   prove_ena_endpoint_snapshot
+  prove_ena_probe_release
   prove_ena_probe_rejects_non_ena_devices
   prove_seed_wipe_preserves_guards
   idle_timer::cost_proofs::cost_bsp_idle_zero_ticks_deadline_met

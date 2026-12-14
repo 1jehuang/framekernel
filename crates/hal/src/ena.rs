@@ -1870,14 +1870,16 @@ impl Ena {
         }
         // A fault is not a TX completion. If the descriptor remains live,
         // a later grant for this address could make it reachable again.
-        let f = slots::take_drained_probe(
+        let (f, count) = finish_probe(
             &mut self.aux_pages.probe,
             own_test(&self.tx_owned, slot),
             self.tx_inflight,
-        )
-        .ok_or("ENA stale probe: TX not drained; revoked frame retained")?;
+            was,
+            refused,
+            faults,
+        )?;
         crate::mm::dealloc_frame(f);
-        stale_probe_verdict(was, refused, faults)
+        Ok(count)
     }
 }
 
@@ -1929,6 +1931,22 @@ impl Ena {
 /// revoked frame) for the bytes past the header; fits one 2 KiB TX buffer.
 pub const STALE_PROBE_LEN: usize = 1024;
 const _: () = assert!(STALE_PROBE_LEN > LLQ_MAX_HEADER && STALE_PROBE_LEN <= BUF_SIZE);
+
+/// Keep the original handle for reset-gated cleanup if either the probe
+/// evidence or the independent TX drain check is incomplete.
+fn finish_probe<T>(
+    frame: &mut Option<T>,
+    owned: bool,
+    inflight: usize,
+    admitted: bool,
+    refused: bool,
+    faults: usize,
+) -> Result<(T, usize), &'static str> {
+    let count = stale_probe_verdict(admitted, refused, faults)?;
+    let f = slots::take_drained_probe(frame, owned, inflight)
+        .ok_or("ENA stale probe: TX not drained; revoked frame retained")?;
+    Ok((f, count))
+}
 
 /// Verdict of the P0.6 ENA stale-DMA probe: the frame was admitted while
 /// granted, refused by the descriptor gate after revocation, and the forced
@@ -2332,6 +2350,17 @@ mod tests {
         assert!(reap_tx_batch(&mut head, &mut owned, &mut inflight, |_| c));
         assert_eq!(slots::take_drained_probe(&mut probe, own_test(&owned, 7), inflight), Some(99));
         assert!(!reap_tx_batch(&mut head, &mut owned, &mut inflight, |_| panic!()));
+    }
+
+    #[test]
+    fn missing_probe_fault_keeps_frame_until_reset() {
+        let mut pages = AuxPages::empty();
+        assert_eq!(pages.begin_probe(|| Some(42)), Ok(&42));
+        assert!(finish_probe(&mut pages.probe, false, 0, true, true, 0).is_err());
+        assert!(pages.begin_probe(|| panic!("replaced probe")).is_err());
+        let mut released = None;
+        assert!(pages.retire(true, |id| released = Some(id)));
+        assert_eq!(released, Some(42));
     }
 
     #[test]
@@ -2912,6 +2941,22 @@ mod proofs {
             && (class >> 8) as u8 == dev.prog_if && ((header >> 16) as u8 & 127) == 0
             && cmd != u32::MAX && cmd & 2 != 0 && base == Some(dev.bar0) && dev.bar0 & 15 == 0
             && dev.bar0 <= (255u64 << 39) - 0x4000);
+    }
+
+    /// @proves_module:ena
+    #[kani::proof]
+    fn prove_ena_probe_release() {
+        let original: Option<u64> = kani::any();
+        let mut frame = original;
+        let (owned, inflight, admitted, refused, faults) = kani::any();
+        let got = finish_probe(&mut frame, owned, inflight, admitted, refused, faults).ok();
+        if admitted && refused && faults != 0 && !owned && inflight == 0 {
+            assert_eq!(got, original.map(|id| (id, faults)));
+            assert!(frame.is_none());
+        } else {
+            assert!(got.is_none());
+            assert_eq!(frame, original);
+        }
     }
 
     /// @proves_module:ena

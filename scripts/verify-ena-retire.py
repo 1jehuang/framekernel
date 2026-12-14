@@ -212,6 +212,19 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
         self.wr(self.tx_cq_head_db as usize, self.tx_cq_head.counter as u32);
     }
 }''',
+    'finish_probe': '''fn finish_probe<T>(
+    frame: &mut Option<T>,
+    owned: bool,
+    inflight: usize,
+    admitted: bool,
+    refused: bool,
+    faults: usize,
+) -> Result<(T, usize), &'static str> {
+    let count = stale_probe_verdict(admitted, refused, faults)?;
+    let f = slots::take_drained_probe(frame, owned, inflight)
+        .ok_or("ENA stale probe: TX not drained; revoked frame retained")?;
+    Ok((f, count))
+}''',
     'stale_dma_probe': '''pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
     let f = self.aux_pages.begin_probe(crate::mm::alloc_frame)?;
     let addr = f.addr();
@@ -264,14 +277,16 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
         }
         core::hint::spin_loop();
     }
-    let f = slots::take_drained_probe(
+    let (f, count) = finish_probe(
         &mut self.aux_pages.probe,
         own_test(&self.tx_owned, slot),
         self.tx_inflight,
-    )
-    .ok_or("ENA stale probe: TX not drained; revoked frame retained")?;
+        was,
+        refused,
+        faults,
+    )?;
     crate::mm::dealloc_frame(f);
-    stale_probe_verdict(was, refused, faults)
+    Ok(count)
 }''',
     'poll_status': '''impl<F: FnMut() -> u32> slots::StatusSource for F {
     fn sample(&mut self) -> u32 {
@@ -423,6 +438,8 @@ def check(source):
 
 
 def mutants():
+    yield 'let count = stale_probe_verdict(admitted, refused, faults)?;', 'let count = faults;'
+    yield 'slots::take_drained_probe(frame, owned, inflight)', 'slots::take_drained_probe(frame, false, 0)'
     yield 'if !slots::separate_doorbells([', 'if false && !slots::separate_doorbells(['
     yield 'nic.rx_cq_unmask,\n        ])', '0,\n        ])'
     yield 'nic.rx_cq_head_db,\n            nic.tx_cq_unmask', '0,\n            nic.tx_cq_unmask'
