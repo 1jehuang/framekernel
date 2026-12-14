@@ -64,19 +64,36 @@ R="$attempt/receipt.txt"
 # the public path with a non-green marker before doing any work for this run.
 current="$base/$SHORT.txt"
 if [[ -f $current ]]; then cp "$current" "$attempt/previous.txt" || exit 2; fi
+snapshot() {
+  printf '%s\n' "${lines[@]}" >"$attempt/current.tmp" || exit 2
+  if ! cmp -s "$attempt/current.tmp" "$R"; then
+    echo 'release-gate: receipt differs from recorded attempt; refusing publication' >&2
+    exit 2
+  fi
+}
 publish() {
-  cp "$R" "$attempt/current.tmp" && mv -fT "$attempt/current.tmp" "$current" || exit 2
+  snapshot
+  mv -fT "$attempt/current.tmp" "$current" || exit 2
 }
 tree=$(git rev-parse "$REV^{tree}") || exit 2
-printf 'rev %s\ntree %s\ndate %s\nattempt %s\n' "$REV" "$tree" "$(date -u +%FT%TZ)" "${attempt##*/}" >"$R" || exit 2
+stamp=$(date -u +%FT%TZ) || exit 2
+lines=("rev $REV" "tree $tree" "date $stamp" "attempt ${attempt##*/}")
+printf '%s\n' "${lines[@]}" >"$R" || exit 2
 publish
+
+# Keep a parent-side record: a later check must not accidentally overwrite
+# an earlier failure or change the identity of the tree being certified.
+record() {
+  lines+=("$1 rc=$2")
+  printf '%s rc=%s\n' "$1" "$2" >>"$R" || exit 2
+}
 
 gate() { # name, dir, cmd...
   local name=$1 dir=$2; shift 2
   local log="$attempt/$name.log" rc
   echo "release-gate: running $name"
   (cd "$dir" && "$@") >"$log" 2>&1; rc=$?
-  echo "$name rc=$rc" >>"$R" || exit 2
+  record "$name" "$rc"
   [[ $rc == 0 ]] || { tail -n 15 "$log"; echo "release-gate: $name rc=$rc (log $log)"; }
 }
 
@@ -100,17 +117,22 @@ local_gate syscall-panics python3 scripts/lint-syscall-panics.py
 local_gate check-proof-wiring python3 scripts/check-proof-wiring.py
 local_gate run-qemu ./scripts/run-qemu.sh
 if [[ ${RELEASE_GATE_SKIP_CLOUD:-0} == 1 ]]; then
-  printf 'verify-verus rc=skipped\nkani-safety rc=skipped\n' >>"$R" || exit 2
+  record verify-verus skipped
+  record kani-safety skipped
 else
   gate verify-verus "$ROOT" env RK_NO_LAUNCH=1 scripts/cloud-qemu.sh --mem64 --rev "$REV" scripts/verify-verus.sh
   gate kani-safety "$ROOT" env RK_NO_LAUNCH=1 RK_IMAGE=rk-kani scripts/cloud-qemu.sh --mem64 --rev "$REV" scripts/kani-safety-harnesses.sh
 fi
 
-if verdict "$R"; then
-  echo "verdict GREEN" >>"$R" || exit 2
-  publish
-  echo "release-gate: GREEN $REV (receipt $R)"; exit 0
+snapshot
+if verdict "$attempt/current.tmp"; then
+  color=GREEN
+  status=0
+else
+  color=RED
+  status=1
 fi
-echo "verdict RED" >>"$R" || exit 2
+lines+=("verdict $color")
+echo "verdict $color" >>"$R" || exit 2
 publish
-echo "release-gate: RED $REV (receipt $R)"; exit 1
+echo "release-gate: $color $REV (receipt $R)"; exit "$status"

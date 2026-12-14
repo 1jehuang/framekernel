@@ -205,6 +205,35 @@ class Attempts(unittest.TestCase):
                     self.assertIn('run-qemu rc=0\n', receipt)
                     self.assertEqual((attempt / 'run-qemu.log').read_bytes(), b'fixture-boot\n')
 
+            # The public header identifies the live attempt, not a prior run.
+            (scripts / 'cloud-qemu.sh').write_text('''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+if sys.argv[-1] == 'scripts/kani-safety-harnesses.sh':
+    base = Path(os.environ['FIXTURE_BASE'])
+    header = (base / (sys.argv[3][:12] + '.txt')).read_text()
+    attempt = dict(line.split() for line in header.splitlines())['attempt']
+    receipt = base / attempt / 'receipt.txt'
+    original = receipt.read_text()
+    old, new = os.environ['FIXTURE_OLD'], os.environ['FIXTURE_NEW']
+    assert original.count(old) == 1
+    receipt.write_text(original.replace(old, new))
+    (base / 'altered').write_text(attempt)
+''')
+            for lint, old, new in ((1, 'syscall-panics rc=1', 'syscall-panics rc=0'),
+                                   (0, f'tree {tree}', f'tree {other}')):
+                with self.subTest(altered=old):
+                    env = dict(os.environ, TMPDIR=tmp, RELEASE_GATE_SKIP_CLOUD='0',
+                               FIXTURE_BASE=str(base), FIXTURE_LINT=str(lint),
+                               FIXTURE_OLD=old, FIXTURE_NEW=new)
+                    result = subprocess.run(['scripts/release-gate.sh'], cwd=repo,
+                        env=env, text=True, capture_output=True)
+                    public = current.read_text()
+                    self.assertIn(f"attempt {(base / 'altered').read_text()}\n", public)
+                    (base / 'altered').unlink()
+                    self.assertNotEqual(result.returncode, 0, result)
+                    self.assertNotIn('verdict GREEN', public)
+
 
 if __name__ == '__main__':
     unittest.main()
