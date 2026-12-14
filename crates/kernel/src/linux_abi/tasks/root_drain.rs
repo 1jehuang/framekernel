@@ -48,12 +48,12 @@ pub(super) fn pid_word(pid: i64) -> u64 {
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures match r {
-        Some(t) => root == Some(pid) && !draining && epoch != 0 && identity(t) == (pid, epoch),
-        None => root != Some(pid) || draining || epoch == 0,
+        Some(t) => root == Some(pid) && !draining && epoch != 0 && epoch < u64::MAX && identity(t) == (pid, epoch),
+        None => root != Some(pid) || draining || epoch == 0 || epoch == u64::MAX,
     },
 ))]
 pub(super) fn issue(root: Option<i64>, epoch: u64, draining: bool, pid: i64) -> Option<Ticket> {
-    if draining || epoch == 0 {
+    if draining || epoch == 0 || epoch == u64::MAX {
         return None;
     }
     match root {
@@ -64,11 +64,11 @@ pub(super) fn issue(root: Option<i64>, epoch: u64, draining: bool, pid: i64) -> 
 
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == (draining && epoch != 0 && identity(ticket) == (root.unwrap(), epoch) && root is Some),
+    ensures r == (draining && epoch != 0 && epoch < u64::MAX && identity(ticket) == (root.unwrap(), epoch) && root is Some),
 ))]
 pub(super) fn accepts(root: Option<i64>, epoch: u64, draining: bool, ticket: Ticket) -> bool {
     match root {
-        Some(owner) => draining && epoch != 0 && epoch == ticket.epoch && owner == ticket.pid,
+        Some(owner) => draining && epoch != 0 && epoch < u64::MAX && epoch == ticket.epoch && owner == ticket.pid,
         None => false,
     }
 }
@@ -191,6 +191,18 @@ pub(super) fn paired_words(
 #[cfg(test)]
 mod tests {
     use super::owns_completion;
+
+    #[test]
+    fn drain_tickets_use_only_allocatable_epochs() {
+        let pid = 7;
+        for epoch in [0, 1, u64::MAX - 1, u64::MAX] {
+            let valid = super::next_serial(epoch).is_some();
+            assert_eq!(super::issue(Some(pid), epoch, false, pid).is_some(), valid);
+            // Exercise completion independently, including malformed tickets.
+            let ticket = super::Ticket { pid, epoch };
+            assert_eq!(super::accepts(Some(pid), epoch, true, ticket), valid);
+        }
+    }
 
     #[test]
     fn paired_arguments_preserve_identity_and_verdict() {

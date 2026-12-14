@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if draining \|\| epoch == 0 \|\| epoch == u64::MAX {|if draining \|\| epoch == 0 {|drain issues exhausted epoch"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|epoch < u64::MAX && epoch == ticket.epoch|epoch == ticket.epoch|drain accepts exhausted epoch"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|let entry = xs.get(i)?;|let entry = xs.get(0)?;|checked lease lookup always consults first record"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|let Some(e) = xs.get(n)|let Some(e) = xs.get(0)|checked admission always consults first record"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|process & !next != 0|false|leased mask ignores process delivery"

@@ -19,7 +19,12 @@ theorem monotone (n : Nat) (events : List Bool) : n ≤ events.foldl advance n :
     cases e <;> simp [advance] <;> split <;> omega
 
 def accepts (owner pid : Int) (epoch ticket : Nat) (draining : Bool) : Prop :=
-  draining = true ∧ epoch ≠ 0 ∧ epoch = ticket ∧ owner = pid
+  draining = true ∧ epoch ≠ 0 ∧ epoch < cap ∧ epoch = ticket ∧ owner = pid
+
+theorem allocatable (owner pid : Int) (epoch ticket : Nat) (draining : Bool)
+    (accepted : accepts owner pid epoch ticket draining) : issue epoch = some ticket := by
+  obtain ⟨_, nz, bound, rfl, _⟩ := accepted
+  simp [issue, Nat.pos_of_ne_zero nz, bound]
 
 /-- Even a new drain for the same PID cannot consume an earlier ticket. -/
 theorem stale (n old fresh : Nat) (pid : Int) (events : List Bool)

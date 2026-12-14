@@ -249,6 +249,12 @@ grep -q 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Lease migration: rejected drop on miss'
 model=RkProofs/RootDrain.lean
 lean -DwarningAsError=true "$model"
+if out=$(sed 's/epoch < cap ∧/epoch ≤ cap ∧/' "$model" | lean --stdin 2>&1); then
+    echo 'exhausted ticket survived' >&2
+    exit 1
+fi
+grep -Fq '⊢ epoch < cap' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Root drain: rejected exhausted ticket'
 if out=$(sed 's/then n + 1 else n/then n else n/' "$model" | lean --stdin 2>&1); then
     echo 'reissued epoch survived' >&2
     exit 1
