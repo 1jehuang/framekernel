@@ -307,6 +307,65 @@ mod tests {
         check(Mut::default());
     }
 
+    // Begin after ordinary restoration releases SCHED. A request can still
+    // observe HELD, even after PID clears. Join replaces the wait loop; the
+    // reclaimer retains exclusive publication rights until finish.
+    fn late_request(clear_on_departure: bool, skip_finish: bool) {
+        let _guard = crate::shuttle_serial();
+        shuttle::check_dfs(
+            move || {
+                let lease = Arc::new(Lease::new());
+                lease.publish(PID, ROOT);
+                let mut request = None;
+                let result = lease.merge_step(
+                    || unreachable!(),
+                    || {
+                        let peer = lease.clone();
+                        request = Some(thread::spawn(move || peer.request(ROOT, PID)));
+                        true
+                    },
+                );
+                assert_eq!(result, Merge::Locked);
+                assert_eq!(lease.leased(), 0);
+                lease.left();
+                if clear_on_departure {
+                    lease.want.store(false, SeqCst);
+                }
+                let requested = request.unwrap().join().unwrap();
+                assert!(lease.settled(ROOT));
+                assert_eq!(lease.want.load(SeqCst), requested, "late request lost");
+                if requested && !skip_finish {
+                    lease.finish();
+                }
+                lease.publish(PID, ROOT);
+                assert_eq!(
+                    lease.merge_step(|| {}, || true),
+                    Merge::Locked,
+                    "stale request reused"
+                );
+                lease.left();
+            },
+            None,
+        );
+    }
+
+    #[test]
+    fn late_request_before_same_key_reuse() {
+        late_request(false, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "late request lost")]
+    fn mutant_departure_clears_request() {
+        late_request(true, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "stale request reused")]
+    fn mutant_skip_late_finish() {
+        late_request(false, true);
+    }
+
     #[test]
     #[should_panic(expected = "missing lease record")]
     fn mutant_publish_without_record() {
