@@ -2952,6 +2952,36 @@ mod tests {
 mod proofs {
     use super::*;
 
+    /// Two buffers per direction plus all eight ring slots. Tags identify
+    /// individual transfers independently of the symbolic allocator error.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_ena_stage_prefix() {
+        let fail: u8 = kani::any();
+        let error: u16 = kani::any();
+        let mut attempts = 0u8;
+        let mut returned = 0u8;
+        let result = stage_queues::<_, _, 2>(
+            || u8::MAX,
+            || {
+                let tag = attempts;
+                attempts += 1;
+                if tag == fail { Err(error) } else { Ok(tag) }
+            },
+            |tag| {
+                assert!(tag == returned && tag < fail);
+                returned += 1;
+            },
+        );
+        if fail < 12 {
+            assert!(attempts == fail + 1 && returned == fail);
+            assert!(result == Err(error));
+        } else {
+            assert!(attempts == 12 && returned == 0);
+            assert!(result == Ok(([0, 1], [2, 3], [4, 5, 6, 7, 8, 9, 10, 11])));
+        }
+    }
+
     /// Check the production register selection and decoding against an
     /// arbitrary snapshot. Actual PCI serialization remains a premise.
     #[kani::proof]

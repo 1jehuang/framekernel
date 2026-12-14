@@ -27,6 +27,7 @@ HAL=(
   prove_msix_enable_only_sets_enable_and_mask
   prove_msix_unmask_preserves_enable
   prove_ena_endpoint_snapshot
+  prove_ena_stage_prefix
   prove_ena_probe_release
   prove_ena_probe_reset_transfer
   prove_ena_probe_rejects_non_ena_devices

@@ -488,7 +488,7 @@ def check(source):
 def mutants():
     yield 'filled += 1;', 'filled += 2;'
     yield 'failure = Some(err);', 'drop(err);'
-    yield '.take(filled)', '.take(filled.saturating_sub(1))'
+    yield '.take(filled)', '.take(usize::saturating_sub(filled, 1))'
     yield '.take(filled)', '.take(filled + 1)'
     yield 'chain(rx).chain(rings).take(filled)', 'chain(rings).chain(rx).take(filled)'
     yield 'revoke(frame);', 'drop(frame);'
