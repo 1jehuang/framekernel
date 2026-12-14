@@ -113,3 +113,20 @@ theorem batch_effect {decode i s t c tags u d} (trace : Trace decode s t c)
   exact drain_effect history drain
 
 end LeaseClaimSpin
+
+namespace LeaseClaimSpin
+open FormLang.Sys.Tso FormLang.Sys.Tso.Spin LeaseSpin LeaseRemove
+
+/-- Compare two actual guarded loads, not the unflushed memory word. -/
+theorem batch_coverage {decode i s t c tags u d} (trace : Trace decode s t c)
+    (init : Inv s) (empty : decode s.value = []) (held : t.pc i = .held)
+    (b : Batch decode i t c tags u d) :
+    (decode (load t i)).Perm (tags ++ decode (load u i)) ∧
+    (decode (load u i) = [] ↔ ∀ j, c j ≠ .free → j ∈ tags) := by
+  obtain ⟨valid, history⟩ := serial trace init empty
+  obtain ⟨final, owner, drain⟩ := batch_serial b valid held
+  unfold load
+  rw [publication valid held, publication final owner]
+  exact ⟨drain_partition drain, drain_empty_iff history drain⟩
+
+end LeaseClaimSpin

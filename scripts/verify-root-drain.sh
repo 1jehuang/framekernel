@@ -373,7 +373,7 @@ for change in 's/dispatched (q ++ batch)/dispatched (batch ++ q)/' \
     echo "Owner turn: rejected $change"
 done
 remove=RkProofs/LeaseRemove.lean
-{ cat "$remove"; printf '\n#print axioms LeaseRemove.%s\n' preserves_other removes_unique restorable drain_effect drain_iff; } | lean -DwarningAsError=true --stdin
+{ cat "$remove"; printf '\n#print axioms LeaseRemove.%s\n' preserves_other removes_unique restorable drain_effect drain_iff drain_partition drain_empty_iff; } | lean -DwarningAsError=true --stdin
 for change in 's/pre ++ last :: rest.reverse/pre ++ last :: last :: rest.reverse/' \
               's/then .free else c j/then .running else c j/' \
               's/Drain c xs \[\] c xs/Drain c xs [] (fun _ => .free) xs/' \
@@ -457,9 +457,9 @@ s/upd lost.hw.mem Y 1/upd lost.hw.mem X 0/:Type mismatch
 SIGNAL_SPIN
 lake build RkProofs.LeaseClaimSpin RkProofs.LeaseRecordSpin RkProofs.LeaseReentry RkProofs.LeaseSplit RkProofs.LeaseRemote RkProofs.HandbackNative RkProofs.FormMigration RkProofs.FormRecall
 claim=RkProofs/LeaseClaimSpin.lean
-audit=$({ cat "$claim"; printf '\n#print axioms LeaseClaimSpin.%s\n' visible visible_batch batch_serial batch_effect; } |
+audit=$({ cat "$claim"; printf '\n#print axioms LeaseClaimSpin.%s\n' visible visible_batch batch_serial batch_effect batch_coverage; } |
     lake env lean -DwarningAsError=true --stdin)
-for theorem in visible visible_batch batch_serial batch_effect; do
+for theorem in visible visible_batch batch_serial batch_effect batch_coverage; do
     grep -Fx "'LeaseClaimSpin.$theorem' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
 done
 while IFS='|' read -r mutation signature; do
@@ -469,6 +469,9 @@ while IFS='|' read -r mutation signature; do
     grep -Fq "$signature" <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "Form claim: rejected $mutation"
 done <<'CLAIMS'
+s/tags ++ decode (load u i)/tags ++ tags ++ decode (load u i)/|(tags ++ tags)
+s/c j ≠ .free → j ∈ tags/c j = .captured → j ∈ tags/|drain_empty_iff history drain
+s/(decode (load t i)).Perm/(decode (load t 0)).Perm/|(decode (readB (buf t.hw 0) t.hw.mem Y)).Perm
 s/→ decode (load f i) = pre ++ tag/→ decode (load f 0) = pre ++ tag/|decode (readB (buf f.hw 0) f.hw.mem Y) = pre ++ tag :: post
 s/decode v = swapRemove pre post/decode v = pre ++ post/|Drain (change c tag Phase.free) (pre ++ post)
 s/(change c tag .free) tags u d/(change c tag .running) tags u d/|Drain (change c tag Phase.running)

@@ -140,3 +140,42 @@ theorem drain_iff {c xs} (h : Reach c xs) (batch : List Nat) :
       exact ⟨d, ys, .next head steps⟩
 
 end LeaseRemove
+
+namespace LeaseRemove
+
+/-- Exact multiset conservation, independent of the swap positions. -/
+theorem drain_partition {c xs batch d ys} (steps : Drain c xs batch d ys) :
+    xs.Perm (batch ++ ys) := by
+  apply List.perm_iff_count.mpr
+  intro j
+  induction steps with
+  | done => simp
+  | @next c pre post i batch d ys cap _ ih =>
+    rw [count_balance, ih]
+    by_cases eq : i = j
+    · subst j; simp
+    · simp [eq]
+
+/-- An empty residual table witnesses coverage, not merely successful
+    processing of the submitted subset. A running peer also blocks it. -/
+theorem drain_empty_iff {c xs batch d ys} (h : Reach c xs) (steps : Drain c xs batch d ys) :
+    ys = [] ↔ ∀ j, c j ≠ .free → j ∈ batch := by
+  obtain ⟨reach, _, _, effect⟩ := drain_effect h steps
+  constructor
+  · intro empty j live
+    apply Classical.byContradiction
+    intro missed
+    have count := correspondence reach j
+    simp [empty, effect, missed, live] at count
+  · intro covers
+    cases ys with
+    | nil => rfl
+    | cons j rest =>
+      have gone : d j = .free := by
+        by_cases live : c j = .free
+        · simp [effect, live]
+        · simp [effect, covers j live]
+      have count := correspondence reach j
+      simp [gone] at count
+
+end LeaseRemove
