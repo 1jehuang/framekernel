@@ -421,7 +421,7 @@ mod driver {
         fn acquire(dev: &PciDevice) -> Result<Self, &'static str> {
             let (word, mask) = super::plan::claim_slot(dev.bus, dev.dev, dev.func)
                 .ok_or("invalid NVMe PCI function")?;
-            if CLAIMED[word].fetch_or(mask, Ordering::Acquire) & mask != 0 {
+            if !crate::nvme_claim::acquire(&CLAIMED[word], mask) {
                 return Err("NVMe function owned or quarantined");
             }
             Ok(Self { word, mask })
@@ -430,7 +430,7 @@ mod driver {
 
     impl Drop for ControllerClaim {
         fn drop(&mut self) {
-            CLAIMED[self.word].fetch_and(!self.mask, Ordering::Release);
+            crate::nvme_claim::release(&CLAIMED[self.word], self.mask);
         }
     }
 

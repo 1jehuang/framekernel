@@ -100,7 +100,7 @@ CONTRACTS = (
         fn acquire(dev: &PciDevice) -> Result<Self, &'static str> {
             let (word, mask) = super::plan::claim_slot(dev.bus, dev.dev, dev.func)
                 .ok_or("invalid NVMe PCI function")?;
-            if CLAIMED[word].fetch_or(mask, Ordering::Acquire) & mask != 0 {
+            if !crate::nvme_claim::acquire(&CLAIMED[word], mask) {
                 return Err("NVMe function owned or quarantined");
             }
             Ok(Self { word, mask })
@@ -108,7 +108,7 @@ CONTRACTS = (
     }""",
     """impl Drop for ControllerClaim {
         fn drop(&mut self) {
-            CLAIMED[self.word].fetch_and(!self.mask, Ordering::Release);
+            crate::nvme_claim::release(&CLAIMED[self.word], self.mask);
         }
     }""",
     """fn release_frame(dev: &PciDevice, r: crate::dev_retire::Retire, f: PhysFrame) -> bool {
@@ -228,6 +228,20 @@ def check_writer(pci):
         raise ValueError('review shared MSI-X layout and vector masking')
 
 
+def check_claim(source):
+    expected = '''use super::sync::{AtomicU64, Ordering};
+        #[inline]
+        pub(crate) fn acquire(word: &AtomicU64, mask: u64) -> bool {
+            word.fetch_or(mask, Ordering::Acquire) & mask == 0
+        }
+        #[inline]
+        pub(crate) fn release(word: &AtomicU64, mask: u64) {
+            word.fetch_and(!mask, Ordering::Release);
+        }'''
+    if tokens(source) != tokens(expected):
+        raise ValueError('review NVMe atomic claim operations')
+
+
 def check(source):
     root = list(items(source))
     wrapper = unique(root, 'fn wait_disabled')
@@ -266,10 +280,10 @@ def check(source):
 def mutations():
     yield 'claim_slot(dev.bus, dev.dev, dev.func)', 'claim_slot(dev.bus, dev.dev, 0)'
     yield 'CLAIMED[word]', 'CLAIMED[0]'
-    yield 'Ordering::Acquire', 'Ordering::Relaxed'
+    yield '!crate::nvme_claim::acquire', 'crate::nvme_claim::acquire'
     yield 'Ok(Self { word, mask })', 'Ok(Self { word, mask: 0 })'
     yield 'CLAIMED[self.word]', 'CLAIMED[0]'
-    yield '!self.mask', 'self.mask'
+    yield 'self.mask);', '!self.mask);'
     yield 'if n != count', 'if n < 2'
     yield 'write_msix_pair(count,', 'write_msix_pair(2,'
     yield '(table + off), value)', '(table + off), 0)'
@@ -299,7 +313,7 @@ def mutations():
     yield 'return Err("NVMe controller failed to become ready");', ''
     yield 'return Err("NVMe controller did not disable before queue setup");', ''
     yield 'let dstrd = unsafe {', 'unsafe { core::ptr::write_volatile((bar0 + 0x24) as *mut u32, 0); } let dstrd = unsafe {'
-    yield '.fetch_and(', '.fetch_or('
+    yield 'nvme_claim::release(', 'nvme_claim::acquire('
     yield 'cc & !1', 'cc | 1'
     yield 'self.bar0 + 0x1C', 'self.bar0 + 0x14'
     yield 'self.guard.outstanding, disabled', 'self.guard.outstanding, true'
@@ -358,6 +372,18 @@ if __name__ == '__main__':
                     print('MSI-X writer rejected: ' + new)
                 else:
                     raise ValueError('MSI-X mutant survived: ' + new)
+        claim = SOURCE.with_name('nvme_claim.rs').read_text()
+        check_claim(claim)
+        if args.selftest:
+            for old, new in [('Ordering::Acquire', 'Ordering::Relaxed'),
+                             ('Ordering::Release', 'Ordering::Relaxed'),
+                             ('fetch_and', 'fetch_or'), ('!mask', 'mask'), ('== 0', '!= 0')]:
+                try:
+                    check_claim(claim.replace(old, new))
+                except ValueError:
+                    print('NVMe claim rejected mutation of ' + old)
+                else:
+                    raise ValueError('claim mutant survived: ' + old)
         source = SOURCE.read_text()
         check(source)
         if args.selftest:

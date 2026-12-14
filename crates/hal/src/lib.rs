@@ -85,6 +85,8 @@ pub mod mm;
 pub mod mm_plan;
 pub mod nospec;
 pub mod nvme;
+#[cfg(any(target_os = "none", target_os = "uefi"))]
+mod nvme_claim;
 pub mod pagebuf;
 pub mod pagebuf_view;
 pub mod paging;
