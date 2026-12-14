@@ -116,3 +116,17 @@ for edit in 's/take done.length/take (done.length + 1)/' \
     grep -Fq 'error: unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "ENA staging rejected $edit"
 done
+
+lake build RkProofs.EnaStage RkProofs.EnaAuxHistory >/dev/null
+model=RkProofs/EnaStageTransfer.lean
+audit=$({ cat "$model"; printf '\n#print axioms EnaStageTransfer.%s_transfer\n' success failure; } | lake env lean -DwarningAsError=true --stdin)
+grep -Fx "'EnaStageTransfer.success_transfer' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+grep -Fx "'EnaStageTransfer.failure_transfer' depends on axioms: [propext]" <<<"$audit"
+for edit in 's/aux ++ tail.drop n ++ paired/aux ++ paired/' \
+            's/| .error _ => r.callbacks/| .error _ => aux ++ r.callbacks/'; do
+    if out=$(sed "$edit" "$model" | lake env lean --stdin 2>&1); then
+        echo "ENA staging transfer mutation survived: $edit" >&2; exit 1
+    fi
+    grep -Fq 'error: Application type mismatch' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "ENA staging transfer rejected $edit"
+done
