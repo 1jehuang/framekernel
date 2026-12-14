@@ -169,7 +169,9 @@ def confined(text):
         'at(&TID, cpu).store(tid, Ordering::Relaxed); at(&LEASE, cpu).publish(pid as u64, pml4);',
         'fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64, owner_turn: bool) { '
         'let mut t = take_saved(&mut p.leased, p.pid, pid, cpu, tid) .expect("missing lease record"); '
-        'if let Some(r) = regs { t.regs = r; } t.owner_turn = owner_turn; edit_pending(&mut t.sig_pending, sig, true); p.runnable.push_back(t); }',
+        'apply_return(&mut t, regs, sig, owner_turn); p.runnable.push_back(t); }',
+        'fn apply_return(t: &mut SavedThread, regs: Option<UserRegs>, sig: u64, owner_turn: bool) { '
+        'if let Some(r) = regs { t.regs = r; } t.owner_turn = owner_turn; edit_pending(&mut t.sig_pending, sig, true); }',
         'fn take_saved( leased: &mut Vec<(usize, SavedThread)>, owner: i64, pid: i64, cpu: usize, tid: u64, '
         ') -> Option<SavedThread> { super::root_drain::take_record(leased, owner, pid, cpu, tid) }',
         'impl super::root_drain::Record for SavedThread { #[inline] fn saved_tid(&self) -> u64 { self.tid } }',
@@ -195,6 +197,8 @@ for old, new in (
     ('take_record(leased, owner, pid, cpu, tid)', 'take_record(leased, owner, pid, 0, tid)'),
     ('fn saved_tid(&self) -> u64 { self.tid }', 'fn saved_tid(&self) -> u64 { self.flags }'),
     ('edit_pending(&mut t.sig_pending, sig, true);', 't.sig_pending = sig;'),
+    ('apply_return(&mut t, regs, sig, owner_turn);', 'apply_return(&mut t, None, sig, owner_turn);'),
+    ('t.regs = r;', 't.regs.rax = r.rax;'),
     ('p.runnable.push_back(t);', 'p.runnable.push_front(t);'),
     ('if h.pid != pid ||', 'if false ||'),
     ('position(|t| !t.owner_turn)', 'position(|_| true)'),
@@ -212,7 +216,7 @@ for old, new in (
 ):
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 28 adapter mutations')
+print('Handback confinement: rejected 30 adapter mutations')
 for clause, count in (
     ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig, owner_turn); }', 1),
     ('super::root_drain::take_record(leased, owner, pid, cpu, tid)', 1),

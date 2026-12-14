@@ -706,12 +706,53 @@ fn restore_owner(life: &RootLifetime, rq: &mut RunQueue, p: &mut ProcessContext)
 fn put_back(p: &mut ProcessContext, pid: i64, cpu: usize, tid: u64, regs: Option<UserRegs>, sig: u64, owner_turn: bool) {
     let mut t = take_saved(&mut p.leased, p.pid, pid, cpu, tid)
         .expect("missing lease record");
+    apply_return(&mut t, regs, sig, owner_turn);
+    p.runnable.push_back(t);
+}
+
+#[inline]
+fn apply_return(t: &mut SavedThread, regs: Option<UserRegs>, sig: u64, owner_turn: bool) {
     if let Some(r) = regs {
         t.regs = r;
     }
     t.owner_turn = owner_turn;
     edit_pending(&mut t.sig_pending, sig, true);
-    p.runnable.push_back(t);
+}
+
+#[cfg(test)]
+mod fx_return_tests;
+
+// One matched record. All integer register fields vary independently;
+// the opaque FX payload is exercised separately by the hosted regression.
+#[cfg(kani)]
+#[kani::proof]
+fn prove_returned_thread_image() {
+    macro_rules! check_regs {
+        ($($field:ident),+) => {{
+            fn image() -> UserRegs {
+                UserRegs { $($field: kani::any(),)+ fx_state: Default::default() }
+            }
+            let saved = image();
+            let live = image();
+            let replace: bool = kani::any();
+            let expected = if replace { live } else { saved };
+            let mut t = SavedThread {
+                owner_turn: kani::any(), tid: kani::any(), wait_deadline: kani::any(),
+                sig_blocked: kani::any(), sig_pending: kani::any(), regs: saved,
+                child_tidptr: kani::any(), flags: kani::any(),
+            };
+            let before = (t.tid, t.wait_deadline, t.sig_blocked, t.child_tidptr, t.flags);
+            let pending = t.sig_pending;
+            let sig: u64 = kani::any();
+            let turn: bool = kani::any();
+            apply_return(&mut t, replace.then_some(live), sig, turn);
+            $(assert!(t.regs.$field == expected.$field);)+
+            assert!(t.owner_turn == turn && t.sig_pending == (pending | sig));
+            assert!((t.tid, t.wait_deadline, t.sig_blocked, t.child_tidptr, t.flags) == before);
+        }};
+    }
+    check_regs!(r15, r14, r13, r12, rbp, rbx, r11, rcx, r9, r8, r10, rdx, rsi, rdi,
+                rax, rsp, fs_base, gs_base, user_rcx, user_r11, iret);
 }
 
 impl super::root_drain::Record for SavedThread {
