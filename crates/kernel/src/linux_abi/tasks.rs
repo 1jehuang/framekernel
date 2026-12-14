@@ -1391,6 +1391,18 @@ fn rotate_to_rewound(regs: &UserRegs) -> Option<(UserRegs, u64)> {
     let mut g = cur_proc().try_lock()?;
     let proc = g.as_mut()?;
     let i = lease::waiting_rewound(proc)?;
+    // Preserve dock -> SCHED order. A busy scheduler defers this rotation;
+    // a waiting sibling must not bypass a cross-CPU kill on every tick.
+    let mut s = SCHED.try_lock()?;
+    rotate_or_kill(&mut s, hal::percpu::cpu_id(), proc, i, regs)
+}
+
+fn rotate_or_kill(
+    s: &mut Sched, cpu: usize, proc: &mut ProcessContext, i: usize, regs: &UserRegs,
+) -> Option<(UserRegs, u64)> {
+    if take_tick_kill(s, cpu)? {
+        return Some((*regs, hal::syscall::PREEMPT_KILL_CURRENT));
+    }
     let pml4 = proc.task.pml4;
     swap_thread(proc, i, *regs).map(|r| (r, pml4))
 }
@@ -1706,9 +1718,8 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
         let cpu = hal::percpu::cpu_id();
         let mut s = SCHED.try_lock()?;
         s.life.root?;
-        if doomed_here(s.doom[cpu], s.running[cpu]) {
+        if take_tick_kill(&mut s, cpu)? {
             // SIGKILL from another CPU: hal retires it via `user_fault_hook`.
-            s.doom[cpu] = None;
             return Some((*regs, hal::syscall::PREEMPT_KILL_CURRENT));
         }
         if !s.rq.should_preempt(now_ns()) {
@@ -2649,8 +2660,9 @@ fn running_elsewhere(
 
 /// A cross-CPU SIGKILL targets exactly the task current on this CPU (a
 /// stale mark for a task that already left never kills its successor).
-fn doomed_here(doom: Option<i64>, running: Option<RunningEntry>) -> bool {
-    doom.is_some() && running.map(|e| e.0) == doom
+fn take_tick_kill(s: &mut Sched, cpu: usize) -> Option<bool> {
+    let current = s.running.get(cpu)?.map(|entry| entry.0);
+    Some(root_drain::take_tick_kill(s.doom.get_mut(cpu)?, current))
 }
 
 #[cfg(test)]
@@ -2692,11 +2704,47 @@ mod cross_cpu_kill_tests {
 
     #[test]
     fn doom_hits_only_the_marked_current_task() {
-        assert!(doomed_here(Some(9), entry(9)));
-        assert!(!doomed_here(None, entry(9)));
-        // The target parked and another task now runs here: no kill.
-        assert!(!doomed_here(Some(9), entry(10)));
-        assert!(!doomed_here(Some(9), None));
+        let mut s = super::reseed_tests::empty_sched();
+        s.doom[1] = Some(9);
+        s.running[1] = entry(9);
+        s.doom[2] = Some(10);
+        assert_eq!(take_tick_kill(&mut s, usize::MAX), None);
+        assert_eq!(take_tick_kill(&mut s, 2), Some(false));
+        s.running[2] = entry(11);
+        assert_eq!(take_tick_kill(&mut s, 2), Some(false));
+        assert_eq!(take_tick_kill(&mut s, 1), Some(true));
+        assert_eq!(take_tick_kill(&mut s, 1), Some(false));
+        assert_eq!(s.doom[2], Some(10));
+    }
+
+    #[test]
+    fn pending_kill_precedes_owner_turn() {
+        let mut s = super::reseed_tests::empty_sched();
+        let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+        let regs = UserRegs::default();
+        let active = p.active_tid;
+        p.runnable.push_back(SavedThread {
+            owner_turn: true,
+            tid: 11,
+            wait_deadline: None,
+            sig_blocked: 0,
+            sig_pending: 0,
+            regs,
+            child_tidptr: 0,
+            flags: 0,
+        });
+        s.running[1] = entry(p.pid);
+        s.doom[1] = Some(p.pid);
+        let result = rotate_or_kill(&mut s, 1, &mut p, 0, &regs).unwrap();
+        assert_eq!(result.1, hal::syscall::PREEMPT_KILL_CURRENT);
+        assert_eq!(s.doom[1], None);
+        assert_eq!(p.active_tid, active);
+        assert_eq!(lease::waiting_rewound(&p), Some(0));
+        s.doom[1] = Some(p.pid + 1);
+        let result = rotate_or_kill(&mut s, 1, &mut p, 0, &regs).unwrap();
+        assert_eq!(result.1, p.task.pml4);
+        assert_eq!(p.active_tid, 11);
+        assert_eq!(s.doom[1], Some(p.pid + 1));
     }
 }
 

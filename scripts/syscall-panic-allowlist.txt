@@ -14,7 +14,7 @@ crates/kernel/src/linux_abi/shm_anon.rs | expect | 1 | insert replaces a key pro
 crates/kernel/src/linux_abi/shm_anon.rs | index | 3 | `pages[&index]` after the entry was found or inserted above under the same lock; `[..data.len().min(4096)]` is clamped
 crates/kernel/src/linux_abi/shm_file.rs | index | 3 | `[..cur.len()]` slices a buffer at least cur.len() long (min-clamped)
 crates/kernel/src/linux_abi/tasks.rs | expect | 10 | scheduler invariants (runnable task is parked, current is set, mm entry present); not reachable from syscall arguments. Candidate for Verus (tasks.rs owner: ask)
-crates/kernel/src/linux_abi/tasks.rs | index | 16 | pre-existing; ratchet only
+crates/kernel/src/linux_abi/tasks.rs | index | 13 | pre-existing; ratchet only
 crates/kernel/src/linux_abi/tasks.rs | unwrap | 2 | `b[..8]`/`b[8..]` try_into on a fixed 16-byte timespec copy_in buffer (infallible)
 crates/kernel/src/linux_abi/tasks/lease.rs | index | 1 | `at()`: `&a[i % N]` on fixed tables of nonzero const length (NCPU, 8): i % N < N, cannot panic
 crates/kernel/src/linux_abi/tasks/live_snapshot.rs | expect | 2 | snapshot table/tree invariants checked earlier in the same call (id looked up above, tree order built by the encoder)

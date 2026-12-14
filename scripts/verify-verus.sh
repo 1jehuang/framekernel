@@ -57,6 +57,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if mark.is_some() && *mark == current {|if mark.is_some() {|tick kills successor on stale mark"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if mark.is_some() && *mark == current {|if *mark == current {|tick kills an idle CPU"
+  "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|*mark = None;|*mark = current;|tick replays a consumed kill"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|if draining \|\| epoch == 0 \|\| epoch == u64::MAX {|if draining \|\| epoch == 0 {|drain issues exhausted epoch"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|epoch < u64::MAX && epoch == ticket.epoch|epoch == ticket.epoch|drain accepts exhausted epoch"
   "crates/kernel/verus/root_drain.rs|crates/kernel/src/linux_abi/tasks/root_drain.rs|let entry = xs.get(i)?;|let entry = xs.get(0)?;|checked lease lookup always consults first record"

@@ -25,7 +25,18 @@ turn_path = (
     'if let Some(r) = lease::tick(regs) { return r; } if let Some(r) = rotate_to_rewound(regs) { return Some(r); }',
     'fn rotate_to_rewound(regs: &UserRegs) -> Option<(UserRegs, u64)> { '
     'if !lease::ENABLED.load(Ordering::Relaxed) { return None; } let mut g = cur_proc().try_lock()?; '
-    'let proc = g.as_mut()?; let i = lease::waiting_rewound(proc)?; let pml4 = proc.task.pml4; '
+    'let proc = g.as_mut()?; let i = lease::waiting_rewound(proc)?; '
+    '// Preserve dock -> SCHED order. A busy scheduler defers this rotation; '
+    '// a waiting sibling must not bypass a cross-CPU kill on every tick. '
+    'let mut s = SCHED.try_lock()?; rotate_or_kill(&mut s, hal::percpu::cpu_id(), proc, i, regs) }',
+    'fn take_tick_kill(s: &mut Sched, cpu: usize) -> Option<bool> { '
+    'let current = s.running.get(cpu)?.map(|entry| entry.0); '
+    'Some(root_drain::take_tick_kill(s.doom.get_mut(cpu)?, current)) }',
+    'if take_tick_kill(&mut s, cpu)? { // SIGKILL from another CPU: hal retires it via `user_fault_hook`. '
+    'return Some((*regs, hal::syscall::PREEMPT_KILL_CURRENT)); }',
+    'fn rotate_or_kill( s: &mut Sched, cpu: usize, proc: &mut ProcessContext, i: usize, regs: &UserRegs, '
+    ') -> Option<(UserRegs, u64)> { if take_tick_kill(s, cpu)? { '
+    'return Some((*regs, hal::syscall::PREEMPT_KILL_CURRENT)); } let pml4 = proc.task.pml4; '
     'swap_thread(proc, i, *regs).map(|r| (r, pml4)) }',
     'fn swap_thread(proc: &mut ProcessContext, i: usize, regs: UserRegs) -> Option<UserRegs> { '
     'let next = proc.runnable.remove(i)?; proc.runnable.push_back(SavedThread { owner_turn: false, tid: proc.active_tid,',
@@ -35,11 +46,14 @@ def rotates(text):
 if not rotates(s):
     raise SystemExit('review owner turn scheduling path')
 for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
+                 ('if take_tick_kill(s, cpu)? {', 'if false {'),
+                 ('s.doom.get_mut(cpu)?', 's.doom.get_mut(0)?'),
+                 ('s.running.get(cpu)?.map(|entry| entry.0)', 's.running.get(0)?.map(|entry| entry.0)'),
                  ('let next = proc.runnable.remove(i)?;', 'let next = proc.runnable.pop_back()?;'),
                  ('owner_turn: false, tid: proc.active_tid,', 'owner_turn: true, tid: proc.active_tid,')]:
     if rotates(s.replace(old, new)):
         raise SystemExit('missed owner rotation mutation: ' + new)
-print('Owner turn: rejected 3 scheduler mutations')
+print('Owner turn: rejected 6 scheduler mutations')
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
 restore = 'proc.active_tid = next.tid; proc.sig_blocked = next.sig_blocked; proc.thread_pending = next.sig_pending;'

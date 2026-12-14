@@ -536,3 +536,19 @@ fn restore_after_peers<T: Record>(mut xs: Vec<(usize,T)>, pid: i64, cpu: usize, 
     result
 }
 }
+
+/// A tick consumes only a mark for the currently running process. Absence
+/// of both a mark and a running entry never authorizes a kill.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == ((*old(mark)) is Some && *old(mark) == current),
+        *final(mark) == (if r { None } else { *old(mark) }),
+))]
+pub(super) fn take_tick_kill(mark: &mut Option<i64>, current: Option<i64>) -> bool {
+    if mark.is_some() && *mark == current {
+        *mark = None;
+        true
+    } else {
+        false
+    }
+}
