@@ -146,3 +146,18 @@ for edit in 's/aux ++ tail.drop n ++ paired/aux ++ paired/' \
     grep -Fq 'error: Application type mismatch' <<<"$out" || { echo "$out" >&2; exit 1; }
     echo "ENA staging transfer rejected $edit"
 done
+
+lake build RkProofs.EnaResetTrace RkProofs.EnaRetirement >/dev/null
+model=RkProofs/EnaTraceRetirement.lean
+audit=$({ cat "$model"; printf '#print axioms EnaTraceRetirement.%s\n' split_iff retention; } | lake env lean -DwarningAsError=true --stdin)
+for theorem in split_iff retention; do
+    grep -Fx "'EnaTraceRetirement.$theorem' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+done
+for change in 's/let keep := retained n xs (phase true n xs).2/let keep := retained n xs xs/' \
+              's/¬witnessed n xs/witnessed n xs/'; do
+    if out=$(sed "$change" "$model" | lake env lean --stdin 2>&1); then
+        echo "ENA trace retirement mutant survived: $change" >&2; exit 1
+    fi
+    grep -Eq 'error: (Application type mismatch|unsolved goals)' <<<"$out" || { echo "$out" >&2; exit 1; }
+    echo "ENA trace retirement rejected $change"
+done
