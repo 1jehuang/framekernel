@@ -62,6 +62,23 @@ class Scope(unittest.TestCase):
                 tracked.write_bytes(pristine)
                 subprocess.run(['git', 'update-index', '--no-' + flag, tracked.name], cwd=repo, check=True)
             run('check')
+            # Git can normalize different bytes to the same blob, or ignore
+            # an executable-bit change. Neither is an exact checkout.
+            attrs = repo / '.git/info/attributes'
+            attrs.write_text('.gitignore text eol=lf\n')
+            tracked.write_bytes(pristine.replace(b'\n', b'\r\n'))
+            subprocess.run(["git", "-c", "core.safecrlf=false", "add", tracked.name], cwd=repo, check=True)
+            self.assertEqual(subprocess.check_output(['git', 'status', '--porcelain'], cwd=repo), b'')
+            run('check', 'raw candidate mismatch')
+            tracked.write_bytes(pristine)
+            attrs.unlink()
+            subprocess.run(["git", "add", tracked.name], cwd=repo, check=True)
+            subprocess.run(['git', 'config', 'core.filemode', 'false'], cwd=repo, check=True)
+            tracked.chmod(0o755)
+            self.assertEqual(subprocess.check_output(['git', 'status', '--porcelain'], cwd=repo), b'')
+            run('check', 'raw candidate mismatch')
+            tracked.chmod(0o644)
+            run('check')
             run('template')
             run('template', 'File exists')
             run('review', 'incomplete review')

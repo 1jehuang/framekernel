@@ -3,7 +3,9 @@ import argparse
 from datetime import date
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import unicodedata
 
@@ -32,7 +34,26 @@ def clean_revision():
         raise ValueError('use a clean candidate checkout without hidden index entries')
     if git('status', '--porcelain', '--untracked-files=normal'):
         raise ValueError('use a clean candidate checkout with evidence outside the tree')
-    return git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
+    rev = git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
+    # Porcelain compares filtered content and may ignore mode changes.
+    # Check tracked files only; this does not attest ignored build outputs.
+    for entry in git('ls-tree', '-rz', rev).split(b'\0')[:-1]:
+        meta, name = entry.split(b'\t', 1)
+        mode, kind, oid = meta.split()
+        path = ROOT / os.fsdecode(name)
+        info = path.lstat()
+        if (kind != b'blob' or mode not in (b'100644', b'100755')
+                or not stat.S_ISREG(info.st_mode) or path.resolve() != path
+                or bool(info.st_mode & stat.S_IXUSR) != (mode == b'100755')):
+            raise ValueError(f'raw candidate mismatch: {name!r}')
+        h = hashlib.new({40: 'sha1', 64: 'sha256'}[len(oid)])
+        h.update(b'blob %d\0' % info.st_size)
+        with path.open('rb') as stream:
+            while chunk := stream.read(1024 * 1024):
+                h.update(chunk)
+        if h.hexdigest().encode() != oid:
+            raise ValueError(f'raw candidate mismatch: {name!r}')
+    return rev
 
 
 def digest(path):
