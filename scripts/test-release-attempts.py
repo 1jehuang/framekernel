@@ -34,6 +34,7 @@ class Attempts(unittest.TestCase):
                 'import os\nopen("lint.marker", "w").close()\n'
                 'raise SystemExit(int(os.environ["FIXTURE_LINT"]))\n')
             (repo / 'boot.input').write_bytes(b'fixture-boot\n')
+            (repo / 'revision.input').write_bytes(b'$Format:%H$\n')
             for args in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture']):
                 subprocess.run(['git', *args], cwd=repo, check=True)
             rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
@@ -54,6 +55,15 @@ class Attempts(unittest.TestCase):
             first = run(0, 0)
             self.assertTrue(first.endswith('verdict GREEN\n'))
             self.assertIn('syscall-panics rc=0\n', first)
+            attrs = repo / '.git/info/attributes'
+            attrs.parent.mkdir(exist_ok=True)
+            for rule in ('revision.input export-ignore', 'revision.input export-subst'):
+                attrs.write_text(rule + '\n')
+                refused = run(0, 2)
+                self.assertNotIn(' rc=', refused)
+                self.assertNotIn('verdict', refused)
+            attrs.write_text('')
+            first = run(0, 0)
             with current.with_suffix('.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 self.assertEqual(run(1, 2), first)
