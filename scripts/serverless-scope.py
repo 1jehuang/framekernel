@@ -26,6 +26,12 @@ def git(*args):
 
 
 def clean_revision():
+    # cwd alone does not select the checkout when invoked from a Git hook.
+    # A different repository can even have identical files but a different HEAD.
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
+                'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE'):
+        if key in os.environ:
+            raise ValueError(f'ambient Git override: unset {key} before pinning or replay')
     if git('rev-parse', '--show-prefix') != b'\n':
         raise ValueError('scope requires its own candidate checkout')
     # A clean porcelain status can hide edits to assume-unchanged (lowercase)

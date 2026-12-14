@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class Scope(unittest.TestCase):
@@ -50,7 +51,15 @@ class Scope(unittest.TestCase):
             run('prepare', 'regular', hardware=base)
             self.assertFalse(pin.exists())
 
+            other = base / 'other'
+            subprocess.run(['git', 'clone', '-q', str(repo), str(other)], check=True)
+            subprocess.run(['git', 'commit', '--allow-empty', '-qm', 'different HEAD'], cwd=other, check=True)
+            with patch.dict(os.environ, GIT_DIR=str(other / '.git'), GIT_WORK_TREE=str(repo)):
+                run('prepare', 'ambient Git override')
+            self.assertFalse(pin.exists())
             run('prepare')
+            with patch.dict(os.environ, GIT_INDEX_FILE=str(other / '.git/index')):
+                run('check', 'ambient Git override')
             run('check')
             tracked = repo / '.gitignore'
             pristine = tracked.read_bytes()
