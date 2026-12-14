@@ -49,6 +49,12 @@ class Scope(unittest.TestCase):
             root_alias.hardlink_to(rootfs)
             run('prepare', 'distinct', hardware=root_alias)
             run('prepare', 'regular', hardware=base)
+            # Copies have distinct inodes but cannot represent two roles.
+            for source, target in ((efi, rootfs), (efi, hw), (rootfs, hw)):
+                original = target.read_bytes()
+                target.write_bytes(source.read_bytes())
+                run('prepare', 'distinct file contents')
+                target.write_bytes(original)
             self.assertFalse(pin.exists())
 
             other = base / 'other'

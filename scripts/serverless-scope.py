@@ -99,6 +99,8 @@ def record(efi, rootfs, hardware, stage):
         rev = clean_revision()
         check_contract(git('show', f'{rev}:{CONTRACT}'))
         efi_digest, rootfs_digest, hardware_digest = map(digest, streams)
+        if len({efi_digest, rootfs_digest, hardware_digest}) != len(inputs):
+            raise ValueError('candidate roles require distinct file contents')
         if clean_revision() != rev:
             raise ValueError('candidate changed during scope measurement')
         check_inputs()
