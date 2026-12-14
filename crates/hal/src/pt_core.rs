@@ -631,7 +631,7 @@ pub const fn soft_bits_admitted(soft: u64, flags: u64) -> bool {
     }
 }
 
-/// Only read-only cache leaves may return a non-owning handle after the
+/// Only read-only cache leaves may return the shared marker after the
 /// reference drop. Bit 52 denotes anonymous SHM even if currently read-only.
 /// Reject inconsistent writable or CoW encodings independently of admission.
 #[inline]

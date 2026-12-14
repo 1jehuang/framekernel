@@ -26,6 +26,33 @@ p.write_text(s.replace(a, '''        crate::tlb::probe_pinned_failure(test_vaddr
         map_4k_shm(neighbor_va, &neighbor, PageFlags::KERNEL_RW).unwrap();
         let alias_va = neighbor_va + PAGE_SIZE;
         assert!(translate(alias_va).is_none());
+        for deferred in [false, true] {
+            let (live, freed) = mm::shared_frame_stats();
+            let charge = mm::domain_stats(mm::current_domain()).0;
+            let cache = mm::alloc_frame_charged().unwrap().into_shared().unwrap();
+            let addr = cache.frame().addr();
+            map_4k_shared(alias_va, cache.frame(), PageFlags::KERNEL_RO).unwrap();
+            cache.release(); // Only the PTE owns the frame now.
+            assert_eq!(translate(alias_va), Some(addr));
+            assert_eq!(mm::shared_frame_stats(), (live + 1, freed));
+            let marker = if deferred {
+                let stale = unmap_4k_stale(alias_va).unwrap();
+                let ack = flush_stale(stale.root());
+                assert!(ack.acked());
+                assert_eq!(mm::shared_frame_stats(), (live + 1, freed));
+                retire_stale(stale, &ack)
+            } else {
+                unmap_4k_entry(alias_va)
+            };
+            assert!(matches!(marker, Some(Unmapped::Shared)));
+            assert!(translate(alias_va).is_none());
+            assert_eq!(mm::shared_frame_stats(), (live, freed + 1));
+            assert_eq!(mm::domain_stats(mm::current_domain()).0, charge);
+            let reused = mm::alloc_frame_charged().unwrap();
+            assert_eq!(reused.addr(), addr);
+            mm::dealloc_frame(reused);
+        }
+        crate::kprintln!("shared PTE: ordinary and deferred CAS returned markers and recycled final frames");
         map_4k_shm(alias_va, &neighbor, PageFlags::KERNEL_RO).unwrap();
         assert_eq!(translate(alias_va), Some(neighbor_addr));
         assert!(unmap_4k_entry(alias_va).is_none(), "ordinary SHM handle escaped");
@@ -200,6 +227,7 @@ log="$evidence/serial.log"
 timeout 300 scripts/run-qemu.sh >"$log" 2>&1 || { tail -45 "$log"; exit 1; }
 grep -aF 'pinned shootdown: only unrestricted recovery cleared stale state' "$log"
 grep -aF '4/4 CPUs online' "$log"
+grep -aF 'shared PTE: ordinary and deferred CAS returned markers and recycled final frames' "$log"
 grep -aF 'shared PTE: ordinary and deferred read-only SHM returned no cache handle' "$log"
 grep -aF 'shared PTE replacement: AP1 checked both 4096-byte mappings at the same VA' "$log"
 grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse' "$log"

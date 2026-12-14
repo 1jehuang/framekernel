@@ -113,7 +113,7 @@ RECLAIM_ARMS = """ {
     super::Reclaim::Shared(a) => {
         let f = mm::SharedFrame::from_shared_leaf(a);
         mm::shared_dec(f);
-        super::hands_out_shared(leaf.entry).then_some(Unmapped::Shared(f))
+        super::hands_out_shared(leaf.entry).then_some(Unmapped::Shared)
     }
     super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_cleared_leaf(a))),
 }"""
@@ -163,7 +163,7 @@ def check(src):
             if name == "unmap_4k_entry":
                 adapter = re.sub(r"//[^\n]*", "", src[src.index("{", s)+1:end])
                 if adapter.split() != UNMAP_BODY.split():
-                    errs.append(f"{PAGING}:{line}: unmap_4k_entry must guard the shared handle with hands_out_shared(e) on the original cleared entry")
+                    errs.append(f"{PAGING}:{line}: unmap_4k_entry must guard the cache marker with hands_out_shared(e) on the original cleared entry")
             if name == "retire_stale":
                 if src[src.index("{", s)+1:end].split() != STALE_BODY.split():
                     errs.append(f"{PAGING}:{line}: retire_stale must match reclaim_stale with the original leaf and ack")
@@ -394,12 +394,14 @@ def check_fork(src, by):
 
 
 MUTANTS = [
-    ("unmap_4k_entry bypasses the shared handle guard",
-     "super::hands_out_shared(e).then_some(Unmapped::Shared(f))", "Some(Unmapped::Shared(f))"),
+    ("ordinary unmap returns a released token", "hands_out_shared(e).then_some(Unmapped::Shared)", "hands_out_shared(e).then_some(Unmapped::Shared(f))"),
+    ("deferred unmap returns a released token", "hands_out_shared(leaf.entry).then_some(Unmapped::Shared)", "hands_out_shared(leaf.entry).then_some(Unmapped::Shared(f))"),
+    ("unmap_4k_entry bypasses the cache marker guard",
+     "super::hands_out_shared(e).then_some(Unmapped::Shared)", "Some(Unmapped::Shared)"),
     ("unmap_4k_entry checks the frame address instead of the entry",
      "super::hands_out_shared(e)", "super::hands_out_shared(a)"),
-    ("retire_stale bypasses the shared handle guard",
-     "super::hands_out_shared(leaf.entry).then_some(Unmapped::Shared(f))", "Some(Unmapped::Shared(f))"),
+    ("retire_stale bypasses the cache marker guard",
+     "super::hands_out_shared(leaf.entry).then_some(Unmapped::Shared)", "Some(Unmapped::Shared)"),
     ("retire_stale checks the frame address instead of the entry",
      "super::hands_out_shared(leaf.entry)", "super::hands_out_shared(a)"),
     ("retire_stale bypasses the stale gate", STALE_CALL, "super::reclaim_leaf(leaf.entry, true)"),
@@ -407,8 +409,8 @@ MUTANTS = [
     ("retire_stale substitutes leaf root", STALE_CALL, STALE_CALL.replace("ack.root", "leaf.root")),
     ("retire_stale substitutes ack ticket", STALE_CALL, STALE_CALL.replace("leaf.seq", "ack.seq")),
     ("map_4k_shm releases on a raw ack after its gate",
-     "        if release {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return",
-     "        if release || flush_tlb(vaddr) {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return"),
+     "        if release {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Return private ownership or a cache marker",
+     "        if release || flush_tlb(vaddr) {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Return private ownership or a cache marker"),
     ("protect hands shared leaves to CoW break on a raw ack",
      "            if crate::tlb_retire::may_release(true, ok) {\n                for &(va, e, broken)",
      "            if ok {\n                for &(va, e, broken)"),

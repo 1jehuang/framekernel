@@ -118,7 +118,7 @@ pub fn map_current(mono_lagged: bool) -> Option<u64> {
 pub fn use_lagged_vvar_current() {
     let g = VDSO.lock();
     let Some(p) = g.as_ref() else { return };
-    if let Some(paging::Unmapped::Shared(_)) = paging::unmap_4k_entry(VVAR_ADDR) {
+    if let Some(paging::Unmapped::Shared) = paging::unmap_4k_entry(VVAR_ADDR) {
         let _ = paging::map_4k_shared(VVAR_ADDR, p.vvar_lagged.shared(), PageFlags::USER_RO);
     }
 }

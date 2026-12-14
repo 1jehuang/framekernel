@@ -663,8 +663,8 @@ mod x86_64 {
         Ok(())
     }
 
-    /// Unmap and return the leaf as an owned or shared frame. A shared leaf's
-    /// reference is dropped here: the returned handle may already be freed.
+    /// Return private ownership or a cache marker. Never return a shared
+    /// frame after shared_dec: the last reference may have just been freed.
     /// A `FLAG_SHM` leaf only drops its reference (`None`): a writable frame
     /// never becomes a [`mm::SharedFrame`] handle.
     pub fn unmap_4k_entry(vaddr: u64) -> Option<Unmapped> {
@@ -690,7 +690,7 @@ mod x86_64 {
             super::Reclaim::Shared(a) => {
                 let f = mm::SharedFrame::from_shared_leaf(a);
                 mm::shared_dec(f);
-                super::hands_out_shared(e).then_some(Unmapped::Shared(f))
+                super::hands_out_shared(e).then_some(Unmapped::Shared)
             }
             super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_cleared_leaf(a))),
         }
@@ -743,7 +743,7 @@ mod x86_64 {
             super::Reclaim::Shared(a) => {
                 let f = mm::SharedFrame::from_shared_leaf(a);
                 mm::shared_dec(f);
-                super::hands_out_shared(leaf.entry).then_some(Unmapped::Shared(f))
+                super::hands_out_shared(leaf.entry).then_some(Unmapped::Shared)
             }
             super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_cleared_leaf(a))),
         }
@@ -1006,7 +1006,7 @@ mod x86_64 {
     pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
         match unmap_4k_entry(vaddr)? {
             Unmapped::Owned(f) => Some(f),
-            Unmapped::Shared(_) => None,
+            Unmapped::Shared => None,
         }
     }
 
@@ -2104,7 +2104,7 @@ pub fn map_4k_shared(
 }
 
 /// Whether unmapping the shared leaf `e` may return an [`Unmapped::Shared`]
-/// handle: only for read-only CAS/vDSO leaves, never for a writable
+/// marker: only for read-only CAS/vDSO leaves, never for a writable
 /// `FLAG_SHM` frame (its reference is just dropped).
 pub use pt_core::hands_out_shared;
 
@@ -2126,16 +2126,16 @@ pub fn map_4k_shm(
 }
 
 /// A leaf removed from an address space: the owner token of a private frame,
-/// or a (non-owning) shared cache frame.
+/// or a cache marker with no address or capability to remap a recycled frame.
 #[derive(Debug)]
 pub enum Unmapped {
     Owned(PhysFrame),
-    Shared(crate::mm::SharedFrame),
+    Shared,
 }
 
 pub(crate) use crate::tlb_retire::{Reclaim, reclaim_leaf};
 
-/// Unmap a 4 KiB page, returning its owned or cache-shared frame.
+/// Unmap a 4 KiB page, returning private ownership or a cache marker.
 pub fn unmap_4k_entry(vaddr: u64) -> Option<Unmapped> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
@@ -2271,7 +2271,8 @@ pub fn flush_stale(root: u64) -> FlushAck {
     }
 }
 
-/// Reclaim a stale leaf's frame; `None` (leaked) unless `ack` covers it.
+/// An uncovered leaf leaks. Covered anonymous SHM also returns `None`,
+/// but drops its mapping reference. Cache leaves return only a marker.
 pub fn retire_stale(leaf: StaleLeaf, ack: &FlushAck) -> Option<Unmapped> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
