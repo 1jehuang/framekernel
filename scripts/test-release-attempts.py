@@ -21,9 +21,9 @@ class Attempts(unittest.TestCase):
             for args in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'fixture']):
                 subprocess.run(['git', *args], cwd=repo, check=True)
 
-            def run(pattern='^release-attempts$', temp=tmp):
+            def run(pattern='^release-attempts$', temp=tmp, limit='2'):
                 return subprocess.run([scripts / 'verify-all.sh', '--rev', 'HEAD', '--only', pattern],
-                    cwd=repo, env=dict(os.environ, TMPDIR=temp, RK_VA_LOCAL='1'),
+                    cwd=repo, env=dict(os.environ, TMPDIR=temp, RK_VA_LOCAL='1', RK_VA_HEAVY=limit),
                     text=True, capture_output=True)
 
             good = run()
@@ -33,6 +33,24 @@ class Attempts(unittest.TestCase):
             missing = run(temp=str(repo / 'absent'))
             self.assertEqual(missing.returncode, 1)
             self.assertIn('missing or malformed result', missing.stderr)
+            for limit in ('0', '-1', '08', '1+1', '18446744073709551616'):
+                self.assertEqual(run(limit=limit).returncode, 2, limit)
+            driver = scripts / 'verify-all.sh'
+            original = driver.read_text()
+            entry = next(line for line in original.splitlines() if '"release-attempts|' in line)
+            driver.write_text(original.replace(entry, entry + '\n' + entry))
+            duplicate = run()
+            self.assertEqual(duplicate.returncode, 2)
+            self.assertIn('duplicate gate', duplicate.stderr)
+            # Fault injection after the child exits, before the verdict reader.
+            for suffix in ('1 0\\n', '\\n', '\\000'):
+                inject = f'printf "{suffix}" >>"$out/release-attempts.rc"'
+                driver.write_text(original.replace('\nfail=0\n', f'\n{inject}\nfail=0\n'))
+                bad = run()
+                self.assertEqual(bad.returncode, 1, bad)
+                self.assertIn('missing or malformed result', bad.stderr)
+                self.assertNotIn('PASS', bad.stdout)
+            driver.write_text(original)
             attrs = repo / '.git/info/attributes'
             attrs.parent.mkdir(exist_ok=True)
             attrs.write_text('unused.input export-ignore\n')

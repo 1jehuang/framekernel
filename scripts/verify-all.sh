@@ -18,7 +18,7 @@ cd "$(git rev-parse --show-toplevel)" || exit 2
 rev=origin/main only='' list=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --rev) rev=$2; shift 2 ;;
+    --rev) [[ -n ${2:-} ]] || exit 2; rev=$2; shift 2 ;;
     --only) [[ -n ${2:-} ]] || exit 2; only=$2; shift 2 ;;
     --list) list=1; shift ;;
     *) echo "unknown arg $1" >&2; exit 2 ;;
@@ -124,7 +124,21 @@ GATES=(
   "ir-gate|local|scripts/ir-gate.sh REV|irq-isolation"
 )
 
-if [ $list = 1 ]; then printf '%s\n' "${GATES[@]}" | column -t -s'|'; exit 0; fi
+declare -A seen=()
+for g in "${GATES[@]}"; do
+  name=${g%%|*}
+  if ! [[ $name =~ ^[a-zA-Z0-9_-]+$ ]] || [[ -v seen[$name] ]]; then
+    echo "verify-all: invalid or duplicate gate: $name" >&2; exit 2
+  fi
+  seen[$name]=1
+done
+if [ $list = 1 ]; then
+  if command -v column >/dev/null; then printf '%s\n' "${GATES[@]}" | column -t -s'|'
+  else printf '%s\n' "${GATES[@]}"; fi
+  exit $?
+fi
+limit=${RK_VA_HEAVY-2}
+[[ $limit =~ ^[1-9][0-9]{0,8}$ ]] || { echo 'verify-all: invalid RK_VA_HEAVY' >&2; exit 2; }
 
 if [[ $rev == origin/* ]]; then git fetch -q origin || exit 2; fi
 sha=$(git rev-parse --verify --end-of-options "$rev^{commit}") || { echo "bad rev $rev" >&2; exit 2; }
@@ -170,7 +184,7 @@ for g in "${ORDERED[@]}"; do
   if [[ $runner == mem64 || $runner == kani ]]; then
     # Heavy gates share one mem64 host: cap concurrency (RK_VA_HEAVY, default 2)
     # so ten Kani/Verus/Lean jobs do not thrash 8 cores for hours.
-    while (( ${#heavy[@]} >= ${RK_VA_HEAVY:-2} )); do
+    while (( ${#heavy[@]} >= limit )); do
       wait -n "${heavy[@]}" 2>/dev/null
       live=(); for p in "${heavy[@]}"; do kill -0 "$p" 2>/dev/null && live+=("$p"); done; heavy=("${live[@]}")
     done
@@ -189,7 +203,10 @@ printf '\n%-26s %-5s %6s  %-20s %s\n' GATE RESULT SECS OWNER LOG
 for g in "${GATES[@]}"; do
   IFS='|' read -r name runner cmd owner <<<"$g"
   [ -n "$only" ] && ! [[ $name =~ $only ]] && continue
-  if ! read -r rc secs <"$out/$name.rc" || ! [[ $secs =~ ^[0-9]+$ ]]; then
+  receipt=$out/$name.rc
+  if [[ ! -f $receipt || -L $receipt ]] || ! read -r rc secs <"$receipt" ||
+     ! [[ $rc =~ ^[0-9]+$ && $secs =~ ^[0-9]+$ ]] ||
+     ! printf '%s %s\n' "$rc" "$secs" | cmp -s - "$receipt"; then
     echo "verify-all: FAIL missing or malformed result for $name" >&2
     fail=1
     continue
