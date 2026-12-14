@@ -308,7 +308,9 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     let Some(cur) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
     };
-    ensure_session(cur, &mut s);
+    if let Err(e) = ensure_session(cur, &mut s) {
+        return SyscallAction::Return(e);
+    }
     if cur.task.vfork_parent.is_some() || cur.mm_shared() {
         // A vfork child or CLONE_VM sharer shares its address space with a
         // process the snapshot would not own.
@@ -501,7 +503,9 @@ pub(in crate::linux_abi) fn thaw(id: u64, bind: Option<(u32, u32)>) -> SyscallAc
     let Some(cur) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
     };
-    ensure_session(cur, &mut s);
+    if let Err(e) = ensure_session(cur, &mut s) {
+        return SyscallAction::Return(e);
+    }
     // `ensure_session` adopted one; a missing store is an errno, not a panic.
     let Some(store) = s.life.snapshots.clone() else {
         return SyscallAction::Return(-ENOSYS);

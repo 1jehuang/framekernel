@@ -824,15 +824,12 @@ pub(crate) fn session_usage_ns() -> Option<u64> {
 }
 
 /// Adopt the running process as the session root on its first syscall.
-fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
+fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) -> Result<(), i64> {
     if s.life.root.is_none() {
         crate::tenant_ledger::check_session_domain(crate::tenant_ledger::cpu_session_kind());
-        // Callers cannot proceed without an owned root. Exhaustion of the
-        // boot-wide epoch space is terminal, not an untracked session.
-        assert!(
-            s.life.adopt(proc.pid, mm::current_domain(), paging::active_pml4()),
-            "scheduler root epoch unavailable"
-        );
+        if !s.life.adopt(proc.pid, mm::current_domain(), paging::active_pml4()) {
+            return Err(-EAGAIN);
+        }
         // Single-CPU usage so far; from here on tasks are charged per CPU.
         let (u, k) = crate::stats::cpu_usage_cycles();
         s.life.cpu_base_ns = crate::clock::tsc_to_ns(u.saturating_add(k));
@@ -850,6 +847,7 @@ fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
         s.rq.pick_next(now_ns());
         hal::percpu::set_ap_idle_hook(ap_dispatch);
     }
+    Ok(())
 }
 
 /// Start a scheduler session for `proc` while its own (caller) PML4 is still
@@ -858,16 +856,19 @@ fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
 /// the root's exit would tear down the active space as both "own" and "base",
 /// and the caller's original image would be unloaded under the wrong CR3
 /// (leaking its frames).
-pub(super) fn begin_session(proc: &mut ProcessContext) {
+pub(super) struct ExecSession(());
+
+pub(super) fn begin_session(proc: &mut ProcessContext) -> Result<ExecSession, i64> {
     let mut s = SCHED.lock();
-    ensure_session(proc, &mut s);
+    ensure_session(proc, &mut s)?;
+    Ok(ExecSession(()))
 }
 
 pub(super) fn with_session<R>(f: impl FnOnce(&mut ProcessContext, &mut Sched) -> R) -> Option<R> {
     let mut g = cur_proc().lock();
     let proc = g.as_mut()?;
     let mut s = SCHED.lock();
-    ensure_session(proc, &mut s);
+    ensure_session(proc, &mut s).ok()?;
     Some(f(proc, &mut s))
 }
 
@@ -1086,6 +1087,7 @@ pub fn ap_dispatch() {
 
 /// What [`switch_out`] did.
 enum Switch {
+    Denied(i64),
     /// The current task keeps running.
     Keep,
     /// Resume this task image in this address space.
@@ -1099,6 +1101,7 @@ impl Switch {
     /// `UserRegs` copy, and the futex/block path runs deep on the syscall stack.
     fn action(self, keep: impl FnOnce() -> SyscallAction) -> SyscallAction {
         match self {
+            Switch::Denied(e) => SyscallAction::Return(e),
             Switch::Keep => keep(),
             Switch::To(regs, pml4) => SyscallAction::SwitchTask { regs, pml4 },
             Switch::Idle => SyscallAction::Exit(AP_IDLE_EXIT),
@@ -1231,7 +1234,9 @@ fn switch_out_body(
     let Some(cur) = g.as_mut() else {
         return Switch::Keep;
     };
-    ensure_session(cur, &mut s);
+    if let Err(e) = ensure_session(cur, &mut s) {
+        return Switch::Denied(e);
+    }
     let key = (cur.pid, 0);
     let cpu = hal::percpu::cpu_id();
     // A remote kill can arrive after the slice check dropped SCHED. Do
@@ -1747,7 +1752,7 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
     }
     match switch_out(*regs, None, true) {
         Switch::To(r, pml4) => Some((r, pml4)),
-        Switch::Keep | Switch::Idle => None,
+        Switch::Denied(_) | Switch::Keep | Switch::Idle => None,
     }
 }
 
@@ -1761,7 +1766,9 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
     let Some(parent) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
     };
-    ensure_session(parent, &mut s);
+    if let Err(e) = ensure_session(parent, &mut s) {
+        return SyscallAction::Return(e);
+    }
     // pids.max: one charge, refunded by `attempt` on every failure below.
     let built = crate::quota::TaskLedger::attempt(
         &mut *s,
@@ -1819,7 +1826,9 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     let Some(parent) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
     };
-    ensure_session(parent, &mut s);
+    if let Err(e) = ensure_session(parent, &mut s) {
+        return SyscallAction::Return(e);
+    }
     // Keep a marked parent current until its tick consumes the CPU-local kill.
     // SCHED stays locked from this check through child publication.
     if !root_drain::preemptible(&s.doom, hal::percpu::cpu_id(), parent.pid) {
@@ -1890,7 +1899,9 @@ pub(super) fn clone_vm_process(
     let Some(parent) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
     };
-    ensure_session(parent, &mut s);
+    if let Err(e) = ensure_session(parent, &mut s) {
+        return SyscallAction::Return(e);
+    }
     let built = crate::quota::TaskLedger::attempt(
         &mut *s,
         |s| &mut s.pids,
@@ -1985,13 +1996,14 @@ fn release_vfork(s: &mut Sched, child: &mut ProcessContext) {
 /// `execve` succeeded into `new` (loaded in `pml4`, already active): retire
 /// the old image and start the new one.
 pub(super) fn exec_replace(
+    _session: ExecSession,
     mut old: ProcessContext,
     mut new: ProcessContext,
     pml4: u64,
     loaded: crate::elf::LoadedElf,
 ) -> SyscallAction {
     let mut s = SCHED.lock();
-    ensure_session(&mut old, &mut s);
+    // Admission was required before switching away from the caller’s PML4.
     release_vfork(&mut s, &mut old);
     s.life.futexes.purge(old.pid);
     // A CLONE_VM sharer gets a fresh mm on exec; the old one stays for the rest.
@@ -2375,7 +2387,9 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
     let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let cur = g.as_mut()?;
-    ensure_session(cur, &mut s);
+    if let Err(e) = ensure_session(cur, &mut s) {
+        return Some(e);
+    }
     let pid = resolve_vpid(&s, cur.task.ns, pid);
     signal_real_pid(cur, &mut s, pid, sig)
 }

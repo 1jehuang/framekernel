@@ -414,7 +414,7 @@ def generate_snapshot(kernel_dir, repo_root):
     # Match the live syscall prefix, not an unrelated resolver call later in thaw.
     if not re.match(r"let t0 = now_ns\(\);\s*let mut g = cur_proc\(\)\.lock\(\);\s*"
                     r"let mut s = SCHED\.lock\(\);\s*let Some\(cur\) = g\.as_mut\(\) else \{\s*"
-                    r"return SyscallAction::Return\(-ENOSYS\);\s*\};\s*ensure_session\(cur, &mut s\);\s*"
+                    r"return SyscallAction::Return\(-ENOSYS\);\s*\};\s*if let Err\(e\) = ensure_session\(cur, &mut s\) \{\s*return SyscallAction::Return\(e\);\s*\}\s*"
                     r"let Some\(store\) = s\.life\.snapshots\.clone\(\) else \{\s*"
                     r"return SyscallAction::Return\(-ENOSYS\);\s*\};\s*"
                     r"let snaps = store\.snapshots\.lock\(\);\s*let snap = match snaps\.resolve\(id, cur\.pid\) \{\s*"

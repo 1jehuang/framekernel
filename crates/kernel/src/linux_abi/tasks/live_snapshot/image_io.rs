@@ -1998,8 +1998,8 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     if cur.snapshot_principal != Some(principal) {
         return Err(-EPERM);
     }
-    ensure_session(cur, &mut s);
-    let store = s.life.snapshots.clone().expect("adopted session");
+    ensure_session(cur, &mut s)?;
+    let store = s.life.snapshots.clone().ok_or(-ENOSYS)?;
     drop(s);
     // Construct the whole tree in one private namespace. Even an authentic
     // image may fail later (a stale mapped file, invalid FD, OOM, etc.).

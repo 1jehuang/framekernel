@@ -10057,7 +10057,13 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
         set_current_process(parent);
         return SyscallAction::Return(-EAGAIN);
     }
-    tasks::begin_session(&mut parent);
+    let session = match tasks::begin_session(&mut parent) {
+        Ok(session) => session,
+        Err(e) => {
+            set_current_process(parent);
+            return SyscallAction::Return(e);
+        }
+    };
     let parent_pml4 = paging::active_pml4();
     let Some(child_pml4) = paging::create_user_pml4() else {
         set_current_process(parent);
@@ -10126,7 +10132,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     child.sig_tkill = parent.sig_tkill;
     child.altstack = parent.altstack;
     child.rng.reseed_on_fork();
-    tasks::exec_replace(parent, child, child_pml4, loaded)
+    tasks::exec_replace(session, parent, child, child_pml4, loaded)
 }
 
 /// Linux getname(): read a NUL-terminated user string of at most

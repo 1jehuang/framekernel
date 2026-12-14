@@ -11,7 +11,7 @@ for clause in (
     's.life.cpu_base_ns = crate::clock::tsc_to_ns(u.saturating_add(k));',
     'self.life.root?; self.rq.charge(now); Some(crate::cpu_acct::charge_step( self.life.cpu_base_ns, 0, self.rq.total_cpu_ns(), ))',
     'pub(crate) fn session_usage_ns() -> Option<u64> { let mut s = SCHED.lock(); s.usage_at(now_ns()) }',
-    'assert!( s.life.adopt(proc.pid, mm::current_domain(), paging::active_pml4()), "scheduler root epoch unavailable" );',
+    'if !s.life.adopt(proc.pid, mm::current_domain(), paging::active_pml4()) { return Err(-EAGAIN); }',
     'if root_drain::must_recall(nonpriv, proc.runnable.len(), proc.leased.len()) { let mut scheduler = SCHED.lock(); lease::recall_into(&mut scheduler, proc); if proc.runnable.is_empty() { return FutexWait::Act(SyscallAction::Return(-EAGAIN)); } } let shared = nonpriv && proc.runnable.is_empty();',
     'static NEXT: AtomicU64 = AtomicU64::new(1); let Ok(epoch) = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, root_drain::next_serial) else { return false; }; self.lease_epoch = epoch;',
     'let ticket = root_drain::issue(self.root, self.lease_epoch, self.draining, pid)?; self.draining = true; Some(ticket)',
@@ -30,13 +30,13 @@ turn_path = (
     'pub(super) fn vfork_process(child_stack: u64) -> SyscallAction { '
     'let mut regs = hal::syscall::current_user_regs(); let mut g = cur_proc().lock(); '
     'let mut s = SCHED.lock(); let Some(parent) = g.as_mut() else { '
-    'return SyscallAction::Return(-ENOSYS); }; ensure_session(parent, &mut s); '
+    'return SyscallAction::Return(-ENOSYS); }; if let Err(e) = ensure_session(parent, &mut s) { return SyscallAction::Return(e); } '
     '// Keep a marked parent current until its tick consumes the CPU-local kill. '
     '// SCHED stays locked from this check through child publication. '
     'if !root_drain::preemptible(&s.doom, hal::percpu::cpu_id(), parent.pid) { '
     'return SyscallAction::Return(-EAGAIN); } let built = crate::quota::TaskLedger::attempt(',
     'let mut g = cur_proc().lock(); let mut s = SCHED.lock(); let Some(cur) = g.as_mut() else { return '
-    'Switch::Keep; }; ensure_session(cur, &mut s); let key = (cur.pid, 0); let cpu = '
+    'Switch::Keep; }; if let Err(e) = ensure_session(cur, &mut s) { return Switch::Denied(e); } let key = (cur.pid, 0); let cpu = '
     'hal::percpu::cpu_id(); // A remote kill can arrive after the slice check dropped SCHED. Do // not '
     'park or migrate its target away from the CPU-local mark. Both // timer and syscall slice checks use '
     'this path, so keep the task and // let its next tick consume the mark instead of returning a HAL '
@@ -85,6 +85,11 @@ for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
 print('Owner turn: rejected 13 scheduler mutations')
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
+admission = ('let session = match tasks::begin_session(&mut parent) { Ok(session) => session, '
+             'Err(e) => { set_current_process(parent); return SyscallAction::Return(e); } }; '
+             'let parent_pml4 = paging::active_pml4();')
+if abi.count(admission) != 1 or s.count('ensure_session(proc, &mut s)?; Ok(ExecSession(()))') != 1:
+    raise SystemExit('review exec admission and caller restoration')
 restore = 'proc.active_tid = next.tid; proc.sig_blocked = next.sig_blocked; proc.thread_pending = next.sig_pending;'
 if s.count(restore) != 2 or abi.count(restore) != 2:
     raise SystemExit('review saved signal restore sites')
