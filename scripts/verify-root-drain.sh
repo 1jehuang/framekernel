@@ -22,6 +22,14 @@ for clause in (
         raise SystemExit('review scheduler drain adapter: ' + clause)
 # Pin the successful rotation path. A missed lock is not a dispatch.
 turn_path = (
+    'pub(super) fn vfork_process(child_stack: u64) -> SyscallAction { '
+    'let mut regs = hal::syscall::current_user_regs(); let mut g = cur_proc().lock(); '
+    'let mut s = SCHED.lock(); let Some(parent) = g.as_mut() else { '
+    'return SyscallAction::Return(-ENOSYS); }; ensure_session(parent, &mut s); '
+    '// Keep a marked parent current until its tick consumes the CPU-local kill. '
+    '// SCHED stays locked from this check through child publication. '
+    'if !root_drain::preemptible(&s.doom, hal::percpu::cpu_id(), parent.pid) { '
+    'return SyscallAction::Return(-EAGAIN); } let built = crate::quota::TaskLedger::attempt(',
     'let mut g = cur_proc().lock(); let mut s = SCHED.lock(); let Some(cur) = g.as_mut() else { return '
     'Switch::Keep; }; ensure_session(cur, &mut s); let key = (cur.pid, 0); let cpu = '
     'hal::percpu::cpu_id(); // A remote kill can arrive after the slice check dropped SCHED. Do // not '
@@ -55,6 +63,8 @@ def rotates(text):
 if not rotates(s):
     raise SystemExit('review owner turn scheduling path')
 for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
+                 ('!root_drain::preemptible(&s.doom, hal::percpu::cpu_id(), parent.pid)', 'false'),
+                 ('hal::percpu::cpu_id(), parent.pid)', '0, parent.pid)'),
                  ('preempt && !root_drain::preemptible(&s.doom, cpu, cur.pid)', 'false'),
                  ('preemptible(&s.doom, cpu, cur.pid)', 'preemptible(&s.doom, 0, cur.pid)'),
                  ('if take_tick_kill(s, cpu)? {', 'if false {'),
@@ -64,7 +74,7 @@ for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
                  ('owner_turn: false, tid: proc.active_tid,', 'owner_turn: true, tid: proc.active_tid,')]:
     if rotates(s.replace(old, new)):
         raise SystemExit('missed owner rotation mutation: ' + new)
-print('Owner turn: rejected 8 scheduler mutations')
+print('Owner turn: rejected 10 scheduler mutations')
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
 restore = 'proc.active_tid = next.tid; proc.sig_blocked = next.sig_blocked; proc.thread_pending = next.sig_pending;'

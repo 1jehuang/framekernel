@@ -1811,6 +1811,11 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
         return SyscallAction::Return(-ENOSYS);
     };
     ensure_session(parent, &mut s);
+    // Keep a marked parent current until its tick consumes the CPU-local kill.
+    // SCHED stays locked from this check through child publication.
+    if !root_drain::preemptible(&s.doom, hal::percpu::cpu_id(), parent.pid) {
+        return SyscallAction::Return(-EAGAIN);
+    }
     let built = crate::quota::TaskLedger::attempt(
         &mut *s,
         |s| &mut s.pids,
