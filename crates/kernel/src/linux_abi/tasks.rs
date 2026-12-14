@@ -1014,6 +1014,54 @@ impl Drop for RestoreIdleDomain {
     }
 }
 
+// An AP gate, nesting slot or syscall stack may be unavailable before
+// entry. Allow one fresh HAL admission check while the same task remains
+// current. Never replay a user exit, even one numerically equal to errno.
+fn resume_attempt(mut enter: impl FnMut() -> Result<i32, i32>) -> i32 {
+    match enter() {
+        Err(-1 | -11 | -12) => enter().unwrap_or_else(|errno| errno),
+        Ok(status) | Err(status) => status,
+    }
+}
+
+fn resume_current(regs: &UserRegs, pml4: u64) -> i32 {
+    resume_attempt(|| hal::syscall::try_resume_user(regs, pml4, super::handle_syscall))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn prove_ap_retry_never_replays_entry() {
+    let first: Result<i32, i32> = kani::any();
+    let second: Result<i32, i32> = kani::any();
+    let mut calls = 0u8;
+    let status = resume_attempt(|| {
+        calls += 1;
+        if calls == 1 { first } else { second }
+    });
+    let retry = first == Err(-1) || first == Err(-11) || first == Err(-12);
+    assert!(calls == if retry { 2 } else { 1 });
+    match if retry { second } else { first } {
+        Ok(code) | Err(code) => assert!(status == code),
+    }
+}
+
+#[test]
+fn ordinary_ap_retries_only_resource_refusals_once() {
+    for first in [Ok(-1), Ok(-11), Ok(-12), Ok(AP_IDLE_EXIT), Err(-22), Err(-1), Err(-11), Err(-12)] {
+        for second in [Ok(AP_IDLE_EXIT), Err(-1), Ok(-11)] {
+            let mut calls = 0;
+            let status = resume_attempt(|| {
+                calls += 1;
+                if calls == 1 { first } else { second }
+            });
+            let retry = first.is_err() && first != Err(-22);
+            assert_eq!(calls, if retry { 2 } else { 1 });
+            let expected = if retry { second } else { first };
+            assert_eq!(status, expected.unwrap_or_else(|errno| errno));
+        }
+    }
+}
+
 /// AP idle hook: run runnable tasks on this AP until none is left for it.
 pub fn ap_dispatch() {
     let cpu = hal::percpu::cpu_id();
@@ -1067,13 +1115,13 @@ pub fn ap_dispatch() {
         };
         // A Ring 3 CPU hog here must still be preempted and killable.
         hal::trap::set_ap_preempt_tick(AP_TICK, true);
-        let mut code = hal::syscall::resume_user(&regs, pml4, super::handle_syscall);
+        let mut code = resume_current(&regs, pml4);
         // A rejected image (or any non-idle return) leaves the task current:
         // kill it like a fatal signal and keep dispatching.
         while code != AP_IDLE_EXIT && cur_proc().lock().is_some() {
             code = match exit_process(128 + 11) {
                 SyscallAction::SwitchTask { regs, pml4 } => {
-                    hal::syscall::resume_user(&regs, pml4, super::handle_syscall)
+                    resume_current(&regs, pml4)
                 }
                 _ => AP_IDLE_EXIT,
             };
