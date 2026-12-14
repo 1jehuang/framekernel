@@ -47,4 +47,23 @@ theorem idle_rejected (events : List Bool) : issue (events.foldl advance 0) = no
   | nil => simp [issue]
   | cons e es ih => cases e <;> simpa [advance] using ih
 
+/-- Projection of dock revalidation after the non-draining domain check. -/
+def scan (active observed : Nat) (owner : Option Int) (pid : Int) : Prop :=
+  active = observed ∧ observed ≠ 0 ∧ observed < cap ∧ owner = some pid
+
+theorem scan_issued (active observed : Nat) (owner : Option Int) (pid : Int)
+    (ok : scan active observed owner pid) :
+    issue active = some observed ∧ owner = some pid := by
+  obtain ⟨rfl, nz, bound, same⟩ := ok
+  simp [issue, Nat.pos_of_ne_zero nz, bound, same]
+
+/-- A dropped scheduler lock cannot bridge two successful adoptions, even
+    when both the process ID and the owner slot have been reused. -/
+theorem scan_stale (n old fresh : Nat) (pid : Int) (events : List Bool)
+    (issued : issue n = some old)
+    (later : issue (events.foldl advance (advance n true)) = some fresh) :
+    ¬ scan fresh old (some pid) pid := by
+  rintro ⟨eq, nz, bound, _⟩
+  exact stale n old fresh pid events issued later (by simp [accepts, eq, nz, bound])
+
 end RootDrain

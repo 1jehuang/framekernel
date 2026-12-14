@@ -76,11 +76,11 @@ pub(super) fn accepts(root: Option<i64>, epoch: u64, draining: bool, ticket: Tic
 /// After acquiring the dock, a stale scan cannot authorize a new claim.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == (epoch != 0 && active == epoch && owner == Some(pid)),
+    ensures r == (epoch != 0 && epoch < u64::MAX && active == epoch && owner == Some(pid)),
 ))]
 pub(super) fn scan_valid(active: u64, epoch: u64, owner: Option<i64>, pid: i64) -> bool {
     match owner {
-        Some(p) => active == epoch && epoch != 0 && p == pid,
+        Some(p) => active == epoch && epoch != 0 && epoch < u64::MAX && p == pid,
         None => false,
     }
 }

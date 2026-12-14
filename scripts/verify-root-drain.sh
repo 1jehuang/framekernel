@@ -248,7 +248,14 @@ fi
 grep -q 'unsolved goals' <<<"$out" || { echo "$out" >&2; exit 1; }
 echo 'Lease migration: rejected drop on miss'
 model=RkProofs/RootDrain.lean
-lean -DwarningAsError=true "$model"
+audit=$({ cat "$model"; printf '\n#print axioms RootDrain.%s\n' scan_issued scan_stale; } | lean -DwarningAsError=true --stdin)
+grep -Fx "'RootDrain.scan_issued' depends on axioms: [propext]" <<<"$audit"
+grep -Fx "'RootDrain.scan_stale' depends on axioms: [propext, Quot.sound]" <<<"$audit"
+if out=$(sed 's/observed < cap/observed ≤ cap/' "$model" | lean --stdin 2>&1); then
+    echo 'exhausted dock epoch survived' >&2; exit 1
+fi
+grep -Fq '⊢ active < cap' <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'Root drain: rejected exhausted dock epoch'
 if out=$(sed 's/epoch < cap ∧/epoch ≤ cap ∧/' "$model" | lean --stdin 2>&1); then
     echo 'exhausted ticket survived' >&2
     exit 1

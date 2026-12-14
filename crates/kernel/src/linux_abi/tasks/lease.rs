@@ -147,6 +147,13 @@ fn scan_cannot_cross_root_adoption_or_owner_change() {
     assert!(s.life.adopt(1, 7, 0x1000));
     assert_eq!(revalidate(&s, 0, old, 1), None);
     assert_eq!(revalidate(&s, 0, s.life.lease_epoch, 1), Some(7));
+    // Even a matching owner cannot authorize an idle or exhausted epoch.
+    for epoch in [0, u64::MAX] {
+        s.life.lease_epoch = epoch;
+        assert_eq!(revalidate(&s, 0, epoch, 1), None);
+    }
+    s.life.lease_epoch = u64::MAX - 1;
+    assert_eq!(revalidate(&s, 0, u64::MAX - 1, 1), Some(7));
 }
 
 /// `ap_dispatch` found no process for this AP: lease a sibling thread of a
