@@ -225,7 +225,12 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         }
         // The dock and SCHED stay locked through insertion. Check both
         // projections before consuming a serial or removing the runnable.
-        let candidate = p.runnable.get(i)?.tid;
+        // A refused resume never traps back to merge the lease. Leave
+        // invalid images on the owner queue before publishing any claim.
+        let thread = p.runnable.get(i)?;
+        let r = &thread.regs;
+        hal::privilege::checked_return_state(r.rcx, r.r11, r.rsp, r.fs_base)?;
+        let candidate = thread.tid;
         if !super::root_drain::can_lend(&p.leased, cpu, candidate) {
             return None;
         }

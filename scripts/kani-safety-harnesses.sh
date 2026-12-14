@@ -24,6 +24,7 @@ KERNEL=(
   quota::kani_proofs::prove_spawn_attempt_conserves_every_path
 )
 HAL=(
+  syscall::proofs::prove_resume_plan_matches_sysret_validation
   ena::proofs::prove_ena_doorbell_admission
   ena::proofs::prove_ena_doorbell_byte_separation
   nvme::claim_proofs::prove_nvme_claim_peer_bits

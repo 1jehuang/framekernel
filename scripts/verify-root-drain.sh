@@ -156,6 +156,7 @@ def confined(text):
         'return None; }; if oset != 0 { hal::uaccess::copy_to_user(oset, &old.to_le_bytes()).ok()?; } '
         't.sig_blocked = new; IN_PLACE.fetch_add(1, Ordering::Relaxed);',
         'let i = p .runnable .iter() .position(|t| !t.owner_turn);',
+        'hal::privilege::checked_return_state(r.rcx, r.r11, r.rsp, r.fs_base)?;',
         'p.runnable.iter().position(|t| t.owner_turn)',
         'merge_with(cpu, Some(regs), 0, owner_turn)',
         'regs.rax = nr; merge(cpu, regs, true);',
@@ -202,7 +203,7 @@ if freeze.count('if !lease::recall_parked(&mut s, pid) { return SyscallAction::R
     raise SystemExit('review missing parked snapshot owner')
 if not confined(lease):
     raise SystemExit('review scheduler handback confinement')
-for old, new in (
+handback_mutants = (
     ('record_index(&p.leased, p.pid, pid, cpu, tid)', 'record_index(&p.leased, pid, pid, cpu, tid)'),
     ('discard(s, owner.task.pml4, owner.pid);', ''),
     ('edit_pending(&mut e.1.sig_pending, bit, false);', 'e.1.tid = 0;'),
@@ -228,6 +229,7 @@ for old, new in (
     ('out.push(h);', 'if c != 1 { out.push(h); }'),
     ('if h.cpu != cpu ||', 'if false ||'),
     ('matches_claim(life, rq, h.serial, h.epoch, cpu, h.pid, h.tid)', 'true'),
+    ('r.rcx, r.r11, r.rsp, r.fs_base)?;', 'r.rcx, r.r11, r.rsp, 0)?;'),
     ('position(|t| !t.owner_turn)', 'position(|_| true)'),
     ('position(|t| t.owner_turn)', 'position(|_| true)'),
     ('t.owner_turn = owner_turn;', 't.owner_turn = false;'),
@@ -240,10 +242,11 @@ for old, new in (
     ('fn reclaim(', 'pub(super) fn reclaim('),
     ('restore_owner(life, rq, p);', 's.unlocked(|| restore_owner(life, rq, p));'),
     ('let Some(p) = parked.get_mut(&pid)', 's.unlocked(|| ()); let Some(p) = parked.get_mut(&pid)'),
-):
+)
+for old, new in handback_mutants:
     if lease.count(old) != 1 or confined(lease.replace(old, new)):
         raise SystemExit('handback confinement mutant not rejected: ' + new)
-print('Handback confinement: rejected 37 adapter mutations')
+print(f'Handback confinement: rejected {len(handback_mutants)} adapter mutations')
 for clause, count in (
     ('if let Some(p) = s.parked.get_mut(&pid) { put_back(&mut p.proc, pid, cpu, tid, regs, sig, owner_turn); }', 1),
     ('super::root_drain::take_record(leased, owner, pid, cpu, tid)', 1),
@@ -253,7 +256,7 @@ for clause, count in (
     ('rq.release_on(cpu, now); rq.remove((pid, tid)); if parked && rq.is_blocked((pid, 0)) { rq.enqueue((pid, 0)); }', 1),
     ('match scan_owner(&s, c) { Some(pid) => (pid, s.life.lease_epoch),', 1),
     ('let domain = admitting_domain(s)?; if !super::root_drain::scan_valid(s.life.lease_epoch, epoch, scan_owner(s, cpu), pid) { return None; } Some(domain)', 1),
-    ('let mut s = SCHED.lock(); let gate = s.life.ap_gate()?; let domain = revalidate(&s, c, epoch, pid)?; // SCHED excludes concurrent publication and reclaim. A busy SLOT // is a retry, never a reason to wait or consume a runnable thread. let lease = LEASE.get(cpu)?; let occupied = SLOT.get(cpu)?.try_lock()?.is_some(); if !super::root_drain::available( cpu, NCPU, lease.leased(), lease.held.load(Ordering::Acquire), lease.want.load(Ordering::Acquire), occupied, ) { return None; } // The dock and SCHED stay locked through insertion. Check both // projections before consuming a serial or removing the runnable. let candidate = p.runnable.get(i)?.tid; if !super::root_drain::can_lend(&p.leased, cpu, candidate) { return None; } static NEXT: AtomicU64 = AtomicU64::new(1); let serial = reserve(&NEXT)?; let t = p.runnable.remove(i)?; at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);', 1),
+    ('let mut s = SCHED.lock(); let gate = s.life.ap_gate()?; let domain = revalidate(&s, c, epoch, pid)?; // SCHED excludes concurrent publication and reclaim. A busy SLOT // is a retry, never a reason to wait or consume a runnable thread. let lease = LEASE.get(cpu)?; let occupied = SLOT.get(cpu)?.try_lock()?.is_some(); if !super::root_drain::available( cpu, NCPU, lease.leased(), lease.held.load(Ordering::Acquire), lease.want.load(Ordering::Acquire), occupied, ) { return None; } // The dock and SCHED stay locked through insertion. Check both // projections before consuming a serial or removing the runnable. // A refused resume never traps back to merge the lease. Leave // invalid images on the owner queue before publishing any claim. let thread = p.runnable.get(i)?; let r = &thread.regs; hal::privilege::checked_return_state(r.rcx, r.r11, r.rsp, r.fs_base)?; let candidate = thread.tid; if !super::root_drain::can_lend(&p.leased, cpu, candidate) { return None; } static NEXT: AtomicU64 = AtomicU64::new(1); let serial = reserve(&NEXT)?; let t = p.runnable.remove(i)?; at(&ASSIGN, cpu).store(serial, Ordering::Relaxed);', 1),
     ('let active = life.lease_epoch; let current = rq.current_on(cpu); let assigned = at(&ASSIGN, cpu).load(Ordering::Relaxed); let fresh = verdict(assigned, serial, current, pid, tid); let allowed = verdict(active, epoch, current, pid, tid); if let Some((owner, thread)) = current { let (root, assignment) = paired_words(active, epoch, assigned, serial, owner, pid, thread, tid); hal::form_handback::check_pair(root, allowed, assignment, fresh); } allowed && fresh', 1),
     ('let serial = at(&ASSIGN, cpu).load(Ordering::Relaxed);', 1),
     ('let image = Handback { cpu, serial, epoch, pid, tid, regs, sig, owner_turn, };', 1),
