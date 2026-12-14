@@ -5,6 +5,10 @@ export PATH="$PATH:$HOME/.elan/bin"
 model=RkProofs/ScopeReview.lean
 lean -DwarningAsError=true "$model"
 for edit in \
+    's/w.ids \.compilerArtifact == w.ids \.deviceCompletion/true/' \
+    's/w.ids \.trustedControlPlane == w.ids \.deviceCompletion/true/' \
+    's/w.ids \.residualChannels == w.ids \.deviceCompletion/true/' \
+    's/complete (project w), false/complete (project w), consistent w/' \
     's/accepted r \.deviceCompletion/true/' \
     's/accepted r \.compilerArtifact/true/' \
     's/accepted r \.trustedControlPlane/true/' \

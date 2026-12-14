@@ -66,6 +66,20 @@ class Review(unittest.TestCase):
                     self.check(self.data)
             self.assertEqual(self.data['admission'], 'closed')
 
+    def test_ordered_identity_pairs(self):
+        rows = list(self.data['exclusions'].values())
+        self.assertEqual(len(rows), 4)
+        # Both orientations are legal, but swapping roles in only some rows
+        # must fail even though the unordered set of people never changes.
+        for names in product(('fixture A', 'fixture B'), repeat=8):
+            for i, row in enumerate(rows):
+                row['owner']['name'], row['reviewer']['name'] = names[2*i:2*i+2]
+            if names[0] != names[1] and names == names[:2] * 4:
+                self.check(self.data)
+            else:
+                with self.assertRaises(ValueError, msg=str(names)):
+                    self.check(self.data)
+
     def test_visible_evidence_required(self):
         row = next(iter(self.data['exclusions'].values()))
         for container, field in [(row, 'evidence'), (row, 'exposure'),

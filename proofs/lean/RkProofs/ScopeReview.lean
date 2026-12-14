@@ -67,4 +67,35 @@ theorem review_never_opens_admission (r : Review) :
 
 example : evaluate ⟨1, 2, fun _ _ => .accept⟩ = ⟨true, false⟩ := by rfl
 
+-- Model the worksheet before reducing its per-row names to one ordered pair.
+-- Equality is on canonical IDs, not on unauthenticated display strings.
+structure Worksheet where
+  ids : Row → Nat × Nat
+  votes : Row → Role → Decision
+
+def project (w : Worksheet) : Review :=
+  ⟨(w.ids .deviceCompletion).1, (w.ids .deviceCompletion).2, w.votes⟩
+
+def consistent (w : Worksheet) : Bool :=
+  w.ids .compilerArtifact == w.ids .deviceCompletion &&
+  w.ids .trustedControlPlane == w.ids .deviceCompletion &&
+  w.ids .residualChannels == w.ids .deviceCompletion
+
+def evaluateSheet (w : Worksheet) : Result :=
+  ⟨consistent w && complete (project w), false⟩
+
+theorem sheet_iff (w : Worksheet) : (evaluateSheet w).reviewComplete = true ↔
+    (∀ a b, w.ids a = w.ids b) ∧ (∀ a, (w.ids a).1 ≠ (w.ids a).2) ∧
+      ∀ row role, w.votes row role = .accept := by
+  simp only [evaluateSheet, Bool.and_eq_true, consistent, beq_iff_eq, complete_iff, project]
+  constructor
+  · rintro ⟨⟨⟨comp, trust⟩, channel⟩, distinct, votes⟩
+    have same (a : Row) : w.ids a = w.ids .deviceCompletion := by
+      cases a <;> first | rfl | assumption
+    exact ⟨fun a b => (same a).trans (same b).symm, fun a => by rw [same a]; exact distinct, votes⟩
+  · rintro ⟨same, distinct, votes⟩
+    exact ⟨⟨⟨same _ _, same _ _⟩, same _ _⟩, distinct _, votes⟩
+
+theorem sheet_closed (w : Worksheet) : (evaluateSheet w).opensAdmission = false := by rfl
+
 end ScopeReview
