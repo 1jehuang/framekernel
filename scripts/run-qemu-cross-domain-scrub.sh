@@ -141,6 +141,8 @@ pub fn check_cross_domain_scrub() {
     assert_eq!(domain_stats(2).0, before.1.0 + 1);
     let recycled = alloc_frame_charged().unwrap();
     assert_eq!(recycled.addr(), addr, "expected exact deferred DMA frame");
+    assert!(!dma_unpin(addr), "stale unpin accepted after reassignment");
+    assert_eq!(domain_stats(2).0, before.1.0 + 2, "stale unpin refunded new owner");
     verify(&recycled, 0);
     verify(&other, 0x73);
     dealloc_frame(recycled);
@@ -215,3 +217,20 @@ PY
 rc=0; run missing-refund || rc=$?
 [[ $rc == 35 ]]
 grep -aF 'missing final DMA refund' "$evidence/missing-refund.log"
+# Keep the deferred bit but incorrectly proceed to refund the charged owner.
+python3 - <<'PY'
+from pathlib import Path
+s = Path('target/seeded-mm.rs').read_text()
+a = '''if crate::dma_pins::defer_free_b(
+            &mut self.dma_pins,
+            self.pins_hw,
+            &self.pin_buckets,
+            frame.addr,
+        )'''
+if s.count(a) != 1:
+    raise SystemExit('review DMA deferral anchor')
+Path('crates/hal/src/mm.rs').write_text(s.replace(a, a + ' && false'))
+PY
+rc=0; run early-refund || rc=$?
+[[ $rc == 35 ]]
+grep -aF 'early DMA refund' "$evidence/early-refund.log"
