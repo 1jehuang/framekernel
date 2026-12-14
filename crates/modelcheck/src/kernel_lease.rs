@@ -58,6 +58,8 @@ mod tests {
         after_sched: bool,
         omit_record: bool,
         replay_batch: bool,
+        wrong_claim: bool,
+        sample_peer: bool,
     }
 
     /// Lessee CPUs (each leasing a sibling thread of the same process).
@@ -71,13 +73,32 @@ mod tests {
         }
     }
 
+    // Separate current-on projection, not reconstructed from the record
+    // vector. One fixed nonzero epoch, one assignment per lessee CPU.
+    #[derive(Default)]
+    struct Scheduler {
+        saved: Vec<(usize, SavedThread)>,
+        current: [Option<(i64, u64)>; N],
+    }
+
+    impl Scheduler {
+        fn retire(&mut self, cpu: usize, tid: u64, sample_peer: bool) {
+            let sample = if sample_peer { cpu ^ 1 } else { cpu };
+            assert!(
+                root_drain::owns_completion(1, 1, self.current[sample], PID as i64, tid),
+                "unbacked current claim"
+            );
+            self.current[cpu] = None;
+        }
+    }
+
     struct World {
         lease: [Lease; N],
         /// Owner process dock (the process context lock).
         dock: Mutex<()>,
         /// Projection of one owner's saved records in the SCHED window.
         /// This adds no lock or scheduling point to the handshake.
-        sched: Mutex<Vec<(usize, SavedThread)>>,
+        sched: Mutex<Scheduler>,
         /// Each lessee CPU is on the leased root.
         on_root: [AtomicBool; N],
         // Diagnostic edges for the blocking-hand-back mutant only.
@@ -111,10 +132,12 @@ mod tests {
                     return;
                 }
                 let tid = 42 + i as u64;
-                assert!(root_drain::can_lend(&records, i, tid));
+                assert!(root_drain::can_lend(&records.saved, i, tid));
                 if !m.omit_record {
-                    root_drain::append_record(&mut records, i, SavedThread(tid));
+                    root_drain::append_record(&mut records.saved, i, SavedThread(tid));
                 }
+                assert!(records.current[i].is_none());
+                records.current[i] = Some((PID as i64, if m.wrong_claim { tid ^ 1 } else { tid }));
                 if !m.publish_late && !m.after_sched {
                     w.lease[i].publish(PID, ROOT);
                 }
@@ -158,7 +181,8 @@ mod tests {
                         let _d = w.dock.lock().unwrap();
                         w.needs_dock[i].store(false, SeqCst);
                         let mut records = w.sched.lock().unwrap();
-                        restore(&mut records, i, 42 + i as u64);
+                        records.retire(i, 42 + i as u64, false);
+                        restore(&mut records.saved, i, 42 + i as u64);
                         w.put_back[i].store(1, SeqCst);
                         return true;
                     }
@@ -168,7 +192,8 @@ mod tests {
                     let Ok(mut records) = w.sched.try_lock() else {
                         return false;
                     };
-                    restore(&mut records, i, 42 + i as u64);
+                    records.retire(i, 42 + i as u64, false);
+                    restore(&mut records.saved, i, 42 + i as u64);
                     w.put_back[i].store(1, SeqCst);
                     true
                 },
@@ -224,6 +249,7 @@ mod tests {
             }
             w.lease[c].finish();
             if let Some(v) = w.slot[c].lock().unwrap().take() {
+                records.retire(c, v, m.sample_peer);
                 w.reclaimed[c].store(v, SeqCst);
                 batch.push((c, v));
             }
@@ -231,9 +257,9 @@ mod tests {
         // Simulate recall_into before final shutdown. No record is removed
         // while still waiting for another CPU to settle.
         for (cpu, tid) in batch {
-            restore(&mut records, cpu, tid);
+            restore(&mut records.saved, cpu, tid);
             if m.replay_batch {
-                restore(&mut records, cpu, tid);
+                restore(&mut records.saved, cpu, tid);
             }
         }
         // Teardown frees the root.
@@ -250,7 +276,7 @@ mod tests {
         let w = Arc::new(World {
             lease: core::array::from_fn(|_| Lease::new()),
             dock: Mutex::new(()),
-            sched: Mutex::new(Vec::new()),
+            sched: Mutex::new(Scheduler::default()),
             needs_dock: core::array::from_fn(|_| AtomicBool::new(false)),
             waiting_for_left: core::array::from_fn(|_| AtomicBool::new(false)),
             on_root: core::array::from_fn(|_| AtomicBool::new(false)),
@@ -273,9 +299,10 @@ mod tests {
             h.join().unwrap();
         }
         assert!(
-            w.sched.lock().unwrap().is_empty(),
+            w.sched.lock().unwrap().saved.is_empty(),
             "lease root lifetime: outstanding record"
         );
+        assert_eq!(w.sched.lock().unwrap().current, [None; N]);
         // Never lost: put back by the lessee, or deposited and taken by the
         // reclaimer, or never leased (the process was already gone).
         for i in 0..N {
@@ -364,6 +391,24 @@ mod tests {
     #[should_panic(expected = "stale request reused")]
     fn mutant_skip_late_finish() {
         late_request(false, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "unbacked current claim")]
+    fn mutant_publish_peer_tid() {
+        check(Mut {
+            wrong_claim: true,
+            ..Mut::default()
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "unbacked current claim")]
+    fn mutant_sample_peer_slot() {
+        check(Mut {
+            sample_peer: true,
+            ..Mut::default()
+        });
     }
 
     #[test]
