@@ -22,6 +22,11 @@ for clause in (
         raise SystemExit('review scheduler drain adapter: ' + clause)
 # Pin the successful rotation path. A missed lock is not a dispatch.
 turn_path = (
+    'let mut dead = g.take().expect("current"); exit_cpu(&mut s, hal::percpu::cpu_id(), &mut dead);',
+    'fn exit_cpu(s: &mut Sched, cpu: usize, dead: &mut ProcessContext) { '
+    'if let Some(mark) = s.doom.get_mut(cpu) { root_drain::take_tick_kill(mark, Some(dead.pid)); } '
+    'off_cpu(s, dead); }',
+    's.parked.insert(pid, slot); if !preempt && s.doom[cpu] == Some(pid) {',
     'pub(super) fn vfork_process(child_stack: u64) -> SyscallAction { '
     'let mut regs = hal::syscall::current_user_regs(); let mut g = cur_proc().lock(); '
     'let mut s = SCHED.lock(); let Some(parent) = g.as_mut() else { '
@@ -63,6 +68,9 @@ def rotates(text):
 if not rotates(s):
     raise SystemExit('review owner turn scheduling path')
 for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
+                 ('exit_cpu(&mut s, hal::percpu::cpu_id(), &mut dead)', 'off_cpu(&mut s, &mut dead)'),
+                 ('take_tick_kill(mark, Some(dead.pid))', 'take_tick_kill(mark, None)'),
+                 ('!preempt && s.doom[cpu] == Some(pid)', 'false'),
                  ('!root_drain::preemptible(&s.doom, hal::percpu::cpu_id(), parent.pid)', 'false'),
                  ('hal::percpu::cpu_id(), parent.pid)', '0, parent.pid)'),
                  ('preempt && !root_drain::preemptible(&s.doom, cpu, cur.pid)', 'false'),
@@ -74,7 +82,7 @@ for old, new in [('swap_thread(proc, i, *regs)', 'swap_thread(proc, 0, *regs)'),
                  ('owner_turn: false, tid: proc.active_tid,', 'owner_turn: true, tid: proc.active_tid,')]:
     if rotates(s.replace(old, new)):
         raise SystemExit('missed owner rotation mutation: ' + new)
-print('Owner turn: rejected 10 scheduler mutations')
+print('Owner turn: rejected 13 scheduler mutations')
 lease = ' '.join(Path('crates/kernel/src/linux_abi/tasks/lease.rs').read_text().split())
 abi = ' '.join(Path('crates/kernel/src/linux_abi.rs').read_text().split())
 restore = 'proc.active_tid = next.tid; proc.sig_blocked = next.sig_blocked; proc.thread_pending = next.sig_pending;'

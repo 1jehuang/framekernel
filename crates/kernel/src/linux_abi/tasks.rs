@@ -739,6 +739,15 @@ fn off_cpu(s: &mut Sched, proc: &mut ProcessContext) -> bool {
     take_remote_signals(s, proc)
 }
 
+/// Terminal exit, unlike a temporary park, has no future tick to consume
+/// a matching kill. Retire it before the CPU can publish a successor.
+fn exit_cpu(s: &mut Sched, cpu: usize, dead: &mut ProcessContext) {
+    if let Some(mark) = s.doom.get_mut(cpu) {
+        root_drain::take_tick_kill(mark, Some(dead.pid));
+    }
+    off_cpu(s, dead);
+}
+
 /// Post to `proc` (current on this CPU, or being parked) the signals other
 /// CPUs sent it while it ran. True if any were posted.
 fn take_remote_signals(s: &mut Sched, proc: &mut ProcessContext) -> bool {
@@ -2228,7 +2237,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     s.rq.retire((pid, 0), now_ns());
     s.rq.wake(IO);
     let mut dead = g.take().expect("current");
-    off_cpu(&mut s, &mut dead);
+    exit_cpu(&mut s, hal::percpu::cpu_id(), &mut dead);
     // Its other threads die with it (the main task stays charged as a
     // zombie until reaped).
     s.pids.threads_gone(extra_threads(&dead));
@@ -2742,6 +2751,23 @@ mod cross_cpu_kill_tests {
         assert!(!root_drain::preemptible(&s.doom, usize::MAX, 9));
         assert_eq!(take_tick_kill(&mut s, 1), Some(true));
         assert!(root_drain::preemptible(&s.doom, 1, 9));
+    }
+
+    #[test]
+    fn exit_discards_only_its_own_kill_before_pid_reuse() {
+        let mut s = super::reseed_tests::empty_sched();
+        let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+        s.running[1] = entry(p.pid);
+        s.doom[1] = Some(p.pid);
+        s.doom[2] = Some(22);
+        exit_cpu(&mut s, 1, &mut p);
+        assert!(s.running[1].is_none());
+        s.running[1] = entry(p.pid);
+        assert_eq!(take_tick_kill(&mut s, 1), Some(false));
+        assert_eq!(s.doom[2], Some(22));
+        s.doom[1] = Some(33);
+        exit_cpu(&mut s, 1, &mut p);
+        assert_eq!(s.doom[1], Some(33));
     }
 
     #[test]
