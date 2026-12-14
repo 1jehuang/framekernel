@@ -32,8 +32,14 @@ echo 'Form TSO rejected ENA admission that leaves the boot claim clear'
 
 lake build RkProofs.EnaReset RkProofs.EnaAdmission >/dev/null
 model=RkProofs/EnaAuxHistory.lean
-audit=$({ cat "$model"; echo '#print axioms EnaAuxHistory.history'; } | lake env lean -DwarningAsError=true --stdin)
+audit=$({ cat "$model"; printf '\n#print axioms EnaAuxHistory.%s\n' history queue_transfer; } | lake env lean -DwarningAsError=true --stdin)
 grep -Fx "'EnaAuxHistory.history' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+grep -Fx "'EnaAuxHistory.queue_transfer' depends on axioms: [propext, Classical.choice, Quot.sound]" <<<"$audit"
+if out=$(sed 's/p\.1, p\.2/p.1, p.1/' "$model" | lake env lean --stdin 2>&1); then
+    echo 'ENA duplicate TX callback survived' >&2; exit 1
+fi
+grep -Fq "error: 'change' tactic failed" <<<"$out" || { echo "$out" >&2; exit 1; }
+echo 'ENA queue transfer rejected duplicate TX callback'
 for edit in 's/^    ⟨\[\], s.sent ++ s.held⟩/    ⟨s.held, s.sent ++ s.held⟩/' \
             's/^  else s$/  else ⟨[], s.sent⟩/' \
             's/^    ⟨\[\], s.sent ++ s.held⟩/    ⟨[], s.held ++ s.sent⟩/'; do

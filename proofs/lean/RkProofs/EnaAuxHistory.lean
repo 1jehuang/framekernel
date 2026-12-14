@@ -46,3 +46,36 @@ theorem history (s : Ledger α) (xs : List Attempt) :
       · exact .inr ⟨⟨b, List.mem_cons_of_mem _ mem, yes⟩, e⟩
 
 end EnaAuxHistory
+
+namespace EnaAuxHistory
+
+/-- The queue portion of retire_queues zips equal-sized arrays and calls
+    revoke on TX then RX. No distinctness is needed for the permutation. -/
+def paired (tx rx : List α) := (tx.zip rx).flatMap fun p => [p.1, p.2]
+
+theorem paired_perm (tx rx : List α) (same : tx.length = rx.length) :
+    (paired tx rx).Perm (tx ++ rx) := by
+  induction tx generalizing rx with
+  | nil => cases rx <;> simp_all [paired]
+  | cons x xs ih =>
+    cases rx with
+    | nil => simp at same
+    | cons y ys =>
+      change (x :: y :: paired xs ys).Perm (x :: (xs ++ y :: ys))
+      exact .cons x (((ih ys (by simpa using same)).cons y).trans List.perm_middle.symm)
+
+/-- For one confirmed reset, after successful staging, every queue and
+    populated auxiliary token reaches a callback exactly once. This models
+    handle transfer only, not the per-frame revocation verdict. -/
+theorem queue_transfer (tx rx rings aux : List α) (same : tx.length = rx.length)
+    (unique : (tx ++ rx ++ rings ++ aux).Nodup) :
+    let calls := aux ++ rings ++ paired tx rx
+    calls.Perm (tx ++ rx ++ rings ++ aux) ∧ calls.Nodup := by
+  have perm : (aux ++ rings ++ paired tx rx).Perm (tx ++ rx ++ rings ++ aux) := by
+    rw [List.append_assoc]
+    apply List.Perm.trans _ List.perm_append_comm
+    apply List.Perm.append_left
+    exact ((paired_perm tx rx same).append_left rings).trans List.perm_append_comm
+  exact ⟨perm, perm.nodup_iff.mpr unique⟩
+
+end EnaAuxHistory

@@ -2073,6 +2073,44 @@ mod tests {
     }
 
     #[test]
+    fn staged_queue_handles_reach_callbacks_in_device_order() {
+        const N: usize = BUF_FRAMES;
+        const END: usize = 2 * N + 8;
+        for mask in 0u8..16 {
+            let mut next = 0;
+            let (mut tx, mut rx, mut rings) = stage_queues::<_, (), N>(
+                || usize::MAX,
+                || {
+                    next += 1;
+                    Ok(next - 1)
+                },
+                |_| panic!("unexpected rollback"),
+            ).unwrap();
+            assert_eq!(next, END);
+            let mut aux = AuxPages {
+                host: (mask & 1 != 0).then_some(END),
+                rss_get: (mask & 2 != 0).then_some(END + 1),
+                rss_set: (mask & 4 != 0).then_some(END + 2),
+                probe: (mask & 8 != 0).then_some(END + 3),
+            };
+            let mut calls = Vec::new();
+            for acked in [false, true] {
+                assert_eq!(retire_queues(
+                    acked, &mut aux, rings.each_mut(), &mut tx, &mut rx,
+                    || usize::MAX, |id| calls.push(id),
+                ), acked);
+                if !acked {
+                    assert!(calls.is_empty());
+                }
+            }
+            let expected = (0..4).filter(|i| mask & (1 << i) != 0).map(|i| END + i)
+                .chain(2 * N..END)
+                .chain((0..N).flat_map(|i| [i, N + i]));
+            assert!(calls.into_iter().eq(expected));
+        }
+    }
+
+    #[test]
     fn reset_loss_preserves_every_slot_and_failed_revoke_is_local() {
         const END: usize = 12 + 2 * BUF_FRAMES;
         for failed in 0..=END {
