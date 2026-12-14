@@ -1,5 +1,5 @@
 //! Loom (C11 weak memory, exhaustive): the production atomic orderings of
-//! the TLB shootdown cells (`tlb_protocol::GenCells`) and the THREAD-SMP
+//! NVMe requester claims, the TLB shootdown cells (`tlb_protocol::GenCells`) and the THREAD-SMP
 //! lease handshake (`kernel/src/lease_handshake.rs`) are enough on their own.
 //!
 //! The Verus models (`tlb_ack`, `lease_step`) assume sequentially consistent
@@ -229,4 +229,51 @@ fn lease_orderings() {
             );
         }
     });
+}
+
+use modelcheck::loom_world::sync;
+#[path = "../../hal/src/nvme_claim.rs"]
+mod nvme_claim;
+
+mod nvme_tests {
+    use super::nvme_claim::{acquire, release};
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use loom::thread;
+
+    #[test]
+    fn nvme_quarantine_excludes_two_contenders_during_peer_release() {
+        loom::model(|| {
+            let word = Arc::new(AtomicU64::new(1 << 63));
+            let compete = || {
+                let w = word.clone();
+                thread::spawn(move || acquire(&w, 1))
+            };
+            let a = compete();
+            let b = compete();
+            release(&word, 1 << 63);
+            assert_ne!(a.join().unwrap(), b.join().unwrap());
+            assert_eq!(word.load(Relaxed), 1);
+            assert!(!acquire(&word, 1));
+        });
+    }
+
+    #[test]
+    fn nvme_new_owner_observes_retirement_even_across_peer_rmw() {
+        loom::model(|| {
+            let state = Arc::new((AtomicU64::new(1), AtomicU64::new(0)));
+            let old = state.clone();
+            let retiring = thread::spawn(move || {
+                old.1.store(42, Relaxed);
+                release(&old.0, 1);
+            });
+            let peer = state.clone();
+            let sibling = thread::spawn(move || assert!(acquire(&peer.0, 2)));
+            if acquire(&state.0, 1) {
+                assert_eq!(state.1.load(Relaxed), 42, "retirement not visible");
+            }
+            retiring.join().unwrap();
+            sibling.join().unwrap();
+        });
+    }
 }

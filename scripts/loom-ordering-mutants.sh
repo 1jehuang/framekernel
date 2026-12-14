@@ -18,9 +18,12 @@ if command -v justrust >/dev/null 2>&1; then builder=justrust; fi
 TEST=loom_orderings
 P=crates/hal/src/tlb_protocol.rs
 L=crates/kernel/src/lease_handshake.rs
+N=crates/hal/src/nvme_claim.rs
 
 # "file|old|new|what"
 MUTANTS=(
+  "$N|Ordering::Acquire|Ordering::Relaxed|NVMe new owner misses prior retirement"
+  "$N|Ordering::Release|Ordering::Relaxed|NVMe prior owner fails to publish retirement"
   "$P|self.req.store(generation, Ordering::SeqCst);|self.req.store(generation, Ordering::Relaxed);|shootdown publish not ordered after the PTE change"
   "$P|self.req.load(Ordering::SeqCst)|self.req.load(Ordering::Relaxed)|responder generation read not ordered before its refill"
   "$P|self.ack[cpu].store(generation, Ordering::Release);|self.ack[cpu].store(generation, Ordering::Relaxed);|ack store not ordered after the flush"

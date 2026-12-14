@@ -21,9 +21,9 @@
 #                    lost image, no deadlock with or without dock (7 mutants)
 #   kernel_lease_signals DFS of mask decision, post, clear, and handback
 #                    under a modeled dock with production record helpers (4 mutants)
-#   loom_orderings   weak-memory check of the production GenCells and lease
+#   loom_orderings   weak-memory check of the production NVMe claims, GenCells and lease
 #                    handshake orderings (Relaxed model side, so only the
-#                    production edges order anything); 7 ordering mutants in
+#                    production edges order anything); 9 ordering mutants in
 #                    scripts/loom-ordering-mutants.sh (scratch copies)
 #   shuttle_cow_timeout CoW break after an unacknowledged shootdown
 #                    (tlb::stale_possible re-flush); mutation loses writes
