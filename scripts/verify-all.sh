@@ -120,6 +120,7 @@ GATES=(
   "amd-nvme-reset-timeout|local|scripts/run-qemu-nvme-reset-timeout.sh amd REV|iommu-dma"
   "amd-nvme-command-timeout|local|scripts/run-qemu-nvme-command-timeout.sh amd REV|iommu-dma"
   "e1000-timeout|local|scripts/verify-e1000-timeout.sh REV|iommu-dma"
+  "e1000-missing-fault|local|scripts/verify-e1000-timeout.sh REV fault|iommu-dma"
   "ir-gate|local|scripts/ir-gate.sh REV|irq-isolation"
 )
 
